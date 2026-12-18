@@ -1,0 +1,126 @@
+"""Four logical shards. Time t belongs to bank t%2, successor t+2."""
+from dataclasses import dataclass
+
+import torch
+
+
+@dataclass(frozen=True)
+class RolloutConfig:
+    envs_per_chip: int = 128
+    ticks: int = 128
+    workers: int = 16
+    seed: int = 8100
+    pool: str = 'classic6'
+    deck: str = 'xbow'
+    exclude7: bool | None = None
+    exclude8: bool | None = None
+    oracle_mode: int = 3
+    evaluation: bool = False
+    drop_rate: float = .05
+
+    def __post_init__(self):
+        if self.envs_per_chip <= 0 or self.envs_per_chip % 4 or self.ticks <= 0 or self.ticks % 2:
+            raise ValueError('Paired play requires E%4=0 and an even T')
+        if self.oracle_mode not in (1, 3) or not 0 <= self.drop_rate <= 1 or self.workers < 1:
+            raise ValueError('Invalid packing or worker settings')
+
+    @property
+    def learners(self):
+        return 3*self.envs_per_chip//2
+
+
+@dataclass
+class RolloutBatch:
+    # Logical seat order = E first, E/2 self-play second, E/2 frozen second.
+    packed: torch.Tensor          # [4,T,2E,3712] signed storage of U32 words
+    oracle: torch.Tensor          # [4,T,L,4,576,4]
+    both_actions: torch.Tensor    # [4,T,2E,2]
+    old_logp: torch.Tensor        # [4,T,L,2] slot and conditional cell
+    accepted: torch.Tensor        # [4,T,E,2] logical order
+    faults: torch.Tensor          # [4,T,E] native flags
+    dones: torch.Tensor
+    episode_id: torch.Tensor
+    decision_index: torch.Tensor
+    pair_id: torch.Tensor
+    first_side: torch.Tensor
+    opponent_slots: torch.Tensor  # [4,T,E], -1 self-play, else model ID
+    rewards: torch.Tensor         # logical first seat, second has opposite sign
+    short_rewards: torch.Tensor
+    valid: torch.Tensor
+    transition_mask: torch.Tensor
+    free: torch.Tensor            # [4,T,L] valid and can do more than WAIT
+    v: torch.Tensor
+    vs: torch.Tensor
+    tail_packed: torch.Tensor     # [4,2,2E,3712]
+    tail_v: torch.Tensor          # [4,2,E]
+    tail_vs: torch.Tensor
+
+    @property
+    def actions(self):
+        return self.both_actions[:, :, :self.oracle.size(2)]
+
+    @property
+    def masks(self):
+        return self.packed[..., 104:177]
+
+    @property
+    def learner_valid(self):
+        return torch.cat((self.valid, self.valid[..., :self.valid.size(2)//2]), -1)
+
+    @property
+    def action_info(self):
+        return self.packed[:, :, :self.oracle.size(2), 176:187:10]
+
+    @property
+    def hand_cost_u16(self):
+        return (self.packed[:, :, :self.oracle.size(2), 416:544:32] & 65535).to(torch.uint16)
+
+    def check_links(self):
+        def broken(field, increment):
+            return field[:, :-2]+increment != field[:, 2:]
+        bad = broken(self.episode_id, 0) | broken(self.decision_index, 1) | broken(self.pair_id, 0)
+        bad |= broken(self.opponent_slots, 0) | broken(self.first_side, 0)
+        times = torch.cat((self.packed[:, :, :self.valid.size(2), 177],
+                           self.tail_packed[:, :, :self.valid.size(2), 177]), 1)
+        errors = ((times[:, :-2]+5 != times[:, 2:]) & self.transition_mask).sum()
+        errors += (bad & self.transition_mask[:, :-2]).sum()
+        reset = self.dones[:, :-2] & self.valid[:, :-2]
+        errors += (reset & (~broken(self.episode_id, 0) | (self.decision_index[:, 2:] != 0))).sum()
+        if errors.item():
+            raise RuntimeError('Rollout t -> t+2 discontinuity')
+
+
+class RolloutBuffer:
+    """Owns a single rollout. Only learner seats retain the expensive Oracle planes."""
+    def __init__(self, cfg, device):
+        e, l, t = cfg.envs_per_chip, cfg.learners, cfg.ticks
+
+        def alloc(*shape, dtype=torch.int32):
+            return torch.empty((4, t, *shape), device=device, dtype=dtype)
+
+        self.packed = alloc(2*e, 3712)
+        self.oracle = alloc(l, 4, 576, 4)
+        self.both_actions = alloc(2*e, 2)
+        self.old_logp = alloc(l, 2, dtype=torch.float32)
+        self.v = alloc(e, dtype=torch.float32)
+        self.vs = torch.empty_like(self.v)
+        self.tail_packed = torch.empty((4, 2, 2*e, 3712), dtype=torch.int32, device=device)
+        self.tail_v = torch.empty((4, 2, e), device=device)
+        self.tail_vs = torch.empty_like(self.tail_v)
+        self.meta = {name: torch.empty((4, t, e), dtype=dtype, pin_memory=True) for name, dtype in (
+            ('episode_id', torch.int64), ('decision_index', torch.int32), ('pair_id', torch.int64),
+            ('first_side', torch.bool), ('opponent_slots', torch.int64), ('dones', torch.bool),
+            ('faults', torch.uint8), ('rewards', torch.float32), ('short_rewards', torch.float32))}
+        self.meta['accepted'] = torch.empty((4, t, e, 2), dtype=torch.bool, pin_memory=True)
+        self.host = {key: val.numpy() for key, val in self.meta.items()}
+
+    def finish(self):
+        fields = {k: v.to(self.packed.device, non_blocking=True) for k, v in self.meta.items()}
+        valid = fields['accepted'].all(-1) & (fields['faults'] == 0)
+        fields['rewards'].masked_fill_(~valid, 0)
+        can_act = (self.packed[:, :, :self.oracle.size(2), 176] & 63) != 0
+        free = can_act & torch.cat((valid, valid[..., :valid.size(2)//2]), -1)
+        return RolloutBatch(self.packed, self.oracle, self.both_actions, self.old_logp, **fields,
+                            valid=valid, transition_mask=valid & ~fields['dones'], free=free,
+                            v=self.v, vs=self.vs, tail_packed=self.tail_packed,
+                            tail_v=self.tail_v, tail_vs=self.tail_vs)

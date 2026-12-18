@@ -1,0 +1,71 @@
+"""Schema 4.2 fingerprints and lossless public EffectOracle transport."""
+from hashlib import sha256
+from pathlib import Path
+
+import numpy as np
+
+from sim.crsim_vecenv_v2 import (
+    CRSIM_V4_SCHEMA_MAJOR as SCHEMA_MAJOR, CRSIM_V4_SCHEMA_MINOR as SCHEMA_MINOR,
+    CRSIM_V4_STRIDE_U32 as STRIDE_U32, DEFAULT_TABLES_BIN_PATH as TABLES,
+    v4_bucket_caps,
+)
+
+ROOT = Path(__file__).resolve().parents[3]
+WEIGHTS = ROOT / 'data/official_weights'
+ACTOR = WEIGHTS / 'actor_u008100.npz'
+PINS = {
+    TABLES: '9bfbf96d4932b721360edccfac6dbaeeb1ab6c1c31c12595a81c977bb491608d',
+    ACTOR: 'f6cdb92923ff4c8d8013bd33b068d7bab02b3f059f8dff25cedc08b87f3b539e',
+    ACTOR.with_suffix('.json'): '3d4bf47e10dcb2c9e35792e4bbf3da974e17e31f74fdd2e3753262fa62a2bb09',
+    WEIGHTS/'static_tab_v4.npy': 'c98bb7b8eebee99e1c7691fd7db63c490035fd8eb1d655ba9a81b118f658848b',
+    WEIGHTS/'card_desc_v4.npy': '26935ca71c60366aa4ea5006f60ead63a61a09ca7c715281bc5e5994d16082a5',
+}
+CONTRACT = dict(
+    schema_sha256='40ea77ad4d4d5741160a1901549bfff45dd888557195d49a03c3f6bc731cb373',
+    crtb_sha256=PINS[TABLES],
+    static_tab_sha256='dfd039e30c5d0aaf435d2d48eb7ee409eeb8cb51adfe6c7e67b223e17a8855b7',
+    card_desc_sha256='465574b70c681285e4a22431b2edfc4df8b4903aa9f35643c20d52dd24abd696',
+    layout_sha256='cbf749f5c3d9450afd66fa15e09c562021dd95df42f7efd9a77dbf40d37ff343',
+    observer_abi_version=3, ghost_horizon=60, ghost_idle_mode=1, weights_unbaked_t1=True,
+    cap_tile=10.0, profile='apex_18m_7way', actor_param_count=19590225,
+)
+
+
+def verify_files(actor=ACTOR):
+    hashes = {}
+    for path, pin in PINS.items():
+        if path in (ACTOR, ACTOR.with_suffix('.json')) and Path(actor).resolve() != ACTOR:
+            continue
+        hashes[path.name] = sha256(path.read_bytes()).hexdigest()
+        if hashes[path.name] != pin:
+            raise ValueError(f'SHA-256 mismatch for {path}')
+    return hashes
+
+
+def encode_h2c(packed, dense):
+    """ROLE_CHIP order. Compact playable hand cards per chip, then zero pad."""
+    n = len(packed)
+    if (n % 16 or packed.shape != (n, STRIDE_U32) or dense.shape != (n, 4, 576, 4)
+            or packed.dtype != np.uint32 or dense.dtype != np.uint32):
+        raise ValueError('Expected 4 chips of paired seats, uint32 H1')
+    mask = ((packed[:, 176, None] >> np.arange(4)) & 1).astype(bool)
+    if (not np.array_equal(mask, packed[:, 104:176].reshape(n, 4, 18).any(-1))
+            or np.any(mask & ((packed[:, 1:5] & 65536) == 0)) or dense[~mask].any()):
+        raise ValueError('Invalid H1 masks or nonzero ineligible payload')
+    counts = mask.reshape(4, -1).sum(1)
+    cap = next(x for x in v4_bucket_caps(n // 8) if x >= max(counts))
+    compact = np.zeros((4, cap, 576, 4), np.uint32)
+    for chip, rows in enumerate(np.split(dense, 4)):
+        compact[chip, :counts[chip]] = rows[np.split(mask, 4)[chip]]
+    return compact, counts
+
+
+def check_oracles(h1, h2):
+    if h1.fault.any() or h2.fault.any():
+        raise RuntimeError('Observer fault')
+    np.testing.assert_array_equal(h1.packed, h2.packed)
+    compact, counts = encode_h2c(h1.packed, h1.oracle)
+    np.testing.assert_array_equal(counts, h2.counts)
+    np.testing.assert_array_equal(compact, h2.oracle)
+    np.testing.assert_array_equal(h1.oracle, h2.expand_h2c())
+    return int(counts.sum())

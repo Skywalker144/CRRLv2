@@ -1,0 +1,10 @@
+/data/
+/sim/build/*
+!/sim/build/tables_17.456.261210.bin
+*.so
+*.o
+*.py[cod]
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.coverage

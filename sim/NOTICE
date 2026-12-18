@@ -1,0 +1,16 @@
+CR-Kata-v2 simulator (sim/)
+
+The C++17 engine in sim/src and sim/include is a port of crforge
+(https://github.com/voonhous/crforge, commit c82e2d0f),
+Copyright 2025-2026 voonhous, licensed under the Apache License, Version 2.0.
+Ported functions and modules name the crforge source file and commit they were
+read from. A copy of the Apache License 2.0 is in sim/LICENSE-APACHE-2.0.
+
+Modifications, the C ABI (sim_capi_v2), the Schema 4.2 observer, the public
+EffectOracle and the PhysGhost projection are Copyright (c) 2026 chen-006 and
+are distributed under the same Apache License 2.0 as the upstream code.
+
+Clash Royale is a game created and published by Supercell Oy. "Clash Royale",
+"Supercell", and related names, characters, and imagery are trademarks of
+Supercell Oy. This project is an independent fan-made research project and is
+not affiliated with, endorsed by, or associated with Supercell in any way.
