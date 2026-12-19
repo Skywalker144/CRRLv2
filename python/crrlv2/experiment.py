@@ -39,7 +39,7 @@ def experiment_plan(config, work_dir=None):
             s is not None and not re.fullmatch(r'\d+|(?:GPU|MIG)-[\w-]+', s) for s in slots):
         raise ValueError('Expected distinct local CUDA indices or UUIDs')
     shared = opts.get('shared_init', True)
-    arms, groups = [], {}
+    arms, groups, views = [], {}, []
     manifest = directory/'plan.json'
     previous = {a['name']:a['config'] for a in json.loads(manifest.read_bytes())['arms']} if manifest.exists() else {}
     for name, relative in sections['arms'].items():
@@ -47,6 +47,7 @@ def experiment_plan(config, work_dir=None):
             raise ValueError('Invalid arm name')
         profile = (origins['arms', name].parent/relative).resolve()
         cfg = load_profile(profile)
+        views.append(cfg.observation)
         key = ApexConfig(cfg.profile).name
         if shared:
             if key in groups and groups[key]['seed'] != cfg.seed:
@@ -59,6 +60,8 @@ def experiment_plan(config, work_dir=None):
     ev, evaluation = sections['evaluation'], None
     if ev and ev.get('enabled',True):
         from .autoelo import load_evaluation
+        from .env.schema import match_protocol
+        match_protocol(views)
         if not ev.get('config') or len(arms)<2:
             raise ValueError('AutoElo needs an evaluation config and at least two arms')
         evaluation = load_evaluation(origins['evaluation','config'].parent/ev['config'])
