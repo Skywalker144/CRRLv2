@@ -17,6 +17,7 @@ struct SeatV4 {
     uint32_t* w;
     uint8_t fault = 0;
     int overflow = 0;
+    bool strict = false;
 };
 
 #include "oracle_v4.hpp"
@@ -196,6 +197,8 @@ inline void write_row_v4(const CrSimV2Tables& ct, WorkerWorkspaceV2& ws, EnvInst
     auto& eng = *ws.engine;
     const auto& st = env.state;
     const bool priv = (out.flags & 1u) != 0;
+    const bool strict = out.flags & CRSIM_V4_STRICT_HUMAN;
+    if (strict) horizon = 0;
     BoardV4 board(eng, st);
     bool need_god[2]{};
     GodGhostWorldResult gr{};
@@ -221,9 +224,15 @@ inline void write_row_v4(const CrSimV2Tables& ct, WorkerWorkspaceV2& ws, EnvInst
         const bool drop = drop_v4(out, i, s);
         const int h = drop ? 0 : horizon;
         const bool inject = out.sentinel_env == i && s == first_v4(out, i);
+        if (strict) {
+            // WAITING buildings must not change either the mask or hand f[3].
+            board.mask_n = eng.collect_mask_entities_readonly(st, board.masks, MAX_ENTITIES, s);
+            board.topo_hash = compute_deploy_topo_hash(board.masks, board.mask_n);
+        }
         SeatV4 v{ct, eng, env, *ws.ghost_scratch[1], s, board.tw, board.masks, board.mask_n,
                  board.topo_hash, reuse ? &shared : nullptr, need_god[s] ? &gr : nullptr,
                  ability && h != 0, priv, drop, h, idle, out.packed_u32 + r * core_v4};
+        v.strict = strict;
         write_seat_v4(v, *ws.ghost_scratch[0], ws.trace.get(),
                       out.oracle_mode ? out.oracle_u32 + r * dense_v4 : nullptr,
                       stats, out.out_stats != nullptr, inject ? &out : nullptr);
