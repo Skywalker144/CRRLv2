@@ -17,8 +17,8 @@ import torch
 
 from ..models import ApexActor, ApexConfig, DualLaneCritic
 from ..models.export import AUX_KEYS, export_actor
-from ..publication import publish
-from ..provenance import fingerprints, identity, lease, reconcile, validate_identity
+from ..publication import observation_from_manifest, publish
+from ..provenance import effective_config, fingerprints, identity, lease, reconcile, validate_identity
 from . import checkpoint as cp
 from .collector import Collector
 from .health import Health, opening
@@ -188,7 +188,7 @@ def train(cfg, run_dir, *, updates=None, max_hours=None, resume=False, weights=N
 
 def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stopping,
            shared_init, publish_history):
-    config, hashes = asdict(cfg), fingerprints()
+    config, hashes = asdict(cfg), fingerprints(cfg)
     if cfg.eval_every:
         opponent = Path(cfg.eval_opponent)
         hashes['eval_npz'] = cp.digest(opponent)
@@ -204,12 +204,15 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
     if resume:
         if not manifest.exists():
             # The initial checkpoint may have committed just before config.json.
-            _, initial = cp.load(root, config=config, verify_only=True)
-            if initial['update'] != 0 or initial['hashes'] != dict(hashes, run_id=initial['hashes']['run_id']):
+            _, initial = cp.load(root, verify_only=True)
+            config = effective_config(cfg, initial['config'])
+            if (initial['config'] != config or initial['update'] != 0 or
+                    initial['hashes'] != dict(hashes, run_id=initial['hashes']['run_id'])):
                 raise ValueError('Missing run manifest')
             cp.atomic(manifest, cp.canonical(dict(config=config, hashes=hashes,
                       origin=initial['summary']['origin'], run_id=initial['hashes']['run_id'])))
         doc = validate_identity(manifest, cfg, hashes)
+        config = doc["config"]
     else:
         if cp.initial_head(folder) is not None:
             raise FileExistsError('Existing run, use --resume or another run directory')
@@ -225,11 +228,11 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
     torch.utils.deterministic.fill_uninitialized_memory = False
     a_seed, c_seed = np.random.SeedSequence(cfg.seed).spawn(2)
     if weights:
-        actor = ApexActor.from_npz(weights, seed=a_seed)
+        actor = ApexActor.from_npz(weights, seed=a_seed, **asdict(cfg.observation))
         if actor.cfg != ApexConfig(cfg.profile):
             raise ValueError('weights profile mismatch')
     else:
-        actor = ApexActor(cfg.profile, seed=a_seed)
+        actor = ApexActor(cfg.profile, seed=a_seed, **asdict(cfg.observation))
     critic = DualLaneCritic(seed=c_seed)
     if shared_init and not resume:
         load_params(actor, shared['actor'])
@@ -273,8 +276,11 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
         prefix = folder/'policies'/f'actor_u{learner.update_index:06d}.npz'
         if not resume or not prefix.exists() or not prefix.with_suffix('.json').exists():
             publish(folder/'policies', actor, learner.update_index)
-        elif cp.digest(prefix) != json.loads(prefix.with_suffix('.json').read_bytes())['npz_sha256']:
-            raise ValueError('Published checkpoint policy digest mismatch')
+        else:
+            meta = json.loads(prefix.with_suffix('.json').read_bytes())
+            if (cp.digest(prefix) != meta['npz_sha256'] or meta['update'] != learner.update_index
+                    or meta['profile'] != actor.cfg.name or observation_from_manifest(meta) != cfg.observation):
+                raise ValueError('Published checkpoint policy digest or contract mismatch')
     if resume and learner.update_index:
         u = learner.update_index
         if cfg.eval_every and u % cfg.eval_every == 0:
