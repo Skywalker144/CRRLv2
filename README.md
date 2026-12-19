@@ -42,6 +42,8 @@ conda run --no-capture-output -n pytorch python -m pytest -q -s
 
 ## 模型与采集
 
+研究配置可独立启用 5 tick 反应延迟与 Strict Human-S0。见 [A1 时序、字段表和门禁](docs/human_protocol.md) 与 [双开关冒烟配置](configs/human_s0_smoke/run.cfg)。默认沿用现有 D20 或 D25 协议。
+
 从根目录以 `PYTHONPATH=python` 运行 Python。以下示例使用 32 个常驻环境，每局决策 32 次。CLI 默认使用完整尺寸，支持同一组卡池与排除开关。
 
 ```python
@@ -73,7 +75,9 @@ export_actor("data/models/actor.npz", actor, update=8100)
 | `packed`、`masks` | [4,T,2E,3712] 的 int32 原始位，掩码为第 104 至 176 字的视图 |
 | `oracle` | [4,T,3E/2,4,576,4]，仅存学习席 |
 | `both_actions`、`actions`、`old_logp` | 双席动作、学习席动作视图、学习席的槽位与条件落点 logp，末维均为 2 |
-| `valid`、`transition_mask`、`free` | 两席动作均接受且无故障、有效且未终局的 t→t+2 连接、学习席有效且有非 WAIT 动作 |
+| `critic_packed` | 当前双席特权包，两个研究开关均关闭时与 `packed` 共享存储 |
+| `accepted`、`stale_rejected` | 引擎原始裁决、延迟观测下合法但提交被拒的席位 |
+| `valid`、`transition_mask`、`free` | 双席均接受或过期拒绝且无故障、有效且未终局的 t→t+2 连接、学习席有效且有非 WAIT 动作 |
 | `first_side`、`opponent_slots`、`pair_id`、`episode_id`、`decision_index` | [4,T,E]，对手 ID 为 −1 表示自博弈，局号为 2×配对号加换边序号 |
 | `rewards`、`short_rewards`、`v`、`vs` | 逻辑第一席的零和终局奖励、短期奖励与两项冻结估值，第二席取反 |
 | `tail_packed`、`tail_v`、`tail_vs` | 时间轴长度为 2，按 Bank 顺序保存下一拍的观测和估值 |
