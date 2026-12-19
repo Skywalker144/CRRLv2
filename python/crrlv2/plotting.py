@@ -490,8 +490,12 @@ def plot_autoelo(folder, result):
     folder = _output(folder)
     rows = result['timeline']
     arms = list(dict.fromkeys(r['arm'] for r in rows))
-    status = (f"{len(arms)} arms   ·   {len(rows)} policies   ·   "
+    status = (f"{len(arms)} arm{'s' if len(arms)!=1 else ''}   ·   {len(rows)} policies   ·   "
               f"{len(result.get('matches', []))} paired comparisons   ·   Mean Elo 1,000")
+    if result.get('partial_history'):
+        status += '   ·   Partial history'
+    if 'elo_ci95' in result:
+        status += '   ·   Shading shows 95% bootstrap CI'
     with rc_context(STYLE):
         fig, axes = _canvas(1, 2, 'AutoElo   ·   Bradley–Terry Ratings', status, 7., 4.6)
         for ax, field, label in zip(axes, ('update', 'elapsed'), ('Update', 'Training time (h)')):
@@ -501,9 +505,34 @@ def plot_autoelo(folder, result):
                 if field == 'elapsed' and _number(x):
                     x /= 3600
                 _append(data, r['arm'], x, r.get('elo'))
-            _panel(ax, 'Elo by '+label.lower(), data, [(a, a) for a in arms],
-                   xlabel=label, fmt=',.1f', styles=('-', '--'))
+            ax.set_xlabel(label)
+            ax.xaxis.set_major_locator(MaxNLocator(nbins=6,integer=field=='update'))
+            _axis(ax,',.1f')
+            lines = []
+            for i,arm in enumerate(arms):
+                x,y = _xy(data,arm)
+                color = COLORS[i%len(COLORS)]
+                ci = [r['elo_ci95'] for r in rows if r['arm']==arm and 'elo_ci95' in r]
+                if ci and len(ci)==len(x):
+                    ax.fill_between(x,*np.asarray(ci).T,color=color,alpha=.16,lw=0)
+                lines.append(ax.plot(x,y,color=color,lw=1.8,marker='o',ms=3,
+                                     label=f'{arm}  {y[-1]:,.1f}')[0])
+            _heading(ax,'Elo by '+label.lower(),lines)
         paths = [_save(fig, folder, 'elo.png')]
+        matrices = result.get('deck_matrix')
+        if matrices:
+            cols = min(2,len(matrices))
+            fig, axes = _canvas(math.ceil(len(matrices)/cols),cols,'Classic6   ·   Final Deck Scores',
+                'Blue rows vs red columns   ·   Score and game count   ·   Draws count as half a win',8.,5.3)
+            for ax,(name,m) in zip(axes,matrices.items()):
+                labels = [DECK_LABELS[k] for k in m['labels']]
+                scores = np.array([[c['score'] if c else np.nan for c in row] for row in m['cells']])
+                _heatmap(ax,name,scores,labels,counts=np.full(scores.shape,m['pairs']))
+                for j in range(len(labels)):
+                    ax.text(j,j,'N/A',color=REFERENCE,ha='center',va='center',fontsize=8.5)
+            for ax in axes[len(matrices):]:
+                ax.set_visible(False)
+            paths.append(_save(fig,folder,'deck_matrix.png'))
         if 'final' in result:
             final = result['final']
             labels = final.get('labels') or arms
