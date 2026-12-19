@@ -5,13 +5,14 @@ from time import perf_counter
 from itertools import combinations
 import json
 import math
+import re
 from pathlib import Path
 
 import numpy as np
 
 from .evaluation import BLOCK, SAMPLER, evaluate, play_pooled, summary_counts
 from .env.decks import CLASSIC6, fixed, sample_pair
-from .env.schema import Observation, ENGINE_VERSION, VIEW_VERSION
+from .env.schema import Observation, match_protocol
 from .publication import observation_from_manifest
 from .models import ApexConfig
 from .models.apex_deploy import ACTOR_FORMAT, temperatures
@@ -23,7 +24,8 @@ from .training import checkpoint as cp
 DEFAULTS = dict(pairs=8, seed=7301, stride=1, neighbors=1, final_cross=True,
                 temperature='standard', prd_exploration_gamma=.4, prior_games=2., match_by='update',
                 skip_strides='', anchor_first=False, precision='bf16_compensated',
-                pool_envs=256, workers=16, bootstrap=1000, deck_matrix_pairs=0)
+                pool_envs=256, workers=16, bootstrap=1000, deck_matrix_pairs=0,
+                stratified_decks=True, cross_milestones='')
 
 
 def _strides(cfg):
@@ -36,8 +38,17 @@ def _strides(cfg):
     return jumps
 
 
+def _milestones(cfg):
+    raw = cfg.get('cross_milestones','').strip()
+    points = set(map(int,raw.split(','))) if raw else set()
+    if any(u<0 for u in points):
+        raise ValueError('Expected nonnegative cross_milestones')
+    return points
+
+
 def _validate(cfg):
     _strides(cfg)
+    _milestones(cfg)
     if (not 0<=cfg['seed']<=2**64-max(cfg['pairs'],30*cfg['deck_matrix_pairs'])
             or min(cfg['pairs'],cfg['stride'],cfg['pool_envs'],cfg['workers'])<1
             or cfg['workers']>128 or min(cfg['bootstrap'],cfg['deck_matrix_pairs'],cfg['neighbors'])<0
@@ -65,6 +76,8 @@ def _history(arm):
     _, head = cp.load(folder/'checkpoints', config=arm['config'],
                       hashes=dict(doc['hashes'],run_id=doc['run_id']), verify_only=True)
     times = {0:0.}
+    frames = {0:0}
+    gpu = None
     elapsed = 0.
     with (folder/'metrics.jsonl').open() as stream:
         for line in stream:
@@ -78,6 +91,12 @@ def _history(arm):
                 raise ValueError('Discontinuous arm history')
             elapsed += row['wall_s']
             times[row['update']] = elapsed
+            frames[row['update']] = row.get('frames')
+            if row['update']==1:
+                gpu = (row.get('collector') or {}).get('gpu')
+                match = re.search(r'RTX\s*(\d{4})',gpu or '',re.I)
+                if match:
+                    gpu = match[1]
     if len(times) != head['update'] + 1:
         raise ValueError('Missing committed training rows')
     entries = []
@@ -99,7 +118,7 @@ def _history(arm):
                 (partial and meta['format']!=ACTOR_FORMAT) or type(meta['update']) is not int or
                 meta['update'] != u or meta['npz_sha256'] != cp.digest(path) or u not in times):
             raise ValueError(f'Invalid published policy {path}')
-        entries.append(dict(arm=arm['name'], update=u, elapsed=times[u], path=str(path),
+        entries.append(dict(arm=arm['name'], update=u, elapsed=times[u], frames=frames[u], gpu=gpu, path=str(path),
                             sha256=meta['npz_sha256'], manifest=sha256(raw).hexdigest(), observation=asdict(obs)))
     entries.sort(key=lambda e:e['update'])
     updates = {e['update'] for e in entries}
@@ -145,7 +164,13 @@ def selection(plan, settings):
                     break
                 connect(first,history[i+step])
     field = settings['match_by']
+    milestones = _milestones(settings)
     for x,y in combinations(histories,2):
+        for a in x:
+            if entries[a]['update'] in milestones:
+                for b in y:
+                    if entries[b]['update'] in milestones:
+                        connect(a,b)
         for a,b in ((x,y),(y,x)):
             for name in a:
                 nearby = min(b, key=lambda k:(abs(entries[k][field]-entries[name][field]),entries[k]['update']))
@@ -290,21 +315,37 @@ def _matrix(games, pairs):
     return dict(labels=labels,pairs=pairs,cells=cells)
 
 
+def _openings(cfg,rules):
+    rng = np.random.default_rng(cfg['seed'])
+    count = cfg['pairs']
+    if rules['pool']!='classic6' or not cfg['stratified_decks']:
+        return [sample_pair(rng=rng,**rules) for _ in range(count)]
+    decks = [fixed(name,exclude7=rules['exclude7'],exclude8=rules['exclude8']) for name in CLASSIC6]
+    rows = []
+    while len(rows)<count:
+        # Orient the ring at distances 1 and 2, then split the three diameters.
+        # Every first half has blue counts 3,3,3,2,2,2 and covers all matchups.
+        d = [decks[i] for i in rng.permutation(6)]
+        half = [(d[i],d[(i+k)%6]) for k in (1,2,3) for i in range(3 if k==3 else 6)]
+        rng.shuffle(half)
+        rows.extend(half)
+        rng.shuffle(half)
+        rows.extend((b,a) for a,b in half)
+    return rows[:count]
+
+
 def _matches(folder,entries,edges,finals,cfg,rules,stopping):
     from .env.engine import library
     names = list(entries)
     ids = {name:i for i,name in enumerate(names)}
-    delays = {e['observation']['command_delay_ticks'] for e in entries.values()}
-    if len(delays)!=1:
-        raise ValueError('Mismatched command_delay_ticks')
-    common = dict(abi=fingerprints(), engine=cp.digest(library()),engine_semantics_version=ENGINE_VERSION,
-                  observation_view_version=VIEW_VERSION, command_delay_ticks=next(iter(delays)), rules=rules,
+    views = [Observation(**e['observation']) for e in entries.values()]
+    protocol = match_protocol(views)
+    common = dict(abi=fingerprints(), engine=cp.digest(library()), **views[0].versions, **protocol, rules=rules,
                   seed=cfg['seed'], temperature=cfg['temperature'], precision=cfg['precision'],
-                  sampler=SAMPLER, block=BLOCK)
+                  sampler=SAMPLER, block=BLOCK, stratified_decks=cfg['stratified_decks'])
     def identity(name):
         return {k:entries[name][k] for k in ('sha256','manifest','observation')}
-    rng = np.random.default_rng(cfg['seed'])
-    openings = [sample_pair(rng=rng,**rules) for _ in range(cfg['pairs'])]
+    openings = _openings(cfg,rules)
     paired = [(i,1-i,cfg['seed']+k,d) for k,d in enumerate(openings) for i in (0,1)]
     count = cfg['deck_matrix_pairs'] if rules['pool']=='classic6' else 0
     decks = [fixed(name) for name in CLASSIC6]
@@ -339,14 +380,14 @@ def _matches(folder,entries,edges,finals,cfg,rules,stopping):
             done[task] = _compare(folder,key,specs,[games[k] for k in range(len(specs))])
             del pending[task]
             cp.atomic(folder/'PROGRESS.md', f"# AutoElo\n\nCompleted {len(done)} of {len(tasks)} batches.\n".encode())
-    play_pooled(list(entries.values()), jobs, cfg, complete, stopping)
+    stats = play_pooled(list(entries.values()), jobs, cfg, complete, stopping) or {}
     elapsed = perf_counter()-start
     if pending:
         return None
     records = [dict(left=a,right=b,**done[a,b]) for a,b in edges]
     matrices = {a:_matrix(done[a,],count) for a in finals} if count else {}
     return records,matrices,dict(cache_hits=hits, simulated_games=len(jobs), seconds=elapsed,
-                                 games_per_second=len(jobs)/max(elapsed,1e-9),sampler=SAMPLER)
+                                 games_per_second=len(jobs)/max(elapsed,1e-9),sampler=SAMPLER,block=BLOCK,**stats)
 
 
 def run_autoelo(work_dir=None, config=None, dry_run=False, *, plan=None, stopping=None,
@@ -399,8 +440,8 @@ def run_autoelo(work_dir=None, config=None, dry_run=False, *, plan=None, stoppin
     rules = {k:plan['arms'][0]['config'][k] for k in ('pool','deck','exclude7','exclude8')}
     if any(any(a['config'][k]!=v for k,v in rules.items()) for a in plan['arms']):
         raise ValueError('Mismatched evaluation pools')
-    if len({a['config'].get('command_delay_ticks',20) for a in plan['arms']})!=1:
-        raise ValueError('Mismatched command_delay_ticks')
+    protocol = match_protocol(Observation(**{k:a['config'][k] for k in asdict(Observation()) if k in a['config']})
+                              for a in plan['arms'])
     if dry_run and run_dir is None and not manifest.exists():
         return dict(settings=settings, arms=plan['arms'], work_dir=str(root))
     entries,edges,finals = selection(plan,settings)
@@ -413,7 +454,7 @@ def run_autoelo(work_dir=None, config=None, dry_run=False, *, plan=None, stoppin
         records,matrices,stats = measured
         result = fit(entries,records,finals,settings)
         result.update(deck_matrix=matrices,partial_history=partial,performance=stats,
-                      command_delay_ticks=next(iter(entries.values()))['observation']['command_delay_ticks'])
+                      **protocol)
         cp.atomic(folder/'results.json',cp.canonical(result))
         _report(folder,result)
         plot_autoelo(folder,result)
@@ -426,12 +467,15 @@ def _report(folder,result):
     lines = ['# AutoElo','',f"partial_history={result['partial_history']} · D{result['command_delay_ticks']} · "
              f"{cfg['precision']} · {cfg['temperature']} · seed {cfg['seed']}",
              '',f"{len(result['matches'])} comparisons · {cfg['pairs']} openings each · {cfg['bootstrap']} paired bootstrap draws",
-             '',f"{perf['simulated_games']} new games in {perf['seconds']:.2f} s · {perf['cache_hits']} cache hits",
+             '',f"{perf['simulated_games']} new games in {perf['seconds']:.2f} s · "
+             f"{perf['games_per_second']:.2f} games/s · {perf['cache_hits']} cache hits",
              '', 'Elo is centered at 1000. Both legs of each opening are resampled together within each edge.',
-             '', '| Arm | Update | Training seconds | Joint BT Elo | elo_ci95 |','|---|---:|---:|---:|---:|']
+             '', '| Arm | GPU | Update | Frames | Training seconds | Joint BT Elo | elo_ci95 |',
+             '|---|---|---:|---:|---:|---:|---:|']
     for row in result['timeline']:
         ci = ', '.join(f'{x:.2f}' for x in row.get('elo_ci95', []))
-        lines.append(f"| {row['arm']} | {row['update']} | {row['elapsed']:.3f} | {row['elo']:.2f} | [{ci}] |")
+        lines.append(f"| {row['arm']} | {row.get('gpu') or '—'} | {row['update']} | "
+                     f"{row.get('frames')} | {row['elapsed']:.3f} | {row['elo']:.2f} | [{ci}] |")
     if 'final' in result:
         end = result['final']
         finals = end['labels']
