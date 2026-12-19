@@ -3,7 +3,7 @@
 // no calls to step(), and no consumption of the live or WAIT random stream.
 #pragma once
 namespace effects_v4 {
-constexpr int delay = PLAYER_CMD_PLAY_DELAY_TICKS;
+
 constexpr int step_ms = PROJ_STEP_MS;
 constexpr int ticks(int ms) noexcept { return ms > 0 ? (ms + step_ms - 1) / step_ms : 0; }
 inline int dist(int x, int y) noexcept { return fixed::guarded_distance(x, y); }
@@ -414,6 +414,7 @@ struct Frame {
     const CrSimV2Tables& ct;
     BattleEngine& eng;
     const BattleState& pub;
+    const int delay = pub.command_delay_ticks;
     const WorldPhysGhostRollout* ghost;
     const uint32_t* w;
     int side, sign, horizon, count=0, defs=0, threats=0;
@@ -440,7 +441,7 @@ struct Frame {
         const auto& p=ct.tables.projectiles[card.pid];
         const int count=c.multiple_projectiles, jitter=p.radius*6/10;
         const int limit=c.radius*9/10;
-        BattleRandom rng=ghost && horizon>=delay ? BattleRandom(ghost->rng20) : pub.rng;
+        BattleRandom rng=ghost && horizon>=delay ? BattleRandom(ghost->rng_at_launch) : pub.rng;
         pattern.resize(size_t(count)*c.projectile_waves);
         for (int wave=0; wave<c.projectile_waves; ++wave) {
             for (int j=0;j<count;++j) {
@@ -656,7 +657,7 @@ inline void UnitPlan::init(const Frame& f,int row) {
                          dc.summon_deploy_delay_second_ms,dc.unit.building,
                          k<groups ? 0 : dc.listed[k-groups].delay_ms).wait_ms);
         }
-        m.n=m.travel ? 0 : sample(f,m,delay+m.wait+m.deploy,m.contacts);
+        m.n=m.travel ? 0 : sample(f,m,f.delay+m.wait+m.deploy,m.contacts);
     }
 }
 
@@ -1141,7 +1142,7 @@ struct Cast {
             // Tunneling has tile-dependent arrival. For other cards the
             // entire target list and all reference locks were sampled once.
             P::Contact scratch[BW_MAX_CHARACTERS];
-            const bool dynamic=m.travel || offset!=delay;
+            const bool dynamic=m.travel || offset!=f.delay;
             const auto* contacts=dynamic ? scratch : m.contacts;
             const int n=dynamic ? P::sample(f,m,end,scratch) : m.n;
             for (int j=0;j<n;++j) {
@@ -1325,7 +1326,7 @@ inline Channels evaluate(const Frame& f, const Card& card, int tile, bool even, 
     int tx,ty,x,y;
     self_tile_to_world_tile(f.side,tile%18,tile/18,even,tx,ty);
     world_tile_to_world_units(tx,ty,even,x,y);
-    Cast cast(f,delay,trace);
+    Cast cast(f,f.delay,trace);
     return cast.run(card,x,y,even);
 }
 } // namespace effects_v4

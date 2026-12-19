@@ -1463,7 +1463,7 @@ struct WorldPhysGhostRollout {
     GhostAbilityBaseline30 base30{};
     // The dense trace is allocated once per V4 worker, never on V3's stack.
     WorldGhostSnapshot* every5 = nullptr;
-    int horizon = 0, rng20 = 0;
+    int horizon = 0, rng_at_launch = 0;
     float flight_king[2]{};
     bool fault = false;
 };
@@ -1715,7 +1715,7 @@ void run_phys_ghost_rollout(
     out.horizon = horizon;
     if (trace) {
         out.ghost_rng_seed = sanitize_for_public_ghost(src, scratch, observer_side, scrub_both_sides);
-        out.rng20 = scratch.rng.state;
+        out.rng_at_launch = scratch.rng.state;
         for (int k = 0; k <= horizon / 5; ++k) {
             trace[k].count = 0;
             std::memset(trace[k].index, 0, sizeof(trace[k].index));
@@ -1770,7 +1770,7 @@ void run_phys_ghost_rollout(
         }
         if (trace && step <= horizon && step % 5 == 0) {
             capture_world_ghost_snapshot(scratch, tbl, trace[step / 5], &eng);
-            if (step == 20) out.rng20 = scratch.rng.state;
+            if (step == src.command_delay_ticks) out.rng_at_launch = scratch.rng.state;
         }
         // A terminal state is a fixed point. Fill all remaining checkpoints
         // from it without invoking the engine again.
@@ -3417,6 +3417,7 @@ struct CrSimV2VecEnv {
 
     const CrSimV2Tables* tables = nullptr;
     CrSimV2VecEnvConfig cfg{};
+    int32_t command_delay_ticks = COMMAND_DELAY_TICKS;
     int ghost_horizon = CRSIM_V2_GHOST_T3;
     int idle_mode = 0;
     ~CrSimV2VecEnv() { shutdown(); }
@@ -3558,6 +3559,7 @@ struct CrSimV2VecEnv {
             b_tids, b_flags, MAX_DECK_SIZE,
             r_tids, r_flags, MAX_DECK_SIZE);
 
+        env.state.command_delay_ticks = command_delay_ticks;
         env.history.reset(eng, env.state);
         int32_t start_elx = env.state.match.timeline.row.starting_elixir;
         for (int s = 0; s < 2; ++s) {
@@ -4786,7 +4788,7 @@ CRSIM_V2_API int32_t crsim_v2_battle_debug_perturb_private_state(
                 int32_t wx = 0, wy = 0;
                 world_units_to_self_units(ts, tx_s * 1000 + 500, ty_s * 1000 + 500, wx, wy);
                 int32_t gtick = std::max(1, st.tick);
-                battle->engine->queue_play(st, gtick, gtick + COMMAND_DELAY_TICKS, ts, cid, lvl, wx, wy);
+                battle->engine->queue_play(st, gtick, gtick + st.command_delay_ticks, ts, cid, lvl, wx, wy);
             }
         }
     }
@@ -4804,7 +4806,18 @@ CRSIM_V2_API CrSimV2VecEnv* crsim_v2_vecenv_create(
         set_last_error("crsim_v2_vecenv_create: tables or cfg is null");
         return nullptr;
     }
-    if (cfg->num_envs <= 0 || cfg->decision_ticks <= 0) {
+    int32_t decision = cfg->decision_ticks, delay = COMMAND_DELAY_TICKS;
+    if (decision == CRSIM_VEC_CONFIG_EXT_MAGIC) {
+        const auto* ext = reinterpret_cast<const CrSimV2VecEnvConfigExt*>(cfg);
+        if (ext->struct_size != sizeof(*ext) || ext->version != 1 ||
+            (ext->command_delay_ticks != 20 && ext->command_delay_ticks != 25)) {
+            set_last_error("crsim_v2_vecenv_create: unsupported extended config");
+            return nullptr;
+        }
+        decision = ext->decision_ticks;
+        delay = ext->command_delay_ticks;
+    }
+    if (cfg->num_envs <= 0 || decision <= 0) {
         set_last_error("crsim_v2_vecenv_create: num_envs and decision_ticks must be > 0");
         return nullptr;
     }
@@ -4818,7 +4831,8 @@ CRSIM_V2_API CrSimV2VecEnv* crsim_v2_vecenv_create(
         vec->cfg = *cfg;
         vec->num_envs = cfg->num_envs;
         vec->num_threads = std::min(cfg->num_threads, cfg->num_envs);
-        vec->decision_ticks = cfg->decision_ticks;
+        vec->decision_ticks = vec->cfg.decision_ticks = decision;
+        vec->command_delay_ticks = delay;
         vec->base_seed = cfg->seed;
         vec->envs.resize(static_cast<size_t>(cfg->num_envs));
         vec->clone_seen.resize(vec->envs.size());
@@ -4871,6 +4885,7 @@ CRSIM_V2_API int32_t crsim_v2_vecenv_clone_rows(
         return -2;
     }
     if (src->tables != dst->tables || src->decision_ticks != dst->decision_ticks ||
+        src->command_delay_ticks != dst->command_delay_ticks ||
         src->legacy_teacher != dst->legacy_teacher ||
         src->ghost_horizon != dst->ghost_horizon || src->idle_mode != dst->idle_mode ||
         src->cfg.enable_phys_ghost != dst->cfg.enable_phys_ghost ||

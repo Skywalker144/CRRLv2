@@ -161,7 +161,7 @@ extern "C" CRSIM_V2_API int32_t collect_probe_run_trace(
                     pos.count = 0;
                     std::memset(pos.index, 0, sizeof(pos.index));
                     capture_world_ghost_snapshot(*wait, batch->tables.tables, pos, &eng);
-                    if (t == 20) wg.rng20 = wait->rng.state;
+                    if (t == p.root.command_delay_ticks) wg.rng_at_launch = wait->rng.state;
                 }
             }
             if (out[0]) continue;
