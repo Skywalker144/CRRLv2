@@ -64,7 +64,7 @@ def compute_returns(rollout) -> Returns:
     done = np.asarray(r["done"], bool)
     fault = np.asarray(r["fault"]) != 0
     accepted = np.asarray(r["accepted"], bool)
-    valid = ~fault & accepted.all(-1)
+    valid = ~fault & (accepted | rollout.get("stale_rejected", False)).all(-1)
     outcome = np.asarray(r["winner"], np.int32)
     if not np.isin(outcome[valid & done], [-1, 0, 1]).all():
         raise ValueError("invalid terminal winner")
@@ -187,7 +187,9 @@ def host_rollout(batch):
         return x.detach().cpu().numpy()
     side = host(batch.first_side)
     outcome = host(batch.rewards).astype(np.int32)*(1-2*side.astype(np.int32))
-    return dict(packed=host(batch.packed).view(np.uint32), first_side=side, winner=outcome,
+    # Labels, reservoir and both value targets follow the current state.
+    return dict(packed=host(batch.critic_packed).view(np.uint32), first_side=side, winner=outcome,
+                stale_rejected=host(batch.stale_rejected),
                 done=host(batch.dones), fault=host(batch.faults), accepted=host(batch.accepted),
                 short_rewards=host(batch.short_rewards), episode_id=host(batch.episode_id),
                 decision_index=host(batch.decision_index), v=host(batch.v), vs=host(batch.vs),
@@ -229,7 +231,8 @@ def prepare_targets(batch, replay: TerminalReplay, *, seed, critic_k=8, need_aux
         terminal_transitions=int(wdl_valid.sum()), engine_steps=int(valid.size),
         engine_faults=int(np.count_nonzero(~valid)), need_aux=bool(need_aux),
         faults=int(np.count_nonzero(r["fault"])),
-        rejected_seats=int(np.count_nonzero(~r["accepted"].astype(bool))),
+        rejected_seats=int(np.count_nonzero(~r["accepted"].astype(bool) & ~r["stale_rejected"])),
+        stale_rejected=int(r["stale_rejected"].sum()),
         replay_inserted=inserted, replay_size=len(replay),
         replay_samples=int(critic["is_replay"].sum()),
     )
