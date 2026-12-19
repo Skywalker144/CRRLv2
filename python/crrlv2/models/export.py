@@ -201,6 +201,9 @@ def import_actor(path=ACTOR, **kwargs):
 
 def export_actor(path, actor, *, update=None):
     from ..env.engine import Engine
+    from ..env.schema import Observation
+    if actor.observation != Observation():
+        raise ValueError('Deployment export requires the default observation contract')
     if Path(path).resolve() == ACTOR:
         raise ValueError('Refusing to overwrite the release reference')
     if update is None:
