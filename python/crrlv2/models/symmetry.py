@@ -35,12 +35,19 @@ def _public(u):
     return out
 
 
-def sanitize_public_obs(packed, *, use_phys_ghost=True, use_observer_ledger=True):
+def sanitize_public_obs(packed, *, use_phys_ghost=True, use_observer_ledger=True, strict_human_obs=False):
     """Filter only the Actor copy, before canonical orientation or any feature lookup.
 
     No ledger means no explicit opponent summaries, events or non-tower source
     IDs. Current entity grouping, order, own history and tower types are retained.
     """
+    if strict_human_obs:
+        # Only native selection can remove hidden entities before truncation.
+        # Reject unmarked inputs, including raw privileged training packets.
+        u = _public(packed.view(torch.int32))
+        torch._assert_async(((u[:, 178] & (1 << 20)) != 0).all(), 'Expected native Strict Human-S0')
+        u[:, 40:88] &= (1 << 19) - 1  # edge decodes to -1 for every _pair row
+        return u.view(packed.dtype)
     if use_phys_ghost and use_observer_ledger:
         return packed
     u = _public(packed.view(torch.int32))
@@ -105,7 +112,8 @@ def mirror_public(packed, oracle):
     bits = ((u[:, 104:176, None] >> shifts) & 1).reshape(-1, 4, 576)
     rev = mirror_tiles(bits, even).reshape(-1, 72, 32)
     v[:, 104:176] = (rev << shifts).sum(-1, dtype=torch.int32)
-    return v.view(packed.dtype), mirror_tiles(o, even).view(oracle.dtype)
+    mirrored = mirror_tiles(o, even) if o.numel() else o
+    return v.view(packed.dtype), mirrored.view(oracle.dtype)
 
 
 def canonical(u, o):
@@ -117,7 +125,8 @@ def canonical(u, o):
     first = (left != right).int().argmax(1, keepdim=True)
     x, y = left.gather(1, first), right.gather(1, first)
     flip = x > y
-    return torch.where(flip, b, a), torch.where(flip[..., None, None], other, o), flip, x == y
+    oriented = torch.where(flip[..., None, None], other, o) if o.numel() else o
+    return torch.where(flip, b, a), oriented, flip, x == y
 
 
 def restore(out, u, flip, tie):
