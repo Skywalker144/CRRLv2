@@ -69,6 +69,12 @@
         }
         for (int j : {16,19,22,25,28,31,34,37,46,48,50,52})
             if (f[j] > f[j+1]) std::swap(f[j], f[j+1]);
+        if (seat.strict) {
+            std::fill(f.begin()+7, f.begin()+12, 0.f);
+            std::fill(f.begin()+28, f.begin()+41, 0.f);
+            std::fill(f.begin()+42, f.begin()+54, 0.f);
+            std::fill(f.begin()+56, f.end(), 0.f);
+        }
         token(0, 1792, f);
     }
 
@@ -108,6 +114,7 @@
         f[36] = seat.ability && !seat.drop;
         f[37] = seat.idle / 2.f;
         f[38] = ghost_fault;
+        if (seat.strict) std::fill(f.begin()+19, f.end(), 0.f);
         token(23, 1793, f);
     }
 
