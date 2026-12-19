@@ -35,6 +35,52 @@ def _public(u):
     return out
 
 
+def sanitize_public_obs(packed, *, use_phys_ghost=True, use_observer_ledger=True):
+    """Filter only the Actor copy, before canonical orientation or any feature lookup.
+
+    No ledger means no explicit opponent summaries, events or non-tower source
+    IDs. Current entity grouping, order, own history and tower types are retained.
+    """
+    if use_phys_ghost and use_observer_ledger:
+        return packed
+    u = _public(packed.view(torch.int32))
+    dyn = u[:, 384:3200].view(torch.bfloat16).reshape(len(u), 88, 64)
+    if not use_phys_ghost:
+        u[:, 176] &= ~(1 << 18)
+        u[:, 178] &= 0x33
+        u[:, 240:288] = u[:, 192:240]
+        u[:, 288:336] = u[:, 192:240]
+        for start, end in ((28, 40), (43, 45), (46, 54)):
+            dyn[:, 0, start:end] = 0
+        dyn[:, 9:11, 12:19] = 0
+        dyn[:, 23, 34:37] = 0
+        dyn[:, 23, 38] = 0
+        # pack_v4_entities.hpp::project without a rollout repeats the live state.
+        f, h = dyn[:, 40:88], u[:, 40:88]
+        valid = (h & 65536) != 0
+        unit = (h & 65535) < 256 + 765
+        xy = valid & (u[:, 192:240] != -1)
+        f[:, :, 38:40] = torch.where(xy[..., None], f[:, :, 1:3], 0.)
+        f[:, :, 40] = torch.where(xy, f[:, :, 5], 0.)
+        f[:, :, 41] = xy
+        f[:, :, 42] = torch.where(xy & unit, f[:, :, 24], 0.)
+        f[:, :, 43:48] = f[:, :, 38:43]
+        f[:, :, 48] = valid
+        f[:, :, 49] = torch.where(valid, f[:, :, 5], 0.)
+        f[:, :6, 50:56] = 0
+        f[:, 2:6:3, 53:56] = torch.where(valid[:, 2:6:3, None], -1., 0.)
+    if not use_observer_ledger:
+        for start, end in ((15, 23), (24, 40)):
+            u[:, start:end] = 0
+            dyn[:, start:end] = 0
+        u[:, 342:366] = -1
+        dyn[:, 0, 7:12] = 0
+        dyn[:, 0, 57] = 0
+        dyn[:, 23, 19:24:2] = 0
+        dyn[:, 46:88, 57] = 0
+    return u.view(packed.dtype)
+
+
 def mirror_public(packed, oracle):
     u, o = packed.view(torch.int32), oracle.view(torch.int32)
     v = _public(u)
