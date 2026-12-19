@@ -490,6 +490,9 @@ def plot_autoelo(folder, result):
     folder = _output(folder)
     rows = result['timeline']
     arms = list(dict.fromkeys(r['arm'] for r in rows))
+    hardware = {r['arm']:r['gpu'] for r in rows if r.get('gpu')}
+    last = {r['arm']:(r['update'],r.get('frames')) for r in rows}
+    final = set(last.values())
     status = (f"{len(arms)} arm{'s' if len(arms)!=1 else ''}   ·   {len(rows)} policies   ·   "
               f"{len(result.get('matches', []))} paired comparisons   ·   Mean Elo 1,000")
     if result.get('partial_history'):
@@ -515,9 +518,16 @@ def plot_autoelo(folder, result):
                 ci = [r['elo_ci95'] for r in rows if r['arm']==arm and 'elo_ci95' in r]
                 if ci and len(ci)==len(x):
                     ax.fill_between(x,*np.asarray(ci).T,color=color,alpha=.16,lw=0)
+                gpu = hardware.get(arm) if field=='elapsed' else None
+                name = f'{arm} [{gpu}]' if gpu else arm
                 lines.append(ax.plot(x,y,color=color,lw=1.8,marker='o',ms=3,
-                                     label=f'{arm}  {y[-1]:,.1f}')[0])
-            _heading(ax,'Elo by '+label.lower(),lines)
+                                     label=f'{name}  {y[-1]:,.1f}')[0])
+            title = 'Elo by '+label.lower()
+            if field=='update' and len(final)==1:
+                update,frames = next(iter(final))
+                if frames:
+                    title += f'   ·   {frames/1e6:.1f}M frames @ u{update}'
+            _heading(ax,title,lines)
         paths = [_save(fig, folder, 'elo.png')]
         matrices = result.get('deck_matrix')
         if matrices:
