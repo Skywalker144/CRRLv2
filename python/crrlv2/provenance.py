@@ -11,16 +11,28 @@ from pathlib import Path
 import torch
 
 from .env.engine import Engine
-from .env.schema import ROOT, CONTRACT
+from .env.schema import ROOT, CONTRACT, ENGINE_VERSION, VIEW_VERSION, Observation
 from .env.decks import ASSET, ASSET_SHA256
 from .training.checkpoint import canonical, digest, atomic
 from .training.rng import RNG_VERSION
 
 
-def fingerprints():
+def effective_config(cfg, saved=None):
+    # Preserve the exact historical wire dictionary and run_id across resume.
+    current = asdict(cfg)
+    if saved is not None and cfg.observation == Observation():
+        legacy = {k:v for k,v in current.items() if k not in asdict(Observation())}
+        if legacy == saved:
+            return legacy
+    return current
+
+
+def fingerprints(cfg=None):
     with Engine() as tables:
         engine = tables.hashes_v4()
-    return dict(engine=engine, contract=CONTRACT, inventory=ASSET_SHA256,
+    versions = {} if cfg is None or cfg.observation == Observation() else dict(
+        observation_view_version=VIEW_VERSION, engine_semantics_version=ENGINE_VERSION)
+    return dict(**versions, engine=engine, contract=CONTRACT, inventory=ASSET_SHA256,
                 classic=digest(ASSET.with_name('classic6.json')), rng=RNG_VERSION,
                 torch=str(torch.__version__), algorithm='crrlv2-phase4-audit-v1')
 
@@ -34,7 +46,7 @@ def identity(cfg, hashes, weights, exploiters):
 
 def validate_identity(path, cfg, hashes):
     doc = json.loads(path.read_bytes())
-    body = dict(config=asdict(cfg), hashes=hashes, origin=doc['origin'])
+    body = dict(config=effective_config(cfg, doc['config']), hashes=hashes, origin=doc['origin'])
     if (doc.get('run_id') != hashlib.sha256(canonical(body)).hexdigest()
             or any(doc[k] != v for k, v in body.items())):
         raise ValueError('Incompatible run identity or effective configuration')
