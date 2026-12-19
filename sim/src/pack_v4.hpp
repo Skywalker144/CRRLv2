@@ -249,7 +249,7 @@ struct Writer {
             if (!visible || i == 0) {
                 f[0] = i / 3.f;
                 f[2] = i == 0;
-                f[3] = i == 0 ? norm(ms.hand.cooldown_ms, 1000, 2) : 0.f;
+                f[3] = i == 0 && !seat.strict ? norm(ms.hand.cooldown_ms, 1000, 2) : 0.f;
             }
             f[1] = r.cost * .1f;
             f[4] = r.valid() && is_even_footprint_building(eng.deploy_card(r.row));
@@ -271,7 +271,7 @@ struct Writer {
                 return a.f < b.f; // includes level and any future retained columns
             });
         }
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < (seat.strict ? 1 : 4); ++i)
             if (q[i].id) token((visible ? 5 : 92) + i, q[i].id, q[i].f);
     }
 
@@ -295,7 +295,11 @@ struct Writer {
                | (unsigned(seat.idle) << 4) | (unsigned(seat.drop ? 0 : seat.horizon) << 8)
                | (unsigned(ghost_fault) << 16);
         if (ghost_fault) seat.fault |= 2;
-        opponent_history();
+        if (seat.strict) {
+            w[176] &= 0xffffu; // no mana-threshold flags
+            w[178] = (w[178] & 3u) | (1u << 20); // native strict selection marker
+            std::fill(w + 366, w + 384, 0u);
+        } else opponent_history();
         entities();
         global();
         deck_meta();
