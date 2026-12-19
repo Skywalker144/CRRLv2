@@ -31,8 +31,9 @@ class Engine(CrSimV2TablesHandle):
             raise ValueError('Observer drift')
 
 
-def vector(n, *, workers=4, seed=8100):
+def vector(n, *, workers=4, seed=8100, command_delay_ticks: int = 20):
     return CrSimVecEnvV2(n, num_threads=workers, decision_ticks=5, seed=seed,
+                         command_delay_ticks=command_delay_ticks,
                          include_privileged=False, ghost_horizon=60, ghost_idle_mode=1,
                          auto_reset=False, lib_path=library())
 
