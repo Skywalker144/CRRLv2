@@ -94,8 +94,8 @@ def main():
             sample_pair(cfg.pool, np.random.default_rng(cfg.seed), deck=cfg.deck,
                         exclude7=cfg.exclude7, exclude8=cfg.exclude8)
             if cfg.eval_every:
-                from .models import ApexActor
-                ApexActor.from_npz(cfg.eval_opponent)
+                from .publication import check_opponent
+                check_opponent(cfg.eval_opponent, cfg.observation)
             result = dict(config=asdict(cfg), actor_steps=cfg.ticks//cfg.macro_ticks,
                           critic_steps=2*cfg.ticks//cfg.macro_ticks*cfg.critic_epochs,
                           learners=cfg.ticks*cfg.envs_per_chip*6)
