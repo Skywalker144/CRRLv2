@@ -12160,11 +12160,13 @@ void BattleEngine::read_towers_readonly(const BattleState& state, MatchTowerStat
 }
 
 int32_t BattleEngine::collect_mask_entities_readonly(
-    const BattleState& state, MaskEntity* out, int32_t cap) const noexcept {
+    const BattleState& state, MaskEntity* out, int32_t cap, int observer) const noexcept {
     int32_t n = 0;
     auto add_ref = [&](const EntityRef& er) noexcept {
         if (er.kind != KIND_CHARACTER || n >= cap) return;
         const CharacterSlot& c = state.characters[er.slot];
+        if (observer >= 0 && (c.side & 1) != observer &&
+            c.state == GridEntityState::WAITING_TO_DEPLOY) return;
         DeployUnitInfo du = make_deploy_unit_info(*tables_, c.unit_id);
         out[n++] = PlacementSearch::mask_entity(du, c.side, c.x, c.y, c.alive);
     };

@@ -991,7 +991,7 @@ public:
 
     // Thread-safe read-only helpers (do not mutate StepWorkspace)
     void read_towers_readonly(const BattleState& state, MatchTowerState& out) const noexcept;
-    int32_t collect_mask_entities_readonly(const BattleState& state, MaskEntity* out, int32_t cap) const noexcept;
+    int32_t collect_mask_entities_readonly(const BattleState& state, MaskEntity* out, int32_t cap, int observer = -1) const noexcept;
 
     // ------------------------------------------------------------------------
     // Core Simulation Step (ZERO heap allocation!)
