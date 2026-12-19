@@ -1,5 +1,7 @@
 """Paired checkpoint comparisons, a joint sparse Elo fit and full final cross-play."""
+from dataclasses import asdict
 from hashlib import sha256
+from time import perf_counter
 from itertools import combinations
 import json
 import math
@@ -7,33 +9,58 @@ from pathlib import Path
 
 import numpy as np
 
-from .evaluation import evaluate, summary_counts
-from .models.apex_deploy import temperatures
+from .evaluation import BLOCK, SAMPLER, evaluate, play_pooled, summary_counts
+from .env.decks import CLASSIC6, fixed, sample_pair
+from .env.schema import Observation, ENGINE_VERSION, VIEW_VERSION
+from .publication import observation_from_manifest
+from .models import ApexConfig
+from .models.apex_deploy import ACTOR_FORMAT, temperatures
 from .profiles import output_dir, read_sections
 from .provenance import fingerprints, lease
 from .solvers import bradley_terry_elo, solve_projected_replicator_dynamics, solve_symmetric_nash
 from .training import checkpoint as cp
 
 DEFAULTS = dict(pairs=8, seed=7301, stride=1, neighbors=1, final_cross=True,
-                temperature='standard', prd_exploration_gamma=.4, prior_games=2., match_by='update')
+                temperature='standard', prd_exploration_gamma=.4, prior_games=2., match_by='update',
+                skip_strides='', anchor_first=False, precision='bf16_compensated',
+                pool_envs=256, workers=16, bootstrap=1000, deck_matrix_pairs=0)
+
+
+def _strides(cfg):
+    raw = cfg.get('skip_strides','').strip()
+    if not raw:
+        return range(1,1+cfg['neighbors'])
+    jumps = sorted(set(map(int,raw.split(','))))
+    if jumps[0]<1:
+        raise ValueError('Expected positive skip_strides')
+    return jumps
+
+
+def _validate(cfg):
+    _strides(cfg)
+    if (not 0<=cfg['seed']<=2**64-max(cfg['pairs'],30*cfg['deck_matrix_pairs'])
+            or min(cfg['pairs'],cfg['stride'],cfg['pool_envs'],cfg['workers'])<1
+            or cfg['workers']>128 or min(cfg['bootstrap'],cfg['deck_matrix_pairs'],cfg['neighbors'])<0
+            or cfg['precision'] not in ('bf16_train','bf16_compensated')
+            or not 0<=cfg['prd_exploration_gamma']<=1 or not 0<cfg['prior_games']<math.inf
+            or cfg['match_by'] not in ('update','elapsed')):
+        raise ValueError('Invalid AutoElo schedule')
+    temperatures(cfg['temperature'])
+    return cfg
 
 
 def load_evaluation(path):
     schema = {'evaluation': {k:type(v) for k,v in DEFAULTS.items()}}
     source, sections, _ = read_sections(path, 'eval.cfg', schema)
     cfg = DEFAULTS | sections['evaluation']
-    if (not 0<=cfg['seed']<=2**64-cfg['pairs'] or min(cfg['pairs'],cfg['stride'])<1
-            or cfg['neighbors']<0 or not 0<=cfg['prd_exploration_gamma']<=1
-            or not 0<cfg['prior_games']<math.inf or cfg['match_by'] not in ('update','elapsed')):
-        raise ValueError('Invalid AutoElo schedule')
-    temperatures(cfg['temperature'])
-    return dict(cfg, config=str(source))
+    return _validate(dict(cfg, config=str(source)))
 
 
 def _history(arm):
     folder = Path(arm['run_dir'])
     doc = json.loads((folder/'config.json').read_bytes())
-    if doc['config'] != arm['config']:
+    body = {k:doc[k] for k in ('config','hashes','origin')}
+    if doc['config'] != arm['config'] or sha256(cp.canonical(body)).hexdigest()!=doc['run_id']:
         raise ValueError('Arm configuration mismatch')
     _, head = cp.load(folder/'checkpoints', config=arm['config'],
                       hashes=dict(doc['hashes'],run_id=doc['run_id']), verify_only=True)
@@ -46,26 +73,48 @@ def _history(arm):
             row = json.loads(line)
             if row['update']>head['update']:
                 break
-            if row['run_id']!=doc['run_id'] or row['update']!=len(times):
+            if (row['run_id']!=doc['run_id'] or row['update']!=len(times)
+                    or not 0<=row['wall_s']<math.inf):
                 raise ValueError('Discontinuous arm history')
             elapsed += row['wall_s']
             times[row['update']] = elapsed
     if len(times) != head['update'] + 1:
         raise ValueError('Missing committed training rows')
     entries = []
-    for file in (folder/'policies').glob('actor_u*.json'):
+    partial = arm.get('partial_history', False)
+    directory = folder/('pure_actor' if partial else 'policies')
+    expected = Observation(**{k:doc['config'][k] for k in asdict(Observation()) if k in doc['config']})
+    files = {p.with_suffix('.json') for p in directory.glob('actor_u*') if p.suffix in ('.json','.npz')}
+    for file in files:
+        path = file.with_suffix('.npz')
         u = int(file.stem.removeprefix('actor_u'))
         if u>head['update']:
             continue
-        meta = json.loads(file.read_bytes())
-        path = file.with_suffix('.npz')
-        if meta['update'] != u or meta['npz_sha256'] != cp.digest(path) or u not in times:
+        if not file.is_file() or not path.is_file():
+            raise ValueError(f'Incomplete policy {path}')
+        raw = file.read_bytes()
+        meta = json.loads(raw)
+        obs = observation_from_manifest(meta)
+        if (obs != expected or meta['profile'] != ApexConfig(doc['config']['profile']).name or
+                (partial and meta['format']!=ACTOR_FORMAT) or type(meta['update']) is not int or
+                meta['update'] != u or meta['npz_sha256'] != cp.digest(path) or u not in times):
             raise ValueError(f'Invalid published policy {path}')
         entries.append(dict(arm=arm['name'], update=u, elapsed=times[u], path=str(path),
-                            sha256=meta['npz_sha256'], manifest=cp.digest(file)))
+                            sha256=meta['npz_sha256'], manifest=sha256(raw).hexdigest(), observation=asdict(obs)))
     entries.sort(key=lambda e:e['update'])
-    if not entries or entries[0]['update'] != 0 or entries[-1]['update'] != head['update']:
-        raise ValueError('Missing initial or final published policy')
+    updates = {e['update'] for e in entries}
+    if len(updates) != len(entries):
+        raise ValueError('Duplicate published update')
+    if not entries:
+        raise ValueError('No committed policies')
+    if not partial:
+        expected = {0,head['update']}
+        for field in ('snapshot_every','checkpoint_every','export_every','eval_every'):
+            step = arm['config'].get(field)
+            if step:
+                expected.update(range(step,head['update'],step))
+        if expected-updates:
+            raise ValueError(f'Missing published updates {sorted(expected-updates)}')
     return entries
 
 
@@ -87,9 +136,14 @@ def selection(plan, settings):
             entries[name] = row
             history.append(name)
         histories.append(history)
+        jumps = _strides(settings)
         for i, first in enumerate(history):
-            for other in history[i+1:i+1+settings['neighbors']]:
-                connect(first,other)
+            if settings.get('anchor_first'):
+                connect(first,history[0])
+            for step in jumps:
+                if i+step >= len(history):
+                    break
+                connect(first,history[i+step])
     field = settings['match_by']
     for x,y in combinations(histories,2):
         for a,b in ((x,y),(y,x)):
@@ -116,50 +170,73 @@ def selection(plan, settings):
     return entries, sorted(edges), finals
 
 
-def _compare(folder, left, right, settings, rules, abi):
-    temp = settings['temperature']
-    params = dict(pairs=settings['pairs'], seed=settings['seed'], device='cuda', **rules)
-    key = dict(params, temperature=temp, abi=abi,
-               identity=[[e['sha256'],e['manifest']] for e in (left,right)])
-    checksum = sha256(cp.canonical(key)).hexdigest()
-    file = folder/'cache'/(checksum+'.json')
-    if file.exists():
-        record = json.loads(file.read_bytes())
-        if record['key'] != key or record['digest'] != sha256(cp.canonical(record['games'])).hexdigest():
-            raise ValueError('Invalid cached paired match')
-        results = record['games']
-    else:
-        result = evaluate([f"{temp}@{e['path']}" for e in (left,right)], **params)
-        results = result['results']
-        cp.atomic(file,cp.canonical(dict(key=key, games=results, digest=sha256(cp.canonical(results)).hexdigest())))
-    if len(results) != 2*settings['pairs']:
-        raise ValueError('Incomplete paired match')
-    for i in range(settings['pairs']):
-        a,b = results[2*i:2*i+2]
-        if (a['seed'] != settings['seed']+i or a['seed'] != b['seed'] or a['decks'] != b['decks']
-                or (a['blue'],a['red'],b['blue'],b['red']) != (0,1,1,0)
-                or any(x['winner'] not in (-1,0,1) for x in (a,b))):
-            raise ValueError('Pairing or verdict mismatch')
-    return dict(cache=file.name,games=len(results),**summary_counts(results))
+def _ratings(n,left,right,games,wins,prior):
+    """Batched BT Newton solves on scheduled edges with one fixed reference logit.
+
+    The Hessian is the weighted graph Laplacian. Removing its last row/column
+    fixes the translation nullspace. Test the score directly, avoiding loss
+    subtraction near convergence on large histories.
+    """
+    from scipy.special import expit
+    if n==1:
+        return np.full((len(wins),1),1000.)
+    count = games+prior
+    incidence = np.zeros((len(left),n))
+    edges = np.arange(len(left))
+    incidence[edges,left],incidence[edges,right] = 1.,-1.
+    ids = np.arange(n)
+    ratings = np.zeros((len(wins),n))
+    for start in range(0,len(wins),64):
+        x = ratings[start:start+64]
+        success = wins[start:start+64]+prior/2
+        h = np.zeros((len(x),n,n))
+        for _ in range(64):
+            prob = expit(x[:,left]-x[:,right])
+            score = (success-count*prob) @ incidence
+            if np.max(np.abs(score)) < 1e-9:
+                break
+            h[:,left,right] = h[:,right,left] = -count*prob*(1.-prob)
+            h[:,ids,ids] = 0
+            h[:,ids,ids] = -h.sum(2)
+            step = np.linalg.solve(h[:,:-1,:-1],score[:,:-1,None])[...,0]
+            x[:,:-1] += step/np.maximum(1.,np.max(np.abs(step),axis=1,keepdims=True)/2)
+        else:
+            raise RuntimeError('BT score failed to converge')
+    return 1000.+400./np.log(10)*(ratings-ratings.mean(1,keepdims=True))
 
 
 def fit(entries, records, finals, settings):
     labels = list(entries)
     index = {k:i for i,k in enumerate(labels)}
-    wins, games = np.zeros((2,len(labels),len(labels)))
-    for match in records:
-        i,j=index[match['left']],index[match['right']]
-        games[i,j]=games[j,i]=match['games']
-        wins[i,j]=match['wins']+.5*match['draws']
-        wins[j,i]=match['games']-wins[i,j]
-    # Only scheduled edges carry a prior. Missing games must not act like draws.
-    elo = bradley_terry_elo(wins,games,prior_games=settings['prior_games'],sparse=True)
+    left,right = np.empty((2,len(records)),dtype=int)
+    reps = settings.get('bootstrap',0)
+    rng = np.random.default_rng(settings['seed'])
+    games = np.empty(len(records))
+    wins = np.empty((1+reps,len(records)))
+    for k,m in enumerate(records):
+        left[k],right[k] = index[m['left']],index[m['right']]
+        games[k] = m['games']
+        wins[0,k] = m['wins']+.5*m['draws']
+        if reps:
+            scores = np.asarray(m['pair_scores'])
+            if 2*len(scores)!=games[k] or 2*scores.sum()!=wins[0,k]:
+                raise ValueError('Invalid paired scores')
+            wins[1:,k] = rng.choice(scores,(reps,len(scores))).sum(axis=1)*2
+    ratings = _ratings(len(labels),left,right,games,wins,settings['prior_games'])
+    elo,samples = ratings[0],ratings[1:]
     result = dict(settings=settings, labels=labels, matches=records, elo=elo.tolist(),
                   timeline=[dict(entries[name],label=name,elo=float(elo[index[name]])) for name in labels])
-    if settings['final_cross']:
+    if reps:
+        result['elo_ci95'] = np.quantile(samples,[.025,.975],axis=0).T.tolist()
+        for row,ci in zip(result['timeline'],result['elo_ci95']):
+            row['elo_ci95'] = ci
+    if settings['final_cross'] and len(finals)>1:
         ids = [index[name] for name in finals]
         sub = np.ix_(ids,ids)
-        g,w = games[sub],wins[sub]
+        g,w = np.zeros((2,len(labels),len(labels)))
+        g[left,right] = g[right,left] = games
+        w[left,right],w[right,left] = wins[0],games-wins[0]
+        g,w = g[sub],w[sub]
         if (g+np.eye(len(ids))<=0).any():
             raise ValueError('Missing final match')
         rates = np.divide(w,g,out=np.full_like(w,.5),where=g>0)
@@ -170,63 +247,206 @@ def fit(entries, records, finals, settings):
     return result
 
 
-def run_autoelo(work_dir=None, config=None, dry_run=False, *, plan=None, stopping=None):
+def _compare(folder, key, specs, games=None):
+    """One immutable cache record per edge (or per final deck sweep)."""
+    file = folder/'cache_v2'/(sha256(cp.canonical(key)).hexdigest()+'.json')
+    write = games is not None
+    if not write:
+        if not file.exists():
+            return None
+        doc = json.loads(file.read_bytes())
+        if (not isinstance(doc,dict) or doc.get('key')!=key or not isinstance(doc.get('games'),list)
+                or doc.get('digest')!=sha256(cp.canonical(doc['games'])).hexdigest()):
+            raise ValueError('Invalid cached match digest')
+        games = doc['games']
+    if len(games)!=len(specs):
+        raise ValueError('Incomplete cached match')
+    for i,(g,(blue,red,seed,decks)) in enumerate(zip(games,specs)):
+        if ((g['blue'],g['red'],g['seed']) != (blue,red,seed)
+                or g['decks'] != [list(d.card_ids) for d in decks]
+                or g['winner'] not in (-1,0,1) or not 0 < g['tick'] <= 8000
+                or len(g['plays']) != 2 or any(type(p) is not int or not 0<=p<=1600 for p in g['plays'])
+                or type(g['state_hash']) is not int):
+            raise ValueError('Invalid cached game')
+        if key['kind']=='edge' and i%2 and g['state_hash']!=games[i-1]['state_hash']:
+            raise ValueError('Paired opening drift')
+    if write:
+        cp.atomic(file,cp.canonical(dict(key=key, games=games,digest=sha256(cp.canonical(games)).hexdigest())))
+    return dict(cache=file.name, games=len(games), **summary_counts(games)) if key['kind']=='edge' else games
+
+
+def _matrix(games, pairs):
+    labels = list(CLASSIC6)
+    cells = [[None]*6 for _ in labels]
+    for g in games:
+        i,j = g['blue'],g['red']
+        if cells[i][j] is None:
+            cells[i][j] = dict(wins=0,draws=0,losses=0)
+        cells[i][j][{1:'wins',0:'draws',-1:'losses'}[g['winner']]] += 1
+    for row in cells:
+        for c in row:
+            if c:
+                c['score'] = (c['wins']+.5*c['draws'])/pairs
+    return dict(labels=labels,pairs=pairs,cells=cells)
+
+
+def _matches(folder,entries,edges,finals,cfg,rules,stopping):
+    from .env.engine import library
+    names = list(entries)
+    ids = {name:i for i,name in enumerate(names)}
+    delays = {e['observation']['command_delay_ticks'] for e in entries.values()}
+    if len(delays)!=1:
+        raise ValueError('Mismatched command_delay_ticks')
+    common = dict(abi=fingerprints(), engine=cp.digest(library()),engine_semantics_version=ENGINE_VERSION,
+                  observation_view_version=VIEW_VERSION, command_delay_ticks=next(iter(delays)), rules=rules,
+                  seed=cfg['seed'], temperature=cfg['temperature'], precision=cfg['precision'],
+                  sampler=SAMPLER, block=BLOCK)
+    def identity(name):
+        return {k:entries[name][k] for k in ('sha256','manifest','observation')}
+    rng = np.random.default_rng(cfg['seed'])
+    openings = [sample_pair(rng=rng,**rules) for _ in range(cfg['pairs'])]
+    paired = [(i,1-i,cfg['seed']+k,d) for k,d in enumerate(openings) for i in (0,1)]
+    count = cfg['deck_matrix_pairs'] if rules['pool']=='classic6' else 0
+    decks = [fixed(name) for name in CLASSIC6]
+    ordered = ((i,j) for i in range(6) for j in range(6) if i!=j for _ in range(count))
+    sweep = [(i,j,cfg['seed']+k,(decks[i],decks[j])) for k,(i,j) in enumerate(ordered)]
+    tasks = [(a,b) for a,b in edges]+([(a,) for a in finals] if count else [])
+    pending, done, jobs = {}, {}, []
+    for task in tasks:
+        edge = len(task)==2
+        specs = paired if edge else sweep
+        key = dict(common, kind='edge' if edge else 'deck_matrix', pairs=cfg['pairs'] if edge else count,
+                   identity=[identity(n) for n in task],
+                   openings=sha256(cp.canonical([[s,*[list(d.card_ids) for d in ds]] for _,_,s,ds in specs])).hexdigest())
+        cached = _compare(folder,key,specs)
+        if cached is not None:
+            done[task] = cached
+            continue
+        pending[task] = key, specs, {}
+        for k,(blue,red,seed,ds) in enumerate(specs):
+            actors = (ids[task[blue]],ids[task[red]]) if edge else (ids[task[0]],)*2
+            jobs.append(dict(task=task,index=k,actors=actors,seed=seed,decks=ds,blue=blue,red=red))
+    hits = len(done)
+    start = perf_counter()
+    def complete(job, result):
+        task,i = job['task'],job['index']
+        key,specs,games = pending[task]
+        games[i] = dict(result,seed=job['seed'],blue=job['blue'],red=job['red'],
+                        decks=[list(d.card_ids) for d in job['decks']])
+        if len(task)==2 and (i^1) in games and games[i^1]['state_hash']!=result['state_hash']:
+            raise ValueError('Paired opening drift')
+        if len(games)==len(specs):
+            done[task] = _compare(folder,key,specs,[games[k] for k in range(len(specs))])
+            del pending[task]
+            cp.atomic(folder/'PROGRESS.md', f"# AutoElo\n\nCompleted {len(done)} of {len(tasks)} batches.\n".encode())
+    play_pooled(list(entries.values()), jobs, cfg, complete, stopping)
+    elapsed = perf_counter()-start
+    if pending:
+        return None
+    records = [dict(left=a,right=b,**done[a,b]) for a,b in edges]
+    matrices = {a:_matrix(done[a,],count) for a in finals} if count else {}
+    return records,matrices,dict(cache_hits=hits, simulated_games=len(jobs), seconds=elapsed,
+                                 games_per_second=len(jobs)/max(elapsed,1e-9),sampler=SAMPLER)
+
+
+def run_autoelo(work_dir=None, config=None, dry_run=False, *, plan=None, stopping=None,
+                run_dir=None, pool_envs=None, workers=None):
     from .plotting import plot_autoelo
-    if config and (Path(config).name == 'exp.cfg' or (Path(config)/'exp.cfg').is_file()):
+    partial = False
+    if run_dir is not None:
+        paths = run_dir if isinstance(run_dir,(list,tuple)) else [run_dir]
+        sources = [Path(p).resolve() for p in paths]
+        if not sources or len({p.name for p in sources})!=len(sources):
+            raise ValueError('Expected distinct run directory names')
+        if len(sources)==1:
+            source = sources[0]
+            partial = not (source/'policies').exists() and (source/'pure_actor').is_dir()
+            work_dir = work_dir or source.parent/(source.name+'_ratings')
+        elif not work_dir:
+            raise ValueError('Supply --work-dir for joint histories')
+        arms = [dict(name=p.name,run_dir=str(p),config=json.loads((p/'config.json').read_bytes())['config'],
+                     partial_history=partial) for p in sources]
+        plan = dict(arms=arms,evaluation=DEFAULTS,work_dir=str(Path(work_dir).resolve()))
+    elif config and (Path(config).name == 'exp.cfg' or Path(config).match('exp_*.cfg')
+                     or (Path(config)/'exp.cfg').is_file()):
         from .experiment import experiment_plan
-        plan = experiment_plan(config, work_dir)
-        work_dir, config = plan['work_dir'], None
+        plan = experiment_plan(config,work_dir)
+        work_dir,config = plan['work_dir'],None
     if work_dir is None:
-        raise ValueError('Supply --work-dir or an experiment --config')
-    root = output_dir(config or '.', work_dir)
+        raise ValueError('Supply --run-dir, --work-dir or an experiment --config')
+    root = output_dir(config or '.',work_dir)
     folder = root/'autoelo'
     manifest = root/'plan.json'
-    if manifest.exists():
-        saved = json.loads(manifest.read_bytes())
-        if plan and saved != plan:
-            raise ValueError('Experiment plan changed')
-        plan = saved
-    elif plan is None or not dry_run:
-        raise ValueError('Missing experiment plan.json')
-    settings = load_evaluation(config) if config else plan['evaluation']
-    if settings is None or len(plan['arms'])<2:
-        raise ValueError('AutoElo requires two arms and evaluation settings')
+    if run_dir is None:
+        if manifest.exists():
+            saved = json.loads(manifest.read_bytes())
+            if plan and saved != plan:
+                raise ValueError('Experiment plan changed')
+            plan = saved
+        elif plan is None or not dry_run:
+            raise ValueError('Missing experiment plan.json')
     if str(root)!=plan['work_dir']:
         raise ValueError('Experiment path changed')
+    settings = load_evaluation(config) if config else plan['evaluation']
+    if not settings or not plan['arms']:
+        raise ValueError('Missing AutoElo settings or arms')
+    settings = DEFAULTS | settings
+    if pool_envs is not None:
+        settings['pool_envs'] = pool_envs
+    if workers is not None:
+        settings['workers'] = workers
+    _validate(settings)
     rules = {k:plan['arms'][0]['config'][k] for k in ('pool','deck','exclude7','exclude8')}
     if any(any(a['config'][k]!=v for k,v in rules.items()) for a in plan['arms']):
         raise ValueError('Mismatched evaluation pools')
+    if len({a['config'].get('command_delay_ticks',20) for a in plan['arms']})!=1:
+        raise ValueError('Mismatched command_delay_ticks')
+    if dry_run and run_dir is None and not manifest.exists():
+        return dict(settings=settings, arms=plan['arms'], work_dir=str(root))
+    entries,edges,finals = selection(plan,settings)
     if dry_run:
-        if not manifest.exists():
-            return dict(settings=settings, arms=plan['arms'], work_dir=str(root))
-        return dict(settings=settings, selection=selection(plan,settings))
+        return dict(settings=settings,selection=(entries,edges,finals),partial_history=partial)
     with lease(folder):
-        entries,edges,finals = selection(plan,settings)
-        results = []
-        abi = fingerprints()
-        for a,b in edges:
-            if stopping:
-                return dict(interrupted=True, completed=len(results))
-            match = _compare(folder,entries[a],entries[b],settings,rules,abi)
-            results.append(dict(left=a,right=b,**match))
-            cp.atomic(folder/'PROGRESS.md', f"# AutoElo\n\nCompleted {len(results)} of {len(edges)} comparisons.\n".encode())
-        result = fit(entries,results,finals,settings)
-        cp.atomic(folder/'results.json', cp.canonical(result))
-        lines = ['# AutoElo','',f"{len(edges)} comparisons · pairs per comparison {settings['pairs']} · {settings['temperature']}",
-                 '', '| Arm | Update | Training seconds | Joint BT Elo |','|---|---:|---:|---:|']
-        for r in result['timeline']:
-            lines.append(f"| {r['arm']} | {r['update']} | {r['elapsed']:.3f} | {r['elo']:.2f} |")
-        if settings['final_cross']:
-            end = result['final']
-            lines += ['', '## Final cross-play', '', '| Policy | '+' | '.join(finals)+' | Nash | PRD |',
-                      '|---|'+'---:|'*(len(finals)+2)]
-            for i,name in enumerate(finals):
-                lines.append(f'| {name} | '+' | '.join(f'{v:.1%}' for v in end['win_rates'][i])+
-                             f" | {end['nash']['weights'][i]:.4f} | {end['prd']['weights'][i]:.4f} |")
-            lines += ['', f"Nash duality gap {end['nash']['duality_gap']:.3g} · PRD exploitability {end['prd']['max_exploit']:.3g}"]
-            if np.all(np.asarray(end['win_rates']) == .5):
-                lines += ['', 'All final scores are tied. Every mixture is a Nash equilibrium.']
-        lines += ['', 'Elo is centered at 1000. Draws score 0.5. Short matches are smoke tests only.']
-        cp.atomic(folder/'REPORT.md', ('\n'.join(lines)+'\n').encode())
+        measured = _matches(folder,entries,edges,finals,settings,rules,stopping)
+        if measured is None:
+            return dict(interrupted=True)
+        records,matrices,stats = measured
+        result = fit(entries,records,finals,settings)
+        result.update(deck_matrix=matrices,partial_history=partial,performance=stats,
+                      command_delay_ticks=next(iter(entries.values()))['observation']['command_delay_ticks'])
+        cp.atomic(folder/'results.json',cp.canonical(result))
+        _report(folder,result)
         plot_autoelo(folder,result)
         return result
+
+
+def _report(folder,result):
+    cfg = result['settings']
+    perf = result['performance']
+    lines = ['# AutoElo','',f"partial_history={result['partial_history']} · D{result['command_delay_ticks']} · "
+             f"{cfg['precision']} · {cfg['temperature']} · seed {cfg['seed']}",
+             '',f"{len(result['matches'])} comparisons · {cfg['pairs']} openings each · {cfg['bootstrap']} paired bootstrap draws",
+             '',f"{perf['simulated_games']} new games in {perf['seconds']:.2f} s · {perf['cache_hits']} cache hits",
+             '', 'Elo is centered at 1000. Both legs of each opening are resampled together within each edge.',
+             '', '| Arm | Update | Training seconds | Joint BT Elo | elo_ci95 |','|---|---:|---:|---:|---:|']
+    for row in result['timeline']:
+        ci = ', '.join(f'{x:.2f}' for x in row.get('elo_ci95', []))
+        lines.append(f"| {row['arm']} | {row['update']} | {row['elapsed']:.3f} | {row['elo']:.2f} | [{ci}] |")
+    if 'final' in result:
+        end = result['final']
+        finals = end['labels']
+        lines += ['', '## Final cross-play', '', '| Policy | '+' | '.join(finals)+' | Nash | PRD |',
+                  '|---|'+'---:|'*(len(finals)+2)]
+        for i,name in enumerate(finals):
+            lines.append(f'| {name} | '+' | '.join(f'{v:.1%}' for v in end['win_rates'][i])+
+                         f" | {end['nash']['weights'][i]:.4f} | {end['prd']['weights'][i]:.4f} |")
+        lines += ['', f"Nash duality gap {end['nash']['duality_gap']:.3g} · PRD exploitability {end['prd']['max_exploit']:.3g}"]
+        if np.all(np.asarray(end['win_rates']) == .5):
+            lines += ['', 'All final scores are tied. Every mixture is a Nash equilibrium.']
+    for name,m in result['deck_matrix'].items():
+        lines += ['',f'## Classic6 · {name}', '', 'Blue rows vs red columns. Cells show W/D/L and mean score.',
+                  '', '| Deck | '+' | '.join(m['labels'])+' |','|---|'+'---:|'*6]
+        for d,row in zip(m['labels'],m['cells']):
+            cells = [f"{c['wins']}/{c['draws']}/{c['losses']} ({c['score']:.1%})" if c else 'N/A' for c in row]
+            lines.append(f"| {d} | "+' | '.join(cells)+' |')
+    cp.atomic(folder/'REPORT.md', ('\n'.join(lines)+'\n').encode())
