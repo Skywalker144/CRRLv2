@@ -109,3 +109,18 @@ def test_autoelo_plots(folder):
                   final=dict(labels=['a@1', 'b@1'], win_rates=[[.5, .75], [.25, .5]],
                              nash=dict(weights=[1., 0.]), prd=dict(weights=[.8, .2])))
     assert set(_pngs(plots.plot_autoelo(folder, result))) == {'elo.png', 'population.png'}
+
+
+def test_autoelo_sample_and_hardware_axes(folder,monkeypatch):
+    panels = {}
+    heading = plots._heading
+    def read(ax,title,handles=(),**kw):
+        panels[title] = [h.get_label() for h in handles]
+        heading(ax,title,handles,**kw)
+    monkeypatch.setattr(plots,'_heading',read)
+    rows = [dict(arm=arm,update=300,elapsed=hours*3600,frames=29491200,elo=1000,gpu=gpu)
+            for arm,gpu,hours in [('a0_full','5090',3),('a1_no_oracle','5080',5)]]
+    plots.plot_autoelo(folder,dict(timeline=rows))
+    assert any('Elo by update' in s and '29.5M frames @ u300' in s for s in panels)
+    right = panels['Elo by training time (h)']
+    assert 'a0_full [5090]' in right[0] and 'a1_no_oracle [5080]' in right[1]
