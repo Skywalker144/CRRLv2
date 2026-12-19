@@ -11,7 +11,8 @@ SECTIONS = {
     'train': 'compile',
     'evaluation': 'eval_every eval_pairs eval_opponent eval_temperature eval_seed',
     'logging': 'auto_plot',
-    'rollout': 'envs_per_chip ticks workers pool deck exclude7 exclude8',
+    'rollout': ('envs_per_chip ticks workers pool deck exclude7 exclude8 command_delay_ticks '
+                'use_oracle use_phys_ghost use_observer_ledger'),
     'learner': 'macro_ticks actor_micro critic_micro critic_epochs ppg_every total_frames lr_scale',
     'league': 'snapshot_every sharp_frac adaptive_decks max_pending_pairs_per_slot max_pair_age_updates',
     'magnet': 'mode alpha decay',
