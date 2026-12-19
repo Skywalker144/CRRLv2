@@ -150,6 +150,17 @@ typedef struct CrSimV2VecEnvConfig {
     int32_t enable_shared_ghost;  // 1 = run 1x PhysGhost when neither side has pending cmds (default 1)
 } CrSimV2VecEnvConfig;
 
+// Opt in via a reserved negative decision_ticks. Old libraries reject the
+// request before creating an environment. Never inspect legacy padding.
+#define CRSIM_VEC_CONFIG_EXT_MAGIC (-0x43525632)
+typedef struct CrSimV2VecEnvConfigExt {
+    CrSimV2VecEnvConfig base;
+    uint32_t struct_size;
+    uint32_t version;
+    int32_t decision_ticks;
+    int32_t command_delay_ticks;
+} CrSimV2VecEnvConfigExt;
+
 // ---------------------------------------------------------------------------
 // Standalone PhysGhost & AbilityGhost Inspection Structs (for Unit Tests & Search)
 // ---------------------------------------------------------------------------
