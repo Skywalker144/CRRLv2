@@ -255,8 +255,15 @@ def test_delay_and_clone():
 
 def configs():
     plan = experiment_plan(EXP/'exp_joint.cfg')
-    assert list(plan['groups']) == ['apex_10m'] and plan['updates']==500
+    assert list(plan['groups']) == ['apex_10m'] and plan['updates']==300
     return [load_profile(a['profile']) for a in plan['arms']]
+
+
+def test_joint_budget_override(folder):
+    profile = folder/'exp.cfg'
+    profile.write_text(f'@include "{EXP}/exp_joint.cfg"\n[experiment]\nupdates=500\n')
+    plan = experiment_plan(profile, folder/'override')
+    assert list(plan['groups']) == ['apex_10m'] and plan['updates'] == 500
 
 
 def test_shared_publication_and_repair(folder):
