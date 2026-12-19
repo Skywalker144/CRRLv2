@@ -67,3 +67,17 @@ def test_distinct_weights():
                           pool='fixed', deck='xbow', exclude7=False, exclude8=True, device='cuda')
         assert len(set(p['npz_sha256'] for p in result['policies'])) == 2
         assert len(result['results']) == 2 and not result['rejections']
+
+
+def test_cohort_policy_limit_and_pair_integrity():
+    from crrlv2.evaluation import _clusters, COHORT_MAX_POLICIES, MODEL_CACHE_SIZE
+    jobs = [dict(actors=(a,b),index=k) for k,(a,b) in enumerate(
+        (pair for i in range(65) for pair in ((i,(i+1)%65),((i+1)%65,i))))]
+    np.random.default_rng(8).shuffle(jobs)
+    chunks = list(_clusters(jobs))
+    assert MODEL_CACHE_SIZE>=65 and COHORT_MAX_POLICIES<=8
+    assert sorted(j['index'] for c in chunks for j in c)==list(range(len(jobs)))
+    for c in chunks:
+        assert len({p for j in c for p in j['actors']})<=COHORT_MAX_POLICIES
+        ids = {j['index'] for j in c}
+        assert all((i^1) in ids for i in ids)
