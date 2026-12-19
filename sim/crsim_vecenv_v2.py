@@ -1601,7 +1601,7 @@ class CrSimVecEnvV2:
     def _begin_v4(
         self, *, stepped: bool, layout: int = 0, n_chip: int = 1, oracle_mode: int = 1,
         first_side: np.ndarray | None = None, drop: np.ndarray | None = None,
-        include_privileged: bool | None = None,
+        include_privileged: bool | None = None, strict_human_obs: bool = False,
         sentinel: tuple[int, int, int, int] | None = None, out: V4Batch | None = None,
     ) -> V4Batch:
         self._ensure_not_in_flight()
@@ -1613,6 +1613,8 @@ class CrSimVecEnvV2:
             raise ValueError("include_privileged must be a boolean")
         if privileged and not self.include_privileged:
             raise ValueError("Privileged request on a public-only handle")
+        if strict_human_obs and (privileged or oracle_mode or drop is not None):
+            raise ValueError("Strict Human-S0 requires public H0 without Oracle or Drop")
         if out is None:
             out = V4Batch(self.num_envs, n_chip=n_chip, layout=layout, oracle_mode=oracle_mode)
         elif (out.n_env, out.n_chip, out.layout, out.oracle_mode) != (
@@ -1620,6 +1622,8 @@ class CrSimVecEnvV2:
             raise ValueError("out has incompatible V4 geometry, layout or Oracle mode")
         out._acquire(stepped=stepped, include_privileged=privileged,
                      first_side=first_side, drop=drop, sentinel=sentinel)
+        if strict_human_obs:
+            out.c_out.flags |= 1 << 5
         return out
 
     def _read_v4(self, fn: str, **kwargs: Any) -> V4Batch:
@@ -1635,13 +1639,13 @@ class CrSimVecEnvV2:
     def pack_v4(
         self, *, layout: int = 0, n_chip: int = 1, oracle_mode: int = 1,
         first_side: np.ndarray | None = None, drop: np.ndarray | None = None,
-        include_privileged: bool | None = None,
+        include_privileged: bool | None = None, strict_human_obs: bool = False,
         sentinel: tuple[int, int, int, int] | None = None, out: V4Batch | None = None,
     ) -> V4Batch:
         """Read current seats only. Layout 2 takes p[N] and optional physical drop[N,2]."""
         return self._read_v4("vecenv_pack_v4", layout=layout, n_chip=n_chip, oracle_mode=oracle_mode,
                              first_side=first_side, drop=drop, include_privileged=include_privileged,
-                             sentinel=sentinel, out=out)
+                             strict_human_obs=strict_human_obs, sentinel=sentinel, out=out)
 
     def oracle_h2c(self, **kwargs: Any) -> V4Batch:
         """Same inputs as pack_v4, restricted to compact ROLE_CHIP. Diagnostic entry."""
