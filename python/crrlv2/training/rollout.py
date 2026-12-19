@@ -3,6 +3,8 @@ from dataclasses import dataclass
 
 import torch
 
+from ..env.schema import Observation
+
 
 @dataclass(frozen=True)
 class RolloutConfig:
@@ -18,10 +20,12 @@ class RolloutConfig:
     evaluation: bool = False
     drop_rate: float = .05
     command_delay_ticks: int = 20
+    reaction_delay_ticks: int = 0
+    strict_human_obs: bool = False
 
     def __post_init__(self):
-        if type(self.command_delay_ticks) is not int or self.command_delay_ticks not in (20, 25):
-            raise ValueError('Invalid command delay')
+        Observation(self.command_delay_ticks, bool(self.oracle_mode), not self.strict_human_obs,
+                    not self.strict_human_obs, self.reaction_delay_ticks, self.strict_human_obs)
         if self.envs_per_chip <= 0 or self.envs_per_chip % 4 or self.ticks <= 0 or self.ticks % 2:
             raise ValueError('Paired play requires E%4=0 and an even T')
         if self.oracle_mode not in (0, 1, 3) or not 0 <= self.drop_rate <= 1 or self.workers < 1:
@@ -36,6 +40,8 @@ class RolloutConfig:
 class RolloutBatch:
     # Logical seat order = E first, E/2 self-play second, E/2 frozen second.
     packed: torch.Tensor          # [4,T,2E,3712] signed storage of U32 words
+    critic_packed: torch.Tensor   # current privileged pair, aliases packed in legacy runs
+    stale_rejected: torch.Tensor  # [4,T,E,2] logical seats, accepted remains native
     oracle: torch.Tensor          # [4,T,L,4,576,4] or [4,T,L,0]
     both_actions: torch.Tensor    # [4,T,2E,2]
     old_logp: torch.Tensor        # [4,T,L,2] slot and conditional cell
@@ -83,7 +89,7 @@ class RolloutBatch:
             return field[:, :-2]+increment != field[:, 2:]
         bad = broken(self.episode_id, 0) | broken(self.decision_index, 1) | broken(self.pair_id, 0)
         bad |= broken(self.opponent_slots, 0) | broken(self.first_side, 0)
-        times = torch.cat((self.packed[:, :, :self.valid.size(2), 177],
+        times = torch.cat((self.critic_packed[:, :, :self.valid.size(2), 177],
                            self.tail_packed[:, :, :self.valid.size(2), 177]), 1)
         errors = ((times[:, :-2]+5 != times[:, 2:]) & self.transition_mask).sum()
         errors += (bad & self.transition_mask[:, :-2]).sum()
@@ -102,6 +108,8 @@ class RolloutBuffer:
             return torch.empty((4, t, *shape), device=device, dtype=dtype)
 
         self.packed = alloc(2*e, 3712)
+        self.critic_packed = (torch.empty_like(self.packed) if cfg.reaction_delay_ticks or cfg.strict_human_obs
+                              else self.packed)
         self.oracle = alloc(l, 4, 576, 4) if cfg.oracle_mode else alloc(l, 0)
         self.both_actions = alloc(2*e, 2)
         self.old_logp = alloc(l, 2, dtype=torch.float32)
@@ -115,15 +123,17 @@ class RolloutBuffer:
             ('first_side', torch.bool), ('opponent_slots', torch.int64), ('dones', torch.bool),
             ('faults', torch.uint8), ('rewards', torch.float32), ('short_rewards', torch.float32))}
         self.meta['accepted'] = torch.empty((4, t, e, 2), dtype=torch.bool, pin_memory=True)
+        self.meta['stale_rejected'] = torch.zeros_like(self.meta['accepted'])
         self.host = {key: val.numpy() for key, val in self.meta.items()}
 
     def finish(self):
         fields = {k: v.to(self.packed.device, non_blocking=True) for k, v in self.meta.items()}
-        valid = fields['accepted'].all(-1) & (fields['faults'] == 0)
+        valid = (fields['accepted'] | fields['stale_rejected']).all(-1) & (fields['faults'] == 0)
         fields['rewards'].masked_fill_(~valid, 0)
         can_act = (self.packed[:, :, :self.oracle.size(2), 176] & 63) != 0
         free = can_act & torch.cat((valid, valid[..., :valid.size(2)//2]), -1)
-        return RolloutBatch(self.packed, self.oracle, self.both_actions, self.old_logp, **fields,
+        return RolloutBatch(packed=self.packed, critic_packed=self.critic_packed, oracle=self.oracle,
+                            both_actions=self.both_actions, old_logp=self.old_logp, **fields,
                             valid=valid, transition_mask=valid & ~fields['dones'], free=free,
                             v=self.v, vs=self.vs, tail_packed=self.tail_packed,
                             tail_v=self.tail_v, tail_vs=self.tail_vs)

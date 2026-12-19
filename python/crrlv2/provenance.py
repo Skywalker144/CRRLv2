@@ -11,7 +11,7 @@ from pathlib import Path
 import torch
 
 from .env.engine import Engine
-from .env.schema import ROOT, CONTRACT, ENGINE_VERSION, VIEW_VERSION, Observation
+from .env.schema import ROOT, CONTRACT, Observation
 from .env.decks import ASSET, ASSET_SHA256
 from .training.checkpoint import canonical, digest, atomic
 from .training.rng import RNG_VERSION
@@ -20,6 +20,10 @@ from .training.rng import RNG_VERSION
 def effective_config(cfg, saved=None):
     # Preserve the exact historical wire dictionary and run_id across resume.
     current = asdict(cfg)
+    if saved is not None and not (cfg.reaction_delay_ticks or cfg.strict_human_obs):
+        prior = {k:v for k,v in current.items() if k not in ('reaction_delay_ticks', 'strict_human_obs')}
+        if prior == saved:
+            return prior
     if saved is not None and cfg.observation == Observation():
         legacy = {k:v for k,v in current.items() if k not in asdict(Observation())}
         if legacy == saved:
@@ -30,8 +34,7 @@ def effective_config(cfg, saved=None):
 def fingerprints(cfg=None):
     with Engine() as tables:
         engine = tables.hashes_v4()
-    versions = {} if cfg is None or cfg.observation == Observation() else dict(
-        observation_view_version=VIEW_VERSION, engine_semantics_version=ENGINE_VERSION)
+    versions = {} if cfg is None or cfg.observation == Observation() else cfg.observation.versions
     return dict(**versions, engine=engine, contract=CONTRACT, inventory=ASSET_SHA256,
                 classic=digest(ASSET.with_name('classic6.json')), rng=RNG_VERSION,
                 torch=str(torch.__version__), algorithm='crrlv2-phase4-audit-v1')

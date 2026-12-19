@@ -29,11 +29,13 @@ class PolicyOutput:
 
 class ApexActor(nn.Module):
     def __init__(self, cfg=ApexConfig(), *, seed=0, mode=BF16, command_delay_ticks=20,
-                 use_oracle=True, use_phys_ghost=True, use_observer_ledger=True):
+                 use_oracle=True, use_phys_ghost=True, use_observer_ledger=True,
+                 reaction_delay_ticks=0, strict_human_obs=False):
         super().__init__()
         self.cfg = ApexConfig(cfg) if isinstance(cfg, str) else cfg
         self.mode = mode
-        self.observation = Observation(command_delay_ticks, use_oracle, use_phys_ghost, use_observer_ledger)
+        self.observation = Observation(command_delay_ticks, use_oracle, use_phys_ghost, use_observer_ledger,
+                                       reaction_delay_ticks, strict_human_obs)
         weights = _actor_parameters(self.cfg, np.random.default_rng(seed))
         self.p = nn.ParameterDict({k: nn.Parameter(torch.from_numpy(v)) for k, v in weights.items()})
         tab = torch.from_numpy(load_static_table(WEIGHTS/"static_tab_v4.npy", CONTRACT["static_tab_sha256"]))
@@ -95,7 +97,8 @@ class ApexActor(nn.Module):
         mode = mode or self.mode
         with precision(mode):
             u = sanitize_public_obs(packed.view(torch.int32), use_phys_ghost=obs.use_phys_ghost,
-                                    use_observer_ledger=obs.use_observer_ledger)
+                                    use_observer_ledger=obs.use_observer_ledger,
+                                    strict_human_obs=obs.strict_human_obs)
             o = oracle.view(torch.int32) if obs.use_oracle else u.new_empty((len(u), 4, 576, 0))
             if exact_z2:
                 u, o, flip, tie = canonical(u, o)
@@ -258,12 +261,14 @@ class ApexActor(nn.Module):
         has_unaff = unaff.any(-1).float()
         min_def = torch.where(unaff.any(-1), torch.where(unaff, h[:, :, 4], 1.0).amin(-1), 0.0)
         log_n = avail.sum(-1).float().clamp_min(1.0).log() / math.log(6.0)
+        if self.observation.strict_human_obs:
+            derived = (torch.zeros_like(free_elx),) * 7
+        else:
+            derived = (g[:, 60], g[:, 61], g[:, 62], g[:, 63], free_elx * free_elx,
+                       F.relu(free_elx - 0.85) / 0.15, F.relu(free_elx - 0.95) / 0.05)
         econ = torch.stack((
             g[:, 4], free_elx, g[:, 6], g[:, 1], g[:, 2], g[:, 3],
-            g[:, 8], g[:, 11], g[:, 60], g[:, 61], g[:, 62], g[:, 63],
-            free_elx * free_elx,
-            F.relu(free_elx - 0.85) / 0.15,
-            F.relu(free_elx - 0.95) / 0.05,
+            g[:, 8], g[:, 11], *derived,
             min_avail, max_hand, has_unaff, min_def, log_n,
         ), -1)
         wait_in = torch.cat((dec[:, 0], c_mean, c_max), -1)

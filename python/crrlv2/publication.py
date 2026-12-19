@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .env.schema import CONTRACT, ENGINE_VERSION, VIEW_VERSION, Observation
+from .env.schema import CONTRACT, Observation, match_protocol
 from .models import ApexActor
 from .models.apex_deploy import Apex18MActor
 from .models.export import AUX_KEYS, _actor_digest, export_actor
@@ -15,19 +15,38 @@ from .models.primitives import BF16, COMPENSATED
 from .training.checkpoint import atomic, canonical, digest
 
 LEGACY = 'crrlv2_research_policy_v1'
-RESEARCH = 'crrlv2_research_policy_v2'
+PREVIOUS = 'crrlv2_research_policy_v2'
+RESEARCH = 'crrlv2_research_policy_v3'
 
 
 def observation_from_manifest(doc):
     keys = asdict(Observation())
-    versions = dict(observation_view_version=VIEW_VERSION, engine_semantics_version=ENGINE_VERSION)
-    if doc.get('format') == RESEARCH:
-        if not keys.keys() <= doc.keys() or any(doc.get(k) != v for k,v in versions.items()):
-            raise ValueError('Missing or incompatible observation contract')
-        return Observation(**{k:doc[k] for k in keys})
+    versions = Observation().versions
+    if doc.get('format') == PREVIOUS:
+        for key in ('reaction_delay_ticks', 'strict_human_obs'):
+            if key in doc:
+                raise ValueError('Unexpected observation metadata in v2 policy')
+            keys.pop(key)
+    if doc.get('format') in (PREVIOUS, RESEARCH):
+        if not keys.keys() <= doc.keys():
+            raise ValueError('Missing observation contract')
+        obs = Observation(**{k:doc[k] for k in keys})
+        if any(doc.get(k) != v for k, v in obs.versions.items()):
+            raise ValueError('Incompatible observation contract')
+        return obs
     if (keys.keys() | versions.keys()) & doc.keys():
         raise ValueError('Unexpected observation metadata in legacy policy')
     return Observation()
+
+
+def check_opponent(path, observation):
+    path = Path(path)
+    doc = json.loads(path.with_suffix('.json').read_bytes())
+    match_protocol((observation, observation_from_manifest(doc)))
+    if doc.get('format') in (LEGACY, PREVIOUS, RESEARCH):
+        ResearchPolicy(path, doc, 'cpu')
+    else:
+        ApexActor.from_npz(path)
 
 
 def public_digest(params):
@@ -45,14 +64,14 @@ def publish(folder, actor, update):
         atomic(path, buf.getvalue())
         atomic(path.with_suffix('.json'), canonical(dict(format=RESEARCH, update=update,
                profile=actor.cfg.name, contract=CONTRACT, npz_sha256=digest(path),
-               observation_view_version=VIEW_VERSION, engine_semantics_version=ENGINE_VERSION,
+               **actor.observation.versions,
                **asdict(actor.observation))))
     return path
 
 
 class ResearchPolicy:
     def __init__(self, path, doc, device, mode=COMPENSATED):
-        if doc.get('format') not in (LEGACY, RESEARCH) or mode not in (BF16, COMPENSATED):
+        if doc.get('format') not in (LEGACY, PREVIOUS, RESEARCH) or mode not in (BF16, COMPENSATED):
             raise ValueError('Unsupported research format or precision')
         self.observation = observation_from_manifest(doc)
         profiles = ('apex_6m', 'apex_10m') if doc['format'] == LEGACY else ('apex_6m', 'apex_10m', CONTRACT['profile'])
@@ -82,7 +101,7 @@ class ResearchPolicy:
 
 def policy(path, device, mode=COMPENSATED):
     doc = json.loads(path.with_suffix('.json').read_bytes())
-    if doc.get('format') in (LEGACY, RESEARCH):
+    if doc.get('format') in (LEGACY, PREVIOUS, RESEARCH):
         return ResearchPolicy(path, doc, device, mode)
     observation_from_manifest(doc)
     return Apex18MActor(path, device=device)

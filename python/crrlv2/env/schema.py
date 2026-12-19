@@ -32,7 +32,7 @@ CONTRACT = dict(
 )
 
 
-# Single-packet view. Entity grouping/order and own history remain Schema 4.2.
+# Legacy single-packet view. New protocols use a separate manifest version.
 VIEW_VERSION = 'schema42-h0-mask-ledger-and-nontower-source-v1'
 ENGINE_VERSION = 'crsim-command-delay-v1'
 
@@ -43,14 +43,37 @@ class Observation:
     use_oracle: bool = True
     use_phys_ghost: bool = True
     use_observer_ledger: bool = True
+    reaction_delay_ticks: int = 0
+    strict_human_obs: bool = False
 
     def __post_init__(self):
         if type(self.command_delay_ticks) is not int or self.command_delay_ticks not in (20, 25):
             raise ValueError('command_delay_ticks must be 20 or 25')
-        if not all(type(x) is bool for x in (self.use_oracle, self.use_phys_ghost, self.use_observer_ledger)):
+        if (type(self.reaction_delay_ticks) is not int or self.reaction_delay_ticks not in (0, 5)
+                or (self.reaction_delay_ticks and self.command_delay_ticks != 20)):
+            raise ValueError('reaction_delay_ticks must be 0 or 5, with 5 requiring D20')
+        if not all(type(x) is bool for x in (self.use_oracle, self.use_phys_ghost,
+                                             self.use_observer_ledger, self.strict_human_obs)):
             raise ValueError('Expected boolean observation switches')
+        if self.strict_human_obs and (self.use_oracle or self.use_phys_ghost or self.use_observer_ledger):
+            raise ValueError('Strict Human-S0 requires Oracle, PhysGhost and ObserverLedger disabled')
         if self.use_oracle and not (self.use_phys_ghost and self.use_observer_ledger):
             raise ValueError('Oracle requires PhysGhost and ObserverLedger')
+
+    @property
+    def versions(self):
+        return dict(observation_view_version='strict-human-s0-v1' if self.strict_human_obs else VIEW_VERSION,
+                    engine_semantics_version='crsim-d20-reaction5-v1' if self.reaction_delay_ticks else ENGINE_VERSION)
+
+
+def match_protocol(views):
+    """Legacy ablations can still differ in Ghost, ledger or Oracle."""
+    views = tuple(views)
+    keys = ('command_delay_ticks', 'reaction_delay_ticks', 'strict_human_obs')
+    for key in keys:
+        if len({getattr(v, key) for v in views}) != 1:
+            raise ValueError(f'Mismatched {key}')
+    return {k: getattr(views[0], k) for k in keys}
 
 
 def verify_files(actor=ACTOR):

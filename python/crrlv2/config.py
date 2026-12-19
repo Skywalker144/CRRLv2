@@ -52,10 +52,13 @@ class TrainConfig:
     use_oracle: bool = True
     use_phys_ghost: bool = True
     use_observer_ledger: bool = True
+    reaction_delay_ticks: int = 0
+    strict_human_obs: bool = False
 
     @property
     def observation(self):
-        return Observation(self.command_delay_ticks, self.use_oracle, self.use_phys_ghost, self.use_observer_ledger)
+        return Observation(self.command_delay_ticks, self.use_oracle, self.use_phys_ghost,
+                           self.use_observer_ledger, self.reaction_delay_ticks, self.strict_human_obs)
 
     def __post_init__(self):
         ApexConfig(self.profile)
@@ -86,7 +89,8 @@ class TrainConfig:
     def rollout(self):
         return RolloutConfig(self.envs_per_chip, self.ticks, self.workers, self.seed, self.pool,
                              self.deck, self.exclude7, self.exclude8, oracle_mode=3 if self.use_oracle else 0,
-                             command_delay_ticks=self.command_delay_ticks)
+                             command_delay_ticks=self.command_delay_ticks,
+                             reaction_delay_ticks=self.reaction_delay_ticks, strict_human_obs=self.strict_human_obs)
 
     def learner(self):
         return dict(seed=self.seed, macro_ticks=self.macro_ticks, total_frames=self.total_frames,
