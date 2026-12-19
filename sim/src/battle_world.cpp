@@ -12262,7 +12262,7 @@ inline TriedCardDetail try_card_internal(
     const int32_t s = side & 1;
     const int32_t tick = state.tick;
     const int32_t given_tick = PlayerCommandTracker::stamp(tick);
-    const int32_t run_tick = given_tick + PLAYER_CMD_PLAY_DELAY_TICKS;
+    const int32_t run_tick = given_tick + state.command_delay_ticks;
     res.giving.given_tick = given_tick;
     res.giving.run_tick = run_tick;
 
@@ -12396,7 +12396,7 @@ PlayerGiving BattleEngine::submit_tracked_play_world(
     const int32_t s = side & 1;
     const int32_t tick = state.tick;
     const int32_t given_tick = PlayerCommandTracker::stamp(tick);
-    const int32_t run_tick = given_tick + PLAYER_CMD_PLAY_DELAY_TICKS;
+    const int32_t run_tick = given_tick + state.command_delay_ticks;
 
     if (state.has_match && PlayerCommandTracker::beyond_own_edge(s, drop_y, state.match.arena_length)) {
         PlayerGiving out{};
@@ -12543,7 +12543,7 @@ PlayerGiving BattleEngine::try_ability(
     const int32_t s = side & 1;
     const int32_t tick = state.tick;
     const int32_t given_tick = PlayerCommandTracker::stamp(tick);
-    const int32_t run_tick = given_tick + PLAYER_CMD_PLAY_DELAY_TICKS;
+    const int32_t run_tick = given_tick + state.command_delay_ticks;
 
     PlayerGiving out{};
     out.given_tick = given_tick;
@@ -12791,6 +12791,8 @@ uint64_t BattleEngine::compute_state_hash(const BattleState& state) const noexce
     };
 
     uint64_t h = 0xcbf29ce484222325ULL;
+    if (state.command_delay_ticks != COMMAND_DELAY_TICKS)
+        h = mix_i32(h, state.command_delay_ticks);
     h = mix_i32(h, state.tick);
     h = mix_u64(h, static_cast<uint64_t>(static_cast<uint32_t>(state.rng.state)));
 
