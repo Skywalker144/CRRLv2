@@ -567,6 +567,7 @@ struct SlotMask {
 
 struct BattleState {
     // Core battle clock & counters
+    int32_t command_delay_ticks = COMMAND_DELAY_TICKS;
     int32_t tick = 0;
     int32_t clock_ms = 0;
     int32_t hit_counter = 0;
