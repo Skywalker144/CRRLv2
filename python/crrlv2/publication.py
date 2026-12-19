@@ -1,4 +1,5 @@
 """Public policy snapshots for evaluation, separate from resumable learner state."""
+from dataclasses import asdict
 from io import BytesIO
 import json
 from pathlib import Path
@@ -6,14 +7,27 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .env.schema import CONTRACT
+from .env.schema import CONTRACT, ENGINE_VERSION, VIEW_VERSION, Observation
 from .models import ApexActor
 from .models.apex_deploy import Apex18MActor
 from .models.export import AUX_KEYS, _actor_digest, export_actor
-from .models.primitives import COMPENSATED
+from .models.primitives import BF16, COMPENSATED
 from .training.checkpoint import atomic, canonical, digest
 
-RESEARCH = 'crrlv2_research_policy_v1'
+LEGACY = 'crrlv2_research_policy_v1'
+RESEARCH = 'crrlv2_research_policy_v2'
+
+
+def observation_from_manifest(doc):
+    keys = asdict(Observation())
+    versions = dict(observation_view_version=VIEW_VERSION, engine_semantics_version=ENGINE_VERSION)
+    if doc.get('format') == RESEARCH:
+        if not keys.keys() <= doc.keys() or any(doc.get(k) != v for k,v in versions.items()):
+            raise ValueError('Missing or incompatible observation contract')
+        return Observation(**{k:doc[k] for k in keys})
+    if (keys.keys() | versions.keys()) & doc.keys():
+        raise ValueError('Unexpected observation metadata in legacy policy')
+    return Observation()
 
 
 def public_digest(params):
@@ -23,24 +37,30 @@ def public_digest(params):
 
 def publish(folder, actor, update):
     path = Path(folder)/f'actor_u{update:06d}.npz'
-    if actor.cfg.name == CONTRACT['profile']:
+    if actor.cfg.name == CONTRACT['profile'] and actor.observation == Observation():
         export_actor(path, actor, update=update)
     else:
         buf = BytesIO()
         np.savez(buf, **{k: v.detach().cpu().numpy() for k, v in actor.p.items() if k not in AUX_KEYS})
         atomic(path, buf.getvalue())
         atomic(path.with_suffix('.json'), canonical(dict(format=RESEARCH, update=update,
-               profile=actor.cfg.name, contract=CONTRACT, npz_sha256=digest(path))))
+               profile=actor.cfg.name, contract=CONTRACT, npz_sha256=digest(path),
+               observation_view_version=VIEW_VERSION, engine_semantics_version=ENGINE_VERSION,
+               **asdict(actor.observation))))
     return path
 
 
 class ResearchPolicy:
-    def __init__(self, path, doc, device):
-        if (doc.get('profile') not in ('apex_6m', 'apex_10m') or doc.get('contract') != CONTRACT
+    def __init__(self, path, doc, device, mode=COMPENSATED):
+        if doc.get('format') not in (LEGACY, RESEARCH) or mode not in (BF16, COMPENSATED):
+            raise ValueError('Unsupported research format or precision')
+        self.observation = observation_from_manifest(doc)
+        profiles = ('apex_6m', 'apex_10m') if doc['format'] == LEGACY else ('apex_6m', 'apex_10m', CONTRACT['profile'])
+        if (doc.get('profile') not in profiles or type(doc.get('update')) is not int or doc['update'] < 0 or doc.get('contract') != CONTRACT
                 or doc.get('npz_sha256') != digest(path)):
             raise ValueError('Incompatible research policy or digest')
         self.manifest = doc
-        self.model = ApexActor(doc['profile'], mode=COMPENSATED).eval().requires_grad_(False)
+        self.model = ApexActor(doc['profile'], mode=mode, **asdict(self.observation)).eval().requires_grad_(False)
         with np.load(path, allow_pickle=False) as weights:
             if sorted(weights.files) != sorted(set(self.model.p)-AUX_KEYS):
                 raise ValueError('Research snapshot contains unexpected tensors')
@@ -54,12 +74,15 @@ class ResearchPolicy:
 
     @torch.inference_mode()
     def forward_batch(self, packed, oracle):
+        if not self.observation.use_oracle:
+            oracle = np.empty((len(packed), 0), np.int32)
         out = self.model(*(torch.from_numpy(x.view(np.int32)).to(self.device) for x in (packed, oracle)))
         return out.act.cpu().numpy(), out.tile.cpu().numpy()
 
 
-def policy(path, device):
+def policy(path, device, mode=COMPENSATED):
     doc = json.loads(path.with_suffix('.json').read_bytes())
-    if doc.get('format') == RESEARCH:
-        return ResearchPolicy(path, doc, device)
+    if doc.get('format') in (LEGACY, RESEARCH):
+        return ResearchPolicy(path, doc, device, mode)
+    observation_from_manifest(doc)
     return Apex18MActor(path, device=device)
