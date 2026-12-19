@@ -96,7 +96,7 @@ class _Bank:
         c = self.owner
         drop = drop_bits(c.cfg.seed, self.index, c.e, self.clock+offset,
                          0. if c.cfg.evaluation else c.cfg.drop_rate)
-        return dict(layout=2, n_chip=4, oracle_mode=mode or c.cfg.oracle_mode,
+        return dict(layout=2, n_chip=4, oracle_mode=c.cfg.oracle_mode if mode is None else mode,
                     first_side=c.sides, drop=drop, include_privileged=True)
 
     def drain(self, buffer):
@@ -163,6 +163,9 @@ class Collector:
         self.device = next(actor.parameters()).device
         if self.device.type != 'cuda' or next(critic.parameters()).device != self.device:
             raise ValueError('Actor and Critic must reside on the same CUDA device')
+        if (actor.observation.use_oracle != bool(cfg.oracle_mode) or
+                actor.observation.command_delay_ticks != cfg.command_delay_ticks):
+            raise ValueError('Actor and rollout observation contract differ')
         self.e, self.l = cfg.envs_per_chip, cfg.learners
         self.sides = first_sides(self.e)
         self.flip = torch.from_numpy(self.sides.reshape(4, 1, self.e, 1).astype(bool)).to(self.device)
@@ -183,7 +186,8 @@ class Collector:
             for i in range(2):
                 env = self._stack.enter_context(CrSimVecEnvV2(
                     4*self.e, tables_handle=tables, seed=cfg.seed+i, num_threads=cfg.workers,
-                    decision_ticks=5, auto_reset=False, ghost_horizon=60, ghost_idle_mode=1,
+                    decision_ticks=5, command_delay_ticks=cfg.command_delay_ticks, auto_reset=False,
+                    ghost_horizon=60, ghost_idle_mode=1,
                     enable_god_ghost=False, include_privileged=True))
                 self.banks.append(_Bank(self, i, env))
         except BaseException:
@@ -238,8 +242,10 @@ class Collector:
         host['first_side'][:, t] = self.sides.reshape(4, e)
         keys = action_keys(self.cfg.seed, bank.index, bank.episodes, bank.decision)
         u = self._upload(batch.packed).view(4, 2*e, -1)
-        h = self._upload(batch.oracle)
-        if self.cfg.oracle_mode == 3:
+        if not self.cfg.oracle_mode:
+            dense = u.new_empty((4, 2*e, 0))
+        elif self.cfg.oracle_mode == 3:
+            h = self._upload(batch.oracle)
             self.caps[batch.cap] += 1
             dense = expand_h2(u, h)
             if batch.cap not in self.verified_caps and batch.counts.any():
@@ -250,9 +256,10 @@ class Collector:
                     raise RuntimeError("CUDA H2-Card expansion differs from H1")
                 self.verified_caps.add(batch.cap)
         else:
-            dense = h.view(4, 2*e, 4, 576, 4)
+            dense = self._upload(batch.oracle).view(4, 2*e, 4, 576, 4)
         buffer.packed[:, t].copy_(u)
-        buffer.oracle[:, t].copy_(dense[:, :l])
+        if self.cfg.oracle_mode:
+            buffer.oracle[:, t].copy_(dense[:, :l])
         act, tile = self._policy(policy, bank, u, dense)
         actions, lp = sample(act, tile, self._upload(keys).reshape(-1, 3, 2))
         self._check_finite(act, tile, lp)
@@ -349,7 +356,8 @@ class Collector:
 
 def benchmark(**kwargs):
     cfg = RolloutConfig(**kwargs)
-    actor, critic = ApexActor.from_npz().cuda(), DualLaneCritic(seed=cfg.seed).cuda()
+    actor = ApexActor.from_npz(command_delay_ticks=cfg.command_delay_ticks, use_oracle=bool(cfg.oracle_mode)).cuda()
+    critic = DualLaneCritic(seed=cfg.seed).cuda()
     with Collector(actor, critic, cfg) as c:
         c.collect()
         if any(c.metrics[k] for k in ('faults', 'refused', 'nonfinite', 'frozen_drop')):
