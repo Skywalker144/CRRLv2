@@ -4,6 +4,7 @@ import math
 
 from .env.decks import POOLS, CLASSIC6
 from .models import ApexConfig
+from .env.schema import Observation
 from .training.rollout import RolloutConfig
 
 
@@ -47,8 +48,19 @@ class TrainConfig:
     updates: int = 0
     max_hours: float = 0.
 
+    command_delay_ticks: int = 20
+    use_oracle: bool = True
+    use_phys_ghost: bool = True
+    use_observer_ledger: bool = True
+
+    @property
+    def observation(self):
+        return Observation(self.command_delay_ticks, self.use_oracle, self.use_phys_ghost, self.use_observer_ledger)
+
     def __post_init__(self):
         ApexConfig(self.profile)
+        if self.observation != Observation() and self.export_every:
+            raise ValueError('Deployment export requires the default observation contract')
         self.rollout()
         from .models.apex_deploy import temperatures
         temperatures(self.eval_temperature)
@@ -73,7 +85,8 @@ class TrainConfig:
 
     def rollout(self):
         return RolloutConfig(self.envs_per_chip, self.ticks, self.workers, self.seed, self.pool,
-                             self.deck, self.exclude7, self.exclude8)
+                             self.deck, self.exclude7, self.exclude8, oracle_mode=3 if self.use_oracle else 0,
+                             command_delay_ticks=self.command_delay_ticks)
 
     def learner(self):
         return dict(seed=self.seed, macro_ticks=self.macro_ticks, total_frames=self.total_frames,
