@@ -7,8 +7,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from ..env.schema import ACTOR, WEIGHTS, CONTRACT
-from .symmetry import canonical, restore
+from ..env.schema import ACTOR, WEIGHTS, CONTRACT, Observation
+from .symmetry import canonical, restore, sanitize_public_obs
 from ._parameters import AUX_KEYS, ApexConfig, _actor_parameters
 from .apex_deploy import _geo, _pair, _xy, EVEN_OK, load_static_table
 from .primitives import (BF16, COMPENSATED, attention, centered_soft_cap, conv, even_pool_2d,
@@ -28,10 +28,12 @@ class PolicyOutput:
 
 
 class ApexActor(nn.Module):
-    def __init__(self, cfg=ApexConfig(), *, seed=0, mode=BF16):
+    def __init__(self, cfg=ApexConfig(), *, seed=0, mode=BF16, command_delay_ticks=20,
+                 use_oracle=True, use_phys_ghost=True, use_observer_ledger=True):
         super().__init__()
         self.cfg = ApexConfig(cfg) if isinstance(cfg, str) else cfg
         self.mode = mode
+        self.observation = Observation(command_delay_ticks, use_oracle, use_phys_ghost, use_observer_ledger)
         weights = _actor_parameters(self.cfg, np.random.default_rng(seed))
         self.p = nn.ParameterDict({k: nn.Parameter(torch.from_numpy(v)) for k, v in weights.items()})
         tab = torch.from_numpy(load_static_table(WEIGHTS/"static_tab_v4.npy", CONTRACT["static_tab_sha256"]))
@@ -67,8 +69,10 @@ class ApexActor(nn.Module):
         cells = ((u[:, 104:176, None] >> torch.arange(32, device=h.device)) & 1).bool().reshape(-1, 4, 576)
         mask = cells & (bits[:, :4] & valid[:, 1:5])[..., None] & (~even[..., None] | self.even_ok)
         avail = torch.cat((mask.any(-1), bits[:, 4:6]), -1)
-        cf = oracle_i32.view(torch.int8).reshape(-1, 4, 576, 16).float() / 32.0
-        return x, dyn, valid, now, future, edge, aux, even, spell, mask, avail, cf * mask[..., None]
+        cf = None
+        if self.observation.use_oracle:
+            cf = oracle_i32.view(torch.int8).reshape(-1, 4, 576, 16).float() / 32.0 * mask[..., None]
+        return x, dyn, valid, now, future, edge, aux, even, spell, mask, avail, cf
 
     def _splat(self, xy: torch.Tensor, ok: torch.Tensor):
         x, y = xy.unbind(-1)
@@ -82,13 +86,17 @@ class ApexActor(nn.Module):
     def forward(self, packed, oracle, *, mode=None, auxiliary=None, return_features=False, exact_z2=False):
         if oracle.shape == (len(packed), 9216):
             oracle = oracle.unflatten(1, (4, 576, 4))
-        if packed.ndim != 2 or packed.size(1) != 3712 or oracle.shape != (len(packed), 4, 576, 4):
+        obs = self.observation
+        empty = not obs.use_oracle and oracle.shape == (len(packed), 0)
+        if packed.ndim != 2 or packed.size(1) != 3712 or not (empty or oracle.shape == (len(packed), 4, 576, 4)):
             raise ValueError('Expected [B,3712] and [B,4,576,4]')
         if any(x.dtype not in (torch.uint32, torch.int32) for x in (packed, oracle)):
             raise TypeError('Schema words must be int32 or uint32')
         mode = mode or self.mode
         with precision(mode):
-            u, o = packed.view(torch.int32), oracle.view(torch.int32)
+            u = sanitize_public_obs(packed.view(torch.int32), use_phys_ghost=obs.use_phys_ghost,
+                                    use_observer_ledger=obs.use_observer_ledger)
+            o = oracle.view(torch.int32) if obs.use_oracle else u.new_empty((len(u), 4, 576, 0))
             if exact_z2:
                 u, o, flip, tie = canonical(u, o)
             aux = self.training if auxiliary is None else auxiliary
@@ -181,8 +189,11 @@ class ApexActor(nn.Module):
         dw = conv(fine.permute(0, 3, 1, 2), p["4_heads/fine_sym_dw"], mode, groups=ct)
         fine = rms(fine + 0.5 * F.silu(dw.permute(0, 2, 3, 1)))
         f4 = torch.where(even[..., None, None, None], even_pool_2d(fine)[:, None], fine[:, None]).flatten(2, 3)
-        family = torch.cat((cf * (~spell[..., None, None]), cf * spell[..., None, None]), -1)
-        proj = mm(family, p["4_heads/cf_proj"].reshape(-1, ct))
+        proj = phys = opt_cf = 0.
+        if cf is not None:
+            family = torch.cat((cf * (~spell[..., None, None]), cf * spell[..., None, None]), -1)
+            proj = mm(family, p["4_heads/cf_proj"].reshape(-1, ct))
+            phys = mm(family, p["4_heads/alpha_phys"].reshape(-1, 1)).squeeze(-1)
         a, b, q = lin(dec[:, 1:5], "4_heads/tile_film").chunk(3, -1)
         a = 0.5 * smooth_tanh(a)
         u = rms(F.silu(f4 * (1.0 + a[:, :, None]) + b[:, :, None] + proj))
@@ -191,16 +202,18 @@ class ApexActor(nn.Module):
         home = p["4_heads/home_half"]
         home = torch.cat((home, home.flip(1)), 1)[None, ..., None]
         home = torch.where(even[..., None], even_pool_2d(home).reshape(1, 1, 576), home.reshape(1, 1, 576))
-        phys = mm(family, p["4_heads/alpha_phys"].reshape(-1, 1)).squeeze(-1)
         tile_raw = mm(u, local[..., None]).squeeze(-1) * (ct ** -0.5) + home + phys
         tile, ztile = centered_soft_cap(tile_raw, mask, cfg.cap_tile, zloss_quad=False,
                                         zloss_thresh=6.5, penalty=auxiliary)
 
         weights = (tile.detach().softmax(-1) * mask)[:, :, None]
-        ue, ce = mm(weights, u.tanh()).squeeze(2), mm(weights, cf).squeeze(2)
-        cm = cf.masked_fill(~mask[..., None], -1.0e4).amax(2).masked_fill(~avail[:, :4, None], 0.0)
-        stats = torch.cat((ce, cm), -1)
-        stats = torch.cat((stats * (~spell[..., None]), stats * spell[..., None]), -1)
+        ue = mm(weights, u.tanh()).squeeze(2)
+        if cf is not None:
+            ce = mm(weights, cf).squeeze(2)
+            cm = cf.masked_fill(~mask[..., None], -1.0e4).amax(2).masked_fill(~avail[:, :4, None], 0.0)
+            stats = torch.cat((ce, cm), -1)
+            stats = torch.cat((stats * (~spell[..., None]), stats * spell[..., None]), -1)
+            opt_cf = mm(stats, p["4_heads/opt_cf_proj"].reshape(-1, cfg.d_plan))
 
         raw, capped = tile_raw.detach(), tile.detach()
         has = mask.any(-1)
@@ -226,7 +239,7 @@ class ApexActor(nn.Module):
         cards = (
             dec[:, 1:5]
             + lin(ue, "4_heads/opt_u_proj")
-            + mm(stats, p["4_heads/opt_cf_proj"].reshape(-1, cfg.d_plan))
+            + opt_cf
             + mm(tval_gated, p["4_heads/opt_tval_proj"].reshape(-1, cfg.d_plan))
         )
         c_all = torch.cat((cards, dec[:, 9:11]), 1)
