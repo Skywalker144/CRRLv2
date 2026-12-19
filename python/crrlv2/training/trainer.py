@@ -17,7 +17,7 @@ import torch
 
 from ..models import ApexActor, ApexConfig, DualLaneCritic
 from ..models.export import AUX_KEYS, export_actor
-from ..publication import observation_from_manifest, publish
+from ..publication import observation_from_manifest, publish, check_opponent
 from ..provenance import effective_config, fingerprints, identity, lease, reconcile, validate_identity
 from . import checkpoint as cp
 from .collector import Collector
@@ -31,6 +31,7 @@ from .rng import RNG_VERSION
 
 def _actions(b):
     data = {k: getattr(b, k).cpu().numpy() for k in ('actions', 'accepted', 'action_info', 'hand_cost_u16')}
+    data['accepted'] = data['accepted'] | b.stale_rejected.cpu().numpy()
     return opening(dict(data, fault=b.faults.cpu().numpy()))
 
 
@@ -193,7 +194,7 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
         opponent = Path(cfg.eval_opponent)
         hashes['eval_npz'] = cp.digest(opponent)
         hashes['eval_manifest'] = cp.digest(opponent.with_suffix('.json'))
-        ApexActor.from_npz(opponent)
+        check_opponent(opponent, cfg.observation)
     if shared_init:
         shared, index = cp.load(shared_init, config=dict(profile=ApexConfig(cfg.profile).name,
                                 seed=cfg.seed), hashes=fingerprints(), mapped=True, verify_only=resume)
@@ -257,7 +258,7 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
         league.register(host_params(actor), 0)
         for path in exploiters:
             ex = ApexActor.from_npz(path)
-            if ex.cfg != actor.cfg:
+            if ex.cfg != actor.cfg or cfg.reaction_delay_ticks or cfg.strict_human_obs:
                 raise ValueError('incompatible exploiter')
             frozen = host_params(ex)
             for name in AUX_KEYS:
