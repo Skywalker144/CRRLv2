@@ -17,11 +17,14 @@ class RolloutConfig:
     oracle_mode: int = 3
     evaluation: bool = False
     drop_rate: float = .05
+    command_delay_ticks: int = 20
 
     def __post_init__(self):
+        if type(self.command_delay_ticks) is not int or self.command_delay_ticks not in (20, 25):
+            raise ValueError('Invalid command delay')
         if self.envs_per_chip <= 0 or self.envs_per_chip % 4 or self.ticks <= 0 or self.ticks % 2:
             raise ValueError('Paired play requires E%4=0 and an even T')
-        if self.oracle_mode not in (1, 3) or not 0 <= self.drop_rate <= 1 or self.workers < 1:
+        if self.oracle_mode not in (0, 1, 3) or not 0 <= self.drop_rate <= 1 or self.workers < 1:
             raise ValueError('Invalid packing or worker settings')
 
     @property
@@ -33,7 +36,7 @@ class RolloutConfig:
 class RolloutBatch:
     # Logical seat order = E first, E/2 self-play second, E/2 frozen second.
     packed: torch.Tensor          # [4,T,2E,3712] signed storage of U32 words
-    oracle: torch.Tensor          # [4,T,L,4,576,4]
+    oracle: torch.Tensor          # [4,T,L,4,576,4] or [4,T,L,0]
     both_actions: torch.Tensor    # [4,T,2E,2]
     old_logp: torch.Tensor        # [4,T,L,2] slot and conditional cell
     accepted: torch.Tensor        # [4,T,E,2] logical order
@@ -99,7 +102,7 @@ class RolloutBuffer:
             return torch.empty((4, t, *shape), device=device, dtype=dtype)
 
         self.packed = alloc(2*e, 3712)
-        self.oracle = alloc(l, 4, 576, 4)
+        self.oracle = alloc(l, 4, 576, 4) if cfg.oracle_mode else alloc(l, 0)
         self.both_actions = alloc(2*e, 2)
         self.old_logp = alloc(l, 2, dtype=torch.float32)
         self.v = alloc(e, dtype=torch.float32)
