@@ -68,6 +68,7 @@
             f[25] = c && (ab.max_charges <= 0 || cs.charges >= 0);
             f[26] = f[25] ? norm(cs.charges, ab.max_charges) : 0.f;
             f[27] = f[25] && ab.max_charges == 1 && cs.charges == 0;
+            if (seat.strict) f[4] = f[19] = f[21] = 0;
             aux(9+i, 336+i, id, f, 7, pos);
         }
     }
@@ -136,6 +137,7 @@
             f[12] = form / 4.f;
             f[13] = rank / 4.f;
             f[14] = tracked;
+            if (seat.strict) f[3] = f[13] = f[14] = 0;
             aux((pg ? 96 : 11) + rank, (pg ? 368 : 338) + rank, id, f, 1, pos);
             if (pg && !rank) {
                 (*pg)[20] = 1;
