@@ -1,4 +1,5 @@
 """Schema 4.2 fingerprints and lossless public EffectOracle transport."""
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
@@ -29,6 +30,27 @@ CONTRACT = dict(
     observer_abi_version=3, ghost_horizon=60, ghost_idle_mode=1, weights_unbaked_t1=True,
     cap_tile=10.0, profile='apex_18m_7way', actor_param_count=19590225,
 )
+
+
+# Single-packet view. Entity grouping/order and own history remain Schema 4.2.
+VIEW_VERSION = 'schema42-h0-mask-ledger-and-nontower-source-v1'
+ENGINE_VERSION = 'crsim-command-delay-v1'
+
+
+@dataclass(frozen=True)
+class Observation:
+    command_delay_ticks: int = 20
+    use_oracle: bool = True
+    use_phys_ghost: bool = True
+    use_observer_ledger: bool = True
+
+    def __post_init__(self):
+        if type(self.command_delay_ticks) is not int or self.command_delay_ticks not in (20, 25):
+            raise ValueError('command_delay_ticks must be 20 or 25')
+        if not all(type(x) is bool for x in (self.use_oracle, self.use_phys_ghost, self.use_observer_ledger)):
+            raise ValueError('Expected boolean observation switches')
+        if self.use_oracle and not (self.use_phys_ghost and self.use_observer_ledger):
+            raise ValueError('Oracle requires PhysGhost and ObserverLedger')
 
 
 def verify_files(actor=ACTOR):
