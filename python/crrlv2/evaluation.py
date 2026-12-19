@@ -8,7 +8,8 @@ import torch
 
 from .env.decks import sample_pair
 from .env.engine import vector
-from .env.schema import ACTOR
+from .env.schema import ACTOR, match_protocol
+from .env.reaction import Reaction, legal_intents, stale_rejections
 from .publication import policy
 from .models.apex_deploy import init_seat_rng, sample_logits, temperatures
 from .solvers import bradley_terry_elo, solve_projected_replicator_dynamics, solve_symmetric_nash
@@ -32,12 +33,28 @@ def summarize(records, n):
                 prd=solve_projected_replicator_dynamics(rates).as_dict())
 
 
-def play(env, records, actors, temps):
+def _step(env, batch, frame, wire, active, options, delayed):
+    n = len(active)
+    eligible = None
+    if delayed:
+        eligible = legal_intents(frame.packed, *wire.reshape(-1, 2).T).reshape(2, n).T
+    env.step_v4(*(wire[s,:,k] for s in range(2) for k in range(2)), out=batch, **options)
+    stale = stale_rejections(eligible, batch.accepted, batch.fault)
+    rejected = (batch.accepted == 0) & ~stale
+    if batch.fault[active].any() or rejected[active].any():
+        raise RuntimeError(f'Faults {np.flatnonzero(active & (batch.fault != 0))}, '
+                           f'rejected {np.argwhere(active[:,None] & rejected)}')
+    return stale
+
+
+def play(env, records, actors, temps, *, reaction_delay_ticks=0, strict_human_obs=False):
     n = len(records)
     owners = np.array([r[seat] for seat in ('blue', 'red') for r in records])
     states = [init_seat_rng(r['seed'], seat) for seat in (0, 1) for r in records]
     env.reset()
-    batch = env.pack_v4()
+    options = dict(strict_human_obs=True, oracle_mode=0) if strict_human_obs else {}
+    delay = Reaction() if reaction_delay_ticks else None
+    batch = env.pack_v4(**options)
     if batch.fault.any():
         raise RuntimeError('Initial observation fault')
     for pair in range(0, n, 2):
@@ -45,22 +62,24 @@ def play(env, records, actors, temps):
             raise RuntimeError('Paired opening drift')
     done = np.zeros(n, bool)
     for _ in range(1600):
+        frame = delay.push(batch.packed, batch.oracle) if delay else batch
         slots, tiles = np.zeros((2, 2*n), np.int32)
         for actor in dict.fromkeys(actors):
             rows = np.flatnonzero([actors[k] is actor and not done[i%n] for i, k in enumerate(owners)])
             if not len(rows):
                 continue
-            actions, cells = actor.forward_batch(batch.packed[rows], batch.oracle[rows])
+            actions, cells = actor.forward_batch(frame.packed[rows], None if frame.oracle is None else frame.oracle[rows])
             for j, row in enumerate(rows):
                 slots[row], tiles[row], states[row] = sample_logits(
-                    batch.packed[row], actions[j], cells[j], temps[owners[row]], states[row])
+                    frame.packed[row], actions[j], cells[j], temps[owners[row]], states[row])
                 if slots[row]:
                     records[row%n]['plays'][row//n] += 1
         active = ~done
-        env.step_v4(slots[:n], tiles[:n], slots[n:], tiles[n:], out=batch)
-        if batch.fault[active].any() or not batch.accepted[active].all():
-            raise RuntimeError(f'Faults {np.flatnonzero(active & (batch.fault != 0))}, '
-                               f'rejected {np.argwhere(active[:,None] & (batch.accepted == 0))}')
+        wire = np.stack((slots, tiles), -1).reshape(2, n, 2)
+        stale = _step(env, batch, frame, wire, active, options, delay)
+        for i, s in np.argwhere(active[:, None] & stale):
+            records[i]['plays'][s] -= 1
+            records[i]['stale_rejected'] = records[i].get('stale_rejected', 0) + 1
         for i in np.flatnonzero(batch.meta['done'] & ~done):
             winner = int(batch.meta['winner'][i])
             if winner not in (-1, 0, 1):
@@ -91,9 +110,7 @@ def evaluate(entrants, *, pairs, seed, pool, deck, exclude7, exclude8, device):
         policies.append(dict(name=entry, temps=temps[-1], npz_sha256=actors[-1].manifest['npz_sha256']))
     records = []
     from .publication import observation_from_manifest
-    delays = {observation_from_manifest(a.manifest).command_delay_ticks for a in actors}
-    if len(delays) != 1:
-        raise ValueError('Mismatched command_delay_ticks')
+    protocol = match_protocol(observation_from_manifest(a.manifest) for a in actors)
     for i, j in combinations(range(len(actors)), 2):
         for k, decks in enumerate(openings):
             # Keep both decks, shuffle words and RNG tied to physical seats.
@@ -103,12 +120,14 @@ def evaluate(entrants, *, pairs, seed, pool, deck, exclude7, exclude8, device):
     for start in range(0, len(records), 128):
         block = records[start:start+128]
         with vector(len(block), workers=min(len(block), 20), seed=seed,
-                    command_delay_ticks=next(iter(delays))) as env:
+                    command_delay_ticks=protocol['command_delay_ticks']) as env:
             for i, r in enumerate(block):
                 env.set_env_decks(i, *openings[r['seed']-seed])
                 env.set_env_next_seed(i, r['seed'])
-            play(env, block, actors, temps)
+            play(env, block, actors, temps, reaction_delay_ticks=protocol['reaction_delay_ticks'],
+                 strict_human_obs=protocol['strict_human_obs'])
     return dict(policies=policies, seed=seed, pairs=pairs, pool=pool, device=device,
+                **protocol, stale_rejected=sum(r.get('stale_rejected', 0) for r in records),
                 **filters, results=records, rejections=0, **summarize(records, len(actors)))
 
 
@@ -167,11 +186,14 @@ def frozen_match(cfg, path, expected, update):
         restore_random(before)
 
 
-# V2 uses counter-based sampling and a fixed GPU shape. Legacy evaluation above
+# V2 uses counter-based sampling. Legacy evaluation above
 # retains its CPU multinomial stream for existing training metrics.
 SAMPLER = 'splitmix64-physical-cdf-v2'
-BLOCK = 16
-CACHE_SIZE = 32
+# Above 64 rows, the 10M BF16 action head changes rounding on the 5090.
+BUCKETS = (8,16,32,48,64)
+BLOCK = 'bank-graph-v3-10m-bf16-'+'-'.join(map(str,BUCKETS))+'-other-fixed32'
+MODEL_CACHE_SIZE = 72
+COHORT_MAX_POLICIES = 8
 
 
 def splitmix64(x):
@@ -240,79 +262,128 @@ def load_model(entry, precision, device='cuda'):
     return model
 
 
+class _Executor:
+    """Permanent graph inputs and weights for one geometry and observation view.
+
+    Capture, weight selection and replay all run on the same stream. No graph
+    references an evictable model or an environment's reusable buffers.
+    """
+    def __init__(self, model, flat, temps):
+        self.model, self.temps = model, temps
+        self.weights = flat.clone()
+        self.owner = None
+        self.sizes = BUCKETS if model.cfg.name=='apex_10m' and model.mode=='bf16_train' else (32,)
+        params = model._rollout_weights
+        parts = self.weights.split([w.numel() for w in params.values()])
+        model._rollout_weights = {k:x.view_as(w) for (k,w),x in zip(params.items(),parts)}
+        # _decode_public also accesses the embedding directly via self.p.
+        model.p['0_input/ids'].set_(model._rollout_weights['0_input/ids'])
+        self.graphs = {}
+
+    def select(self, owner, flat):
+        if self.owner != owner:
+            self.weights.copy_(flat)
+            self.owner = owner
+
+    def forward(self, u, o, keys):
+        y = self.model(u, o if self.model.observation.use_oracle else u[:,:0])
+        return sample_gpu(y.act,y.tile,keys,self.temps)
+
+    def replay(self, size, u, o, keys):
+        if size not in self.graphs:
+            x = u.new_zeros((size,*u.shape[1:]))
+            if self.model.observation.strict_human_obs:
+                x[:, 178] = 1 << 20  # WAIT padding, including graph warmup
+            y = x.new_zeros((size,4,576,4)) if self.model.observation.use_oracle else None
+            k = keys.new_zeros((size,3))
+            for _ in range(3):
+                self.forward(x,y,k)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph,stream=torch.cuda.current_stream()):
+                actions = self.forward(x,y,k)
+            self.graphs[size] = graph,x,y,k,actions
+        graph,x,y,k,actions = self.graphs[size]
+        n = len(u)
+        x[:n].copy_(u)
+        if y is not None:
+            y[:n].copy_(o)
+        k[:n].copy_(keys)
+        graph.replay()
+        return actions[:n]
+
+
 class InferencePool:
-    """Fixed-BLOCK eager GPU inference with bounded policy cache (no CUDAGraph pool hazards)."""
     def __init__(self, entries, settings):
         self.entries = entries
         self.temps = temperatures(settings['temperature'])
         self.precision = settings['precision']
-        self.cache = {}
-        self.u = torch.zeros((BLOCK,3712), device='cuda', dtype=torch.int32)
-        self.o = self.u.new_zeros((BLOCK,4,576,4))
-        self.keys = self.u.new_zeros((BLOCK,3),dtype=torch.long)
-        self.result = self.u.new_empty((2*settings['pool_envs'],2))
+        self.cache, self.executors = {}, {}
+        n = 2*settings['pool_envs']
+        def host(*shape,dtype=torch.int32):
+            return torch.empty(shape,dtype=dtype,pin_memory=True)
+        self.u = host(n,3712)
+        self.o = host(n,4,576,4)
+        self.keys = host(n,3,dtype=torch.long)
+        self.result = host(n,2)
+        self.actions = torch.empty_like(self.result,device='cuda')
+        self.seats = self.active = self.forwards = self.loads = 0
 
     def _model(self, name):
-        if name in self.cache:
-            model = self.cache.pop(name)
-            self.cache[name] = model
-            return model
-        if len(self.cache) >= CACHE_SIZE:
-            torch.cuda.synchronize()
-            del self.cache[next(iter(self.cache))]
-        model = load_model(self.entries[name], self.precision)
-        self.cache[name] = model
-        return model
+        if name not in self.cache:
+            if len(self.cache)>=MODEL_CACHE_SIZE:
+                torch.cuda.synchronize()
+                del self.cache[next(iter(self.cache))]
+            model = load_model(self.entries[name],self.precision)
+            self.loads += 1
+            sig = model.cfg.name,model.observation
+            flat = torch.cat([w.reshape(-1) for w in model._rollout_weights.values()])
+            if sig not in self.executors:
+                self.executors[sig] = _Executor(model,flat,self.temps)
+            self.cache[name] = self.executors[sig],flat
+        executor, flat = self.cache[name]
+        executor.select(name,flat)
+        return executor
 
-    def evict_unused(self, needed):
-        stale = [p for p in self.cache if p not in needed]
-        if stale:
-            torch.cuda.synchronize()
-            for p in stale:
-                del self.cache[p]
-
-    @torch.inference_mode()
     def act(self, batch, owners, keys):
-        # Skip forced WAIT. No mutable RNG state advances on a slot or a batch.
         active = np.flatnonzero((owners >= 0) & ((batch.packed[:,176] & 63) != 0))
+        self.seats += int(np.count_nonzero(owners>=0))
+        self.active += len(active)
         wire = np.zeros((len(owners),2),np.int32)
         if not len(active):
             return wire
         rows = active[owners[active].argsort(kind='stable')]
         ids, counts = np.unique(owners[rows],return_counts=True)
-        def upload(x):
-            return torch.from_numpy(x[rows]).to('cuda',non_blocking=True)
-        u = upload(batch.packed.view(np.int32))
-        o = None if batch.oracle is None else upload(batch.oracle.view(np.int32))
-        key = upload(keys.view(np.int64))
+        n = len(rows)
+        def upload(dst,src):
+            host = dst[:n]
+            np.take(src,rows,axis=0,out=host.numpy(),mode='clip')
+            return host.to('cuda',non_blocking=True)
+        u = upload(self.u,batch.packed.view(np.int32))
+        o = None if batch.oracle is None else upload(self.o,batch.oracle.view(np.int32))
+        key = upload(self.keys,keys.view(np.int64))
         start = 0
-        for idx, count in zip(ids, counts):
-            model = self._model(int(idx))
-            oracle_in = self.o if model.observation.use_oracle else self.u[:,:0]
+        for name,count in zip(ids,counts):
+            runner = self._model(int(name))
             end = start+int(count)
-            while start < end:
-                n = min(BLOCK,end-start)
-                s = slice(start,start+n)
-                if n < BLOCK:
-                    self.u[n:].zero_()
-                    if o is not None:
-                        self.o[n:].zero_()
-                    self.keys[n:].zero_()
-                self.u[:n].copy_(u[s])
-                if o is not None:
-                    self.o[:n].copy_(o[s])
-                self.keys[:n].copy_(key[s])
-                y = model(self.u, oracle_in)
-                actions = sample_gpu(y.act, y.tile, self.keys, self.temps)
-                self.result[s].copy_(actions[:n])
-                start += n
-        wire[rows] = self.result[:start].cpu().numpy()
+            while start<end:
+                self.forwards += 1
+                size = next((b for b in runner.sizes if b>=end-start),runner.sizes[-1])
+                s = slice(start,min(end,start+size))
+                args = u[s],None if o is None else o[s],key[s]
+                out = runner.replay(size,*args)
+                self.actions[s].copy_(out)
+                start = s.stop
+        # The simulator needs this bank's actions now. One fence also protects
+        # the pinned staging areas before they are reused by the other bank.
+        self.result[:n].copy_(self.actions[:n],non_blocking=True)
+        torch.cuda.current_stream().synchronize()
+        wire[rows] = self.result[:n].numpy()
         if (wire[:,0]<0).any():
             raise FloatingPointError('Nonfinite evaluation logits')
         return wire
 
 
-def _queue(env, jobs, pool, oracle_mode, complete, stopping):
+def _bank(env, jobs, oracle_mode, complete, view):
     """Each row owns one current and one staged game. Terminal metadata is old,
     while the returned packet and state hash already belong to the staged game.
     """
@@ -322,6 +393,9 @@ def _queue(env, jobs, pool, oracle_mode, complete, stopping):
     keys = np.zeros((2*n,3),np.uint64)
     keys[n:,1] = 1
     plays = np.zeros((2,n),np.int32)
+    stale_counts = np.zeros(n, np.int32)
+    delay = Reaction() if view.reaction_delay_ticks else None
+    options = dict(oracle_mode=oracle_mode, strict_human_obs=view.strict_human_obs)
     def stage(i):
         job = next(todo,None)
         if job is not None:
@@ -337,24 +411,26 @@ def _queue(env, jobs, pool, oracle_mode, complete, stopping):
         keys[i::n,0] = job['seed']
         keys[i::n,2] = 0
         plays[:,i] = 0
+        stale_counts[i] = 0
 
     current = [stage(i) for i in range(n)]
     env.reset()
     for i,job in enumerate(current):
         begin(i,job)
     staged = [stage(i) for i in range(n)]
-    batch = env.pack_v4(oracle_mode=oracle_mode)
+    batch = env.pack_v4(**options)
     if batch.fault.any():
         raise RuntimeError('Initial observation fault')
     left = len(jobs)
-    while left and not stopping:
-        wire = pool.act(batch,owners,keys).reshape(2,n,2)
+    while left:
+        frame = delay.push(batch.packed, batch.oracle) if delay else batch
+        wire = (yield frame,owners,keys).reshape(2,n,2)
         plays += wire[:,:,0] != 0
         keys[:,2] += 1
         live = owners[:n] >= 0
-        env.step_v4(*(wire[s,:,k] for s in range(2) for k in range(2)),out=batch,oracle_mode=oracle_mode)
-        if batch.fault[live].any() or not batch.accepted[live].all():
-            raise RuntimeError('Native evaluation fault or rejected action')
+        stale = _step(env, batch, frame, wire, live, options, delay)
+        plays -= stale.T
+        stale_counts += stale.sum(1).astype(np.int32)
         done = batch.meta['done']
         if (live & (done == 0) & (keys[:n,2]>=1600)).any():
             raise RuntimeError('Incomplete evaluation game')
@@ -364,45 +440,100 @@ def _queue(env, jobs, pool, oracle_mode, complete, stopping):
             if winner not in (-1,0,1):
                 raise RuntimeError('Invalid verdict')
             complete(job,dict(winner=winner, tick=int(batch.meta['tick'][i]), plays=plays[:,i].tolist(),
-                              state_hash=job['state_hash']))
+                              stale_rejected=int(stale_counts[i]), state_hash=job['state_hash']))
             left -= 1
             current[i] = staged[i]
             begin(i,current[i])
             staged[i] = stage(i)
 
 
-def play_pooled(entries, jobs, settings, complete, stopping=None):
-    """Partition by maximum native capability, then bound the working set of policies."""
+def _clusters(jobs):
+    """Pack undirected policy pairs densely, prioritizing shared endpoints."""
     from collections import defaultdict
+    pairs = defaultdict(list)
+    for job in jobs:
+        pairs[tuple(sorted(job['actors']))].append(job)
+    while pairs:
+        chunk, active = [], set()
+        while pairs:
+            valid = (p for p in pairs if len(active.union(p))<=COHORT_MAX_POLICIES)
+            pair = max(valid,key=lambda p:(len(active.intersection(p)),len(pairs[p])),default=None)
+            if pair is None:
+                break
+            active.update(pair)
+            chunk.extend(pairs.pop(pair))
+        yield chunk
+
+
+def _advance(bank, wire):
+    try:
+        return bank.send(wire)
+    except StopIteration:
+        return None
+
+
+def _series(env, queue, mode, complete, view):
+    # Only this bank drains at a cohort boundary. Its peer can keep stepping.
+    for chunk in queue:
+        yield from _bank(env,chunk,mode,complete,view)
+
+
+@torch.inference_mode()
+def play_pooled(entries, jobs, settings, complete, stopping=None):
+    """Two independent simulator banks, one outstanding native step per bank."""
+    from collections import defaultdict, deque
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
     from .env.schema import Observation
     views = [Observation(**e['observation']) for e in entries]
-    delays = {v.command_delay_ticks for v in views}
-    if len(delays)!=1:
-        raise ValueError('Mismatched command_delay_ticks')
+    protocol = match_protocol(views)
     if not jobs:
         return
     groups = defaultdict(list)
     for job in jobs:
         a,b = (views[i] for i in job['actors'])
         groups[a.use_oracle or b.use_oracle, a.use_phys_ghost or b.use_phys_ghost].append(job)
-    pool = InferencePool(entries,settings)
-    for (oracle,ghost),group in groups.items():
-        # Keep a cohort resident so a long overtime game cannot thrash the cache.
-        cohorts, active = [[]], set()
-        for job in group:
-            if len(active.union(job['actors'])) > CACHE_SIZE:
-                cohorts.append([])
-                active.clear()
-            cohorts[-1].append(job)
-            active.update(job['actors'])
-        n = min(settings['pool_envs'],max(map(len,cohorts)))
-        with vector(n, workers=min(n,settings['workers']), seed=settings['seed'],
-                    command_delay_ticks=next(iter(delays))) as env:
-            if not ghost:
-                env.set_ghost_options(0,god=False,ability=False,idle_mode=1)
-            for chunk in cohorts:
-                if stopping:
-                    return
-                needed = {p for job in chunk for p in job['actors']}
-                pool.evict_unused(needed)
-                _queue(env,chunk,pool,int(oracle),complete,stopping)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        pool = InferencePool(entries,settings)
+        try:
+            for (oracle,ghost),group in groups.items():
+                width = min(settings['pool_envs'],len(group))
+                workers = settings['workers']
+                nb = min(2,width,workers)
+                queues = [[] for _ in range(nb)]
+                chunks = sorted(_clusters(group),key=len,reverse=True)
+                if nb==2 and len(chunks)==1:
+                    cut = len(group)//2
+                    chunks = [chunks[0][:cut],chunks[0][cut:]]
+                for chunk in chunks:
+                    min(queues,key=lambda q:sum(map(len,q))).append(chunk)
+                sizes = [min(max(map(len,q)),(width+i)//nb) for i,q in enumerate(queues)]
+                # A short peer may leave spare rows. Give them to the larger
+                # bank before staging any jobs behind its first wave.
+                for i,q in enumerate(queues):
+                    sizes[i] += min(width-sum(sizes),max(map(len,q))-sizes[i])
+                with ExitStack() as stack:
+                    pending = deque()
+                    for i,(q,n) in enumerate(zip(queues,sizes)):
+                        env = stack.enter_context(vector(n,workers=min(n,(workers+i)//nb),
+                            seed=settings['seed'],command_delay_ticks=protocol['command_delay_ticks']))
+                        if not ghost:
+                            env.set_ghost_options(0,god=False,ability=False,idle_mode=1)
+                        bank = _series(env,q,int(oracle),complete,views[0])
+                        pending.append((bank,None))
+                    # Exit the executor before either VecEnv is released.
+                    with ThreadPoolExecutor(max_workers=1) as cpu:
+                        while pending and not stopping:
+                            bank,future = pending.popleft()
+                            state = next(bank) if future is None else future.result()
+                            if state is not None:
+                                wire = pool.act(*state)
+                                pending.append((bank,cpu.submit(_advance,bank,wire)))
+                    if stopping:
+                        return
+        finally:
+            stream.synchronize()
+        return dict(model_loads=pool.loads,seat_decisions=pool.seats,active_seats=pool.active,
+                    gpu_forwards=pool.forwards,mean_active_batch=pool.active/max(1,pool.forwards),
+                    peak_reserved_gib=torch.cuda.max_memory_reserved()/2**30)
