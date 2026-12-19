@@ -41,7 +41,8 @@ int validate_v4(const CrSimV2VecEnv& vec, const CrSimV4Out* ptr, bool step, bool
     const auto& o = *ptr;
     const uint64_t n = o.n_env, c = o.n_chip;
     if (o.struct_size != sizeof(CrSimV4Out) || o.schema_major != 4 || o.schema_minor != 2 ||
-        n == 0 || n != uint64_t(vec.num_envs) || !c || n % c || o.layout > 2 || (o.flags & ~19u))
+        n == 0 || n != uint64_t(vec.num_envs) || !c || n % c || o.layout > 2 || (o.flags & ~(19u | CRSIM_V4_STRICT_HUMAN)) ||
+        ((o.flags & CRSIM_V4_STRICT_HUMAN) && (o.flags & 19u)))
         return fail_v4(-1, "expected schema 4.2, valid N/C/layout and vector flags");
     const uint64_t e = n / c;
     const bool compact = o.oracle_mode == 3;
