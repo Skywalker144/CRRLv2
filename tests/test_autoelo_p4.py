@@ -1,6 +1,7 @@
 """Real CUDA inference, native auto-reset and on-disk AutoElo contracts."""
 from dataclasses import asdict, replace
 import json
+from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -9,7 +10,7 @@ import pytest
 import torch
 
 from crrlv2 import autoelo, evaluation
-from crrlv2.env.decks import fixed
+from crrlv2.env.decks import CLASSIC6, fixed
 from crrlv2.env.schema import ROOT, Observation
 from crrlv2.models import ApexActor
 from crrlv2.models.apex_deploy import _splitmix64, apply_eval_temp_7way, GREEDY, init_seat_rng
@@ -46,20 +47,38 @@ def test_jump_edges_and_paired_bootstrap(monkeypatch):
     assert ci==autoelo.fit(*args)['elo_ci95'] and ci[0][0]<1000<ci[0][1]
 
 
+@pytest.mark.parametrize('pairs',[2,15,30,31,45,60])
+def test_stratified_decks(pairs):
+    cfg = dict(autoelo.DEFAULTS,pairs=pairs)
+    rules = dict(pool='classic6',deck='xbow',exclude7=False,exclude8=False)
+    openings = autoelo._openings(cfg,rules)
+    assert len(openings)==pairs and openings==autoelo._openings(cfg,rules)
+    names = [(a.deck_id,b.deck_id) for a,b in openings]
+    assert all(a!=b and a in CLASSIC6 and b in CLASSIC6 for a,b in names)
+    for k in range(0,pairs,30):
+        batch = names[k:k+30]
+        assert len(set(batch))==len(batch)
+    for k in range(0,pairs-14,15):
+        batch = names[k:k+15]
+        assert len({frozenset(pair) for pair in batch})==15
+        assert sorted(Counter(a for a,b in batch).values())==[2,2,2,3,3,3]
+
+
 def test_joint_fit_against_reference(monkeypatch):
     monkeypatch.setattr(autoelo,'_history',lambda arm:[dict(update=u) for u in range(0,301,25)])
     cfg = autoelo.load_evaluation(ROOT/'configs/exp1_trick_ablation/eval.cfg')
     nodes,edges,finals = autoelo.selection(dict(arms=[dict(name=k) for k in 'ABCDE']),cfg)
-    assert (len(nodes),len(edges))==(65,355)
+    assert (len(nodes),len(edges))==(65,415)
+    assert all((f'A@{i}',f'B@{j}') in edges for i in (100,200,300) for j in (100,200,300))
     games,wins = np.zeros((2,65,65))
     rng = np.random.default_rng(7)
     matches = []
     for a,b in edges:
         i,j = list(nodes).index(a),list(nodes).index(b)
-        scores = rng.integers(0,3,12)
-        games[i,j] = games[j,i] = 24
-        wins[i,j],wins[j,i] = scores.sum(),24-scores.sum()
-        matches.append(dict(left=a,right=b,games=24,wins=int(scores.sum()),draws=0,pair_scores=scores/2))
+        scores = rng.integers(0,3,cfg['pairs'])
+        games[i,j] = games[j,i] = 2*len(scores)
+        wins[i,j],wins[j,i] = scores.sum(),games[i,j]-scores.sum()
+        matches.append(dict(left=a,right=b,games=2*len(scores),wins=int(scores.sum()),draws=0,pair_scores=scores/2))
     result = autoelo.fit(nodes,matches,finals,cfg)
     ref = autoelo.bradley_terry_elo(wins,games,sparse=True)
     np.testing.assert_allclose(result['elo'],ref,atol=.001,rtol=0)
@@ -108,6 +127,31 @@ def test_d25_pool_resets_and_order(folder):
     assert run(12)==expected
     with pytest.raises(ValueError,match='command_delay_ticks'):
         evaluation.play_pooled(entries+[_entry(folder,Observation(),3)],jobs,settings,None)
+
+
+def test_cross_pool_weight_residency_and_eviction(folder,monkeypatch):
+    # Exercise both resident and evicted policies in one process. Real native
+    # steps through the first legal deployments suffice for this lifetime test.
+    views = (Observation(25),Observation(25,False),Observation(25,False,False,False))
+    entries = [_entry(folder,views[i//12],i) for i in range(36)]
+    jobs = [dict(actors=(i,i+1),seed=i,decks=(fixed('xbow'),fixed('log-bait')))
+            for i in range(0,36,2)]
+    real_bank,model = evaluation._bank,evaluation.InferencePool._model
+    seen = set()
+    def short_bank(*args):
+        bank = real_bank(*args)
+        state = next(bank)
+        for _ in range(32):
+            state = bank.send((yield state))
+    def lookup(pool,idx):
+        seen.add(idx)
+        return model(pool,idx)
+    monkeypatch.setattr(evaluation,'_bank',short_bank)
+    monkeypatch.setattr(evaluation.InferencePool,'_model',lookup)
+    monkeypatch.setattr(evaluation,'MODEL_CACHE_SIZE',32)
+    cfg = dict(autoelo.DEFAULTS,pool_envs=6,workers=4,precision='bf16_train')
+    evaluation.play_pooled(entries,jobs,cfg,None)
+    assert seen==set(range(36))
 
 
 def _commit(run,cfg,n):
