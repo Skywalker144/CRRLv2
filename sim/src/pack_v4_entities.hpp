@@ -89,7 +89,7 @@
         return g.src->x == candidate.src->x && g.src->y == candidate.src->y;
     }
 
-    void select(GroupSet& set) noexcept {
+    void select(GroupSet& set) {
         const TowerSlots towers(seat.tw);
         for (int i = 0; i < 6; ++i) {
             set.order[i] = i;
@@ -100,16 +100,17 @@
             Group g{};
             g.first = g.ref = i;
             g.count = 1;
-            g.src = seat.env.history.find(er.id);
+            g.src = seat.strict ? nullptr : seat.env.history.find(er.id);
             set.next[i] = -1;
             if (er.kind == KIND_CHARACTER) {
                 const auto& c = st.characters[er.slot];
-                if (!c.alive) continue;
+                if (!c.alive || (seat.strict && (c.side & 1) == opp &&
+                                 c.state == GridEntityState::WAITING_TO_DEPLOY)) continue;
                 const auto& u = tbl.units[c.unit_id];
                 g.side = c.side & 1;
                 g.total_x = c.x;
                 g.total_y = c.y;
-                g.target = c.reference_id;
+                if (!seat.strict) g.target = c.reference_id;
                 g.row = c.unit_id;
                 g.health = c.has_hit_points ? int64_t(std::max(0, c.hp.hit_points)) + std::max(0, c.hp.shield) : 0;
                 if (c.is_tower) {
@@ -140,9 +141,17 @@
                 g.side = p.side & 1;
                 g.total_x = p.x;
                 g.total_y = p.y;
-                g.target = p.target_id;
+                if (!seat.strict) g.target = p.target_id;
                 g.row = p.row_index;
                 g.priority = 3;
+                // Independent visible points. Even the partition into waves
+                // would disclose the aim, ETA, target or cast history.
+                if (seat.strict) {
+                    set.groups[set.size] = g;
+                    set.order[set.size] = set.size;
+                    ++set.size;
+                    continue;
+                }
                 g.minimum = g.maximum = remaining(p, tbl.projectiles[g.row], motion(er.slot));
                 bool merged = false;
                 for (int j = 6; j < set.size; ++j) {
@@ -171,6 +180,23 @@
             set.groups[set.size] = g;
             set.order[set.size] = set.size;
             ++set.size;
+        }
+        if (seat.strict) {
+            // Only visible fields can break ties, including at the 42-row cut.
+            // Equal keys and equal tokens are interchangeable. No source,
+            // deploy ordinal, entity ID or holder index enters this order.
+            auto visible = [&](const Group& g) {
+                const auto p = center(g);
+                return std::array<int,6>{g.priority, p.y, std::abs(p.x-9000),
+                                         g.row, g.side ^ self, p.x};
+            };
+            std::sort(set.order + 6, set.order + set.size, [&](int a, int b) {
+                const auto& x = set.groups[a];
+                const auto& y = set.groups[b];
+                if (visible(x) != visible(y)) return visible(x) < visible(y);
+                return human_features(x, 6) < human_features(y, 6);
+            });
+            return;
         }
         auto key = [&](int index) {
             const auto& g = set.groups[index];
@@ -322,9 +348,13 @@
                 hidden || underground || untouchable || dash;
         f[23] = c.state == GridEntityState::ATTACKING || (c.flags & flags.attacking);
         f[25] = c.alive && !(c.flags & flags.inactive) && (u.king ? st.tick >= 1 : !deploying);
-        f[26] = norm(c.deploy_countdown, 5000);
-        f[27] = u.hit_speed_ms > 0 ? float(std::max(0, t.attack_timer_ms) % u.hit_speed_ms) / u.hit_speed_ms : 0.f;
-        int damage = attack_damage(c, u);
+        // The visible deployment ring is represented by f[16] only.
+        if (!seat.strict) {
+            f[26] = norm(c.deploy_countdown, 5000);
+            f[27] = u.hit_speed_ms > 0 ? float(std::max(0, t.attack_timer_ms) % u.hit_speed_ms) / u.hit_speed_ms : 0.f;
+        }
+        // Live attack_damage also encodes the sequence index.
+        int damage = seat.strict ? c.damage : attack_damage(c, u);
         // A projectile or action may own all of the damage (in particular
         // the four tower troops). Resolve that payload at the live level.
         if (damage <= 0 || (u.multiple_projectiles > 1 && u.attack_sequence_order.count < 2)) {
@@ -340,6 +370,18 @@
         f[34] = c.is_tower || effect.air;
         f[35] = u.target_only_buildings != 0;
         f[59] = u.hovering || u.jump_enabled || u.jump_height > 0;
+        if (seat.strict) {
+            if (slot < 6) {
+                f[57] = tower_id(c.side & 1) / 256.f;
+                f[61] = meter(c, slot % 3 == 2); // visible tower bar
+            } else {
+                f[50] = u.champion != 0;
+                f[51] = c.is_clone;
+                f[52] = norm(c.z_total(), 5000, 2);
+            }
+            f[63] = norm(u.collision_radius, 2000, 2);
+            return;
+        }
         f[60] = u.load_time_ms > 0 ? 1.f - norm(t.load_timer_ms, u.load_time_ms) : 0.f;
         f[63] = norm(c.collision_radius, 2000, 2);
         if (slot < 6) {
@@ -456,6 +498,37 @@
         f[60] = norm(next, 240, 1.5f);
     }
 
+    Features human_features(const Group& g, int slot) const {
+        const auto& er = st.holder.live[g.ref];
+        Features f{};
+        f[0] = g.side == self;
+        center(g).write(f, 1);
+        if (er.kind == KIND_CHARACTER) {
+            unit_features(st.characters[er.slot], f, slot, false);
+        } else if (er.kind == KIND_PROJECTILE) {
+            const auto& p = st.projectiles[er.slot].state;
+            const auto& pr = tbl.projectiles[g.row];
+            f[10] = f[25] = 1;
+            f[29] = symlog10(ProjectileAmounts::damage(ct.compiled->scaling_globals, pr, p.packed_level));
+            f[30] = norm(pr.projectile_range, 12000, 2);
+            f[31] = norm(pr.speed, 1200, 2);
+            f[32] = norm(std::max(pr.radius, pr.projectile_radius), 5000, 2);
+            f[34] = pr.aoe_to_air != 0;
+            f[52] = norm(p.z, 5000, 2);
+        } else {
+            const auto& ar = tbl.area_effects[g.row];
+            const auto& effect = ct.phys->aoe[g.row];
+            f[11] = f[25] = 1;
+            f[29] = symlog10(effect.damage);
+            f[32] = norm(st.areas[er.slot].state.radius_now(ar), 5000, 2);
+            f[34] = effect.air;
+            f[59] = ar.deflects_projectiles != 0;
+            f[62] = ar.cloning != 0;
+            f[63] = ar.only_own_troops != 0;
+        }
+        return f;
+    }
+
     void entities() {
         GroupSet set;
         select(set);
@@ -463,6 +536,14 @@
             const auto& g = set.groups[set.order[slot]];
             if (!g.count) continue;
             const auto& er = st.holder.live[g.ref];
+            if (seat.strict) {
+                const int offset = er.kind == KIND_CHARACTER ? CRSIM_V2_ENT_UNIT_OFFSET :
+                    (er.kind == KIND_PROJECTILE ? CRSIM_V2_ENT_PROJ_OFFSET : CRSIM_V2_ENT_AOE_OFFSET);
+                const Position pos = center(g);
+                w[192+slot] = pos.word();
+                token(40 + slot, offset + g.row + 256, human_features(g, slot), pos.flags());
+                continue;
+            }
             const int target = g.mixed ? 0 : set.target_plus1(g.target);
             const bool omitted = !g.mixed && g.target != INVALID_ENTITY_ID && !target;
             const auto* tc = g.mixed ? nullptr : character(g.target);
