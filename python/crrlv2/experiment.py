@@ -15,10 +15,10 @@ import numpy as np
 from .env.schema import ROOT
 from .models import ApexActor, ApexConfig, DualLaneCritic
 from .profiles import load_profile, output_dir, read_sections
-from .provenance import fingerprints, lease, reconcile, validate_identity
+from .provenance import effective_config, fingerprints, lease, reconcile, validate_identity
 from .training import checkpoint as cp
 from .training.learner import host_params, load_params
-from .publication import ResearchPolicy, policy, public_digest, publish
+from .publication import ResearchPolicy, observation_from_manifest, policy, public_digest, publish
 from .training.trainer import graceful_stop
 
 SCHEMA = dict(experiment=dict(updates=int, max_hours=float, shared_init=bool, gpus=str),
@@ -40,6 +40,8 @@ def experiment_plan(config, work_dir=None):
         raise ValueError('Expected distinct local CUDA indices or UUIDs')
     shared = opts.get('shared_init', True)
     arms, groups = [], {}
+    manifest = directory/'plan.json'
+    previous = {a['name']:a['config'] for a in json.loads(manifest.read_bytes())['arms']} if manifest.exists() else {}
     for name, relative in sections['arms'].items():
         if not re.fullmatch(r'[\w][\w.-]*',name):
             raise ValueError('Invalid arm name')
@@ -50,7 +52,7 @@ def experiment_plan(config, work_dir=None):
             if key in groups and groups[key]['seed'] != cfg.seed:
                 raise ValueError('Shared initialization requires matching seeds per model geometry')
             groups[key] = dict(profile=key, seed=cfg.seed)
-        arms.append(dict(name=name, config=asdict(cfg), profile=str(profile),
+        arms.append(dict(name=name, config=effective_config(cfg, previous.get(name)), profile=str(profile),
                          group=key if shared else None, run_dir=str(directory/'runs'/name)))
     if not arms:
         raise ValueError('Missing experiment arms')
@@ -84,11 +86,13 @@ def _initialize(path, group):
     return doc
 
 
-def _published(path, update, profile, expected):
+def _published(path, update, profile, expected, observation):
     try:
         loaded = policy(path, 'cpu')
         meta = loaded.manifest
         if type(meta['update']) is not int or meta['update'] != update or meta['profile'] != profile:
+            return False
+        if observation_from_manifest(meta) != observation:
             return False
         # The deployment loader verifies actor_sha256 against the unexpanded tensors.
         actual = (public_digest(host_params(loaded.model)) if isinstance(loaded, ResearchPolicy)
@@ -118,12 +122,12 @@ def _ensure_policies(folder, cfg, initial, doc, update, current):
     for u, params in {0: start, update: current}.items():
         path = folder/'policies'/f'actor_u{u:06d}.npz'
         expected = public_digest(params)
-        if _published(path, u, profile, expected):
+        if _published(path, u, profile, expected, cfg.observation):
             continue
-        actor = ApexActor(profile)
+        actor = ApexActor(profile, **asdict(cfg.observation))
         load_params(actor, params)
         publish(path.parent, actor, u)
-        if not _published(path, u, profile, expected):
+        if not _published(path, u, profile, expected, cfg.observation):
             raise ValueError(f'Failed to restore policy {path}')
 
 
@@ -142,16 +146,16 @@ def _locked_progress(folder, arm, initial):
             raise ValueError('Missing arm manifest')
         return 0, 0., 0
     cfg = load_profile(arm['profile'])
-    if asdict(cfg) != arm['config']:
+    if effective_config(cfg, arm['config']) != arm['config']:
         raise ValueError('Arm configuration drift')
-    hashes = dict(fingerprints(), publish_history=True)
+    hashes = dict(fingerprints(cfg), publish_history=True)
     if initial:
         hashes['shared_init'] = initial['key']
     if cfg.eval_every:
         path = Path(cfg.eval_opponent)
         hashes.update(eval_npz=cp.digest(path), eval_manifest=cp.digest(path.with_suffix('.json')))
     doc = validate_identity(folder/'config.json',cfg,hashes)
-    state, meta = cp.load(folder/'checkpoints', config=arm['config'],
+    state, meta = cp.load(folder/'checkpoints', config=doc['config'],
                           hashes=dict(hashes,run_id=doc['run_id']), mapped=True)
     u = meta['update']
     reconcile(folder, u, cp.read_metrics(folder/'checkpoints', meta), run_id=doc['run_id'])
