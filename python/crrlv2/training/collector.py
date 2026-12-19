@@ -11,7 +11,8 @@ import torch
 from sim.crsim_vecenv_v2 import CrSimVecEnvV2
 from ..env.decks import sample_pair
 from ..env.engine import Engine
-from ..env.schema import check_oracles
+from ..env.schema import check_oracles, match_protocol
+from ..env.reaction import Reaction, legal_intents, stale_rejections
 from ..models.apex import ApexActor
 from ..models.critic import DualLaneCritic
 from ..models.primitives import expand
@@ -54,6 +55,8 @@ class _Bank:
             collector.league.start(index, env)
             self.active = collector.league.active[index]
             self.staged = collector.league.next[index]
+        self.reaction = Reaction() if collector.cfg.reaction_delay_ticks else None
+        self.eligible = self.public = None
         self.current = env.pack_v4(**self.options())
         self.pending = self.spare = None
         self.decision = np.zeros((4, collector.e), np.int32)
@@ -111,6 +114,11 @@ class _Bank:
         missing = (self.current.packed[:, 0] == 0).reshape(4, 2, -1).any(1).ravel()
         root = self.current.fault | (missing.astype(np.uint8) << 2)
         host['faults'][:, t] = (new.fault | (root & 6)).reshape(4, -1)
+        stale = stale_rejections(self.eligible, acc, host['faults'][:, t].ravel())
+        host['stale_rejected'][:, t] = np.where(p[:, None], stale[:, ::-1], stale).reshape(4, -1, 2)
+        # League and health track valid transitions. Preserve the raw native
+        # accepted bits separately for audit, PPO always keeps the sampled act.
+        acc = acc | stale
         done = m['done'].astype(bool)
         sign = np.where(p, -1., 1.)
         host['dones'][:, t] = done.reshape(4, -1)
@@ -164,10 +172,16 @@ class Collector:
         if self.device.type != 'cuda' or next(critic.parameters()).device != self.device:
             raise ValueError('Actor and Critic must reside on the same CUDA device')
         if (actor.observation.use_oracle != bool(cfg.oracle_mode) or
-                actor.observation.command_delay_ticks != cfg.command_delay_ticks):
+                actor.observation.command_delay_ticks != cfg.command_delay_ticks or
+                actor.observation.reaction_delay_ticks != cfg.reaction_delay_ticks or
+                actor.observation.strict_human_obs != cfg.strict_human_obs):
             raise ValueError('Actor and rollout observation contract differ')
+        if opponents:
+            match_protocol([actor.observation, *(m.observation for m in opponents.values())])
         self.e, self.l = cfg.envs_per_chip, cfg.learners
         self.sides = first_sides(self.e)
+        indices = np.arange(8*self.e).reshape(4, 2, self.e).transpose(0, 2, 1).reshape(-1, 2)
+        self.physical = np.where(self.sides[:, None], indices[:, ::-1], indices).ravel()
         self.flip = torch.from_numpy(self.sides.reshape(4, 1, self.e, 1).astype(bool)).to(self.device)
         self.rng = np.random.default_rng(np.random.SeedSequence([cfg.seed, 0x4352]))
         self.next_pair = 1
@@ -257,6 +271,23 @@ class Collector:
                 self.verified_caps.add(batch.cap)
         else:
             dense = self._upload(batch.oracle).view(4, 2*e, 4, 576, 4)
+        if buffer.critic_packed is not buffer.packed:
+            buffer.critic_packed[:, t].copy_(u)
+            words = batch.packed
+            if self.cfg.strict_human_obs:
+                # Separate read at the same tick. Never replace the Critic's
+                # privileged selection with a filtered or delayed Actor view.
+                bank.public = bank.env.pack_v4(layout=2, n_chip=4, first_side=self.sides,
+                    oracle_mode=0, include_privileged=False, strict_human_obs=True, out=bank.public)
+                if bank.public.fault.any():
+                    raise RuntimeError('Strict observation fault')
+                words = bank.public.packed
+            if bank.reaction:
+                frame = bank.reaction.push(words, dense.flatten(0, 1))
+                words, dense = frame.packed, frame.oracle.unflatten(0, (4, 2*e))
+                # Do not retain private labels in a delayed Actor packet.
+                words[:, 88:104] = words[:, 366:384] = words[:, 3200:] = 0
+            u = self._upload(words).view(4, 2*e, -1)
         buffer.packed[:, t].copy_(u)
         if self.cfg.oracle_mode:
             buffer.oracle[:, t].copy_(dense[:, :l])
@@ -269,6 +300,10 @@ class Collector:
         # After bucket checks this is the only per-step device-to-host transfer. It fences input reuse.
         wire = torch.where(self.flip, logical.flip(1), logical).reshape(-1, 2).cpu().numpy()
         wire = wire.reshape(4, 2, e, 2).transpose(1, 3, 0, 2).copy().reshape(4, -1)
+        if bank.reaction:
+            # Reorder only the eligibility bits, with exactly the wire permutation.
+            bank.eligible = legal_intents(words, wire[::2].T.ravel(), wire[1::2].T.ravel(),
+                                          rows=self.physical).reshape(-1, 2)
         bank.env.step_async_v4(*wire, **bank.options(offset=1), out=bank.spare)
         bank.pending = t
 
@@ -309,7 +344,7 @@ class Collector:
         batch = buf.finish()
         torch.cuda.synchronize(self.device)
         actor_end = perf_counter()
-        self._values(critic, batch.packed, batch.v, batch.vs)
+        self._values(critic, batch.critic_packed, batch.v, batch.vs)
         self._values(critic, batch.tail_packed, batch.tail_v, batch.tail_vs)
         self._check_finite(batch.rewards, batch.short_rewards, batch.old_logp)
         batch.check_links()
@@ -317,7 +352,8 @@ class Collector:
         if nonfinite:
             raise FloatingPointError(f'{nonfinite} nonfinite logits, logps, rewards or values')
         drop = (batch.packed[..., 176] >> 18) & 1
-        counts = dict(faults=int(batch.faults.count_nonzero()), refused=int((~batch.accepted).sum()),
+        counts = dict(faults=int(batch.faults.count_nonzero()), refused=int((~batch.accepted & ~batch.stale_rejected).sum()),
+                      stale_rejected=int(batch.stale_rejected.sum()),
                       done=int(batch.dones.sum()), nonfinite=nonfinite, free=int(batch.free.sum()),
                       learner_drop=int(drop[:, :, :self.l].sum()), frozen_drop=int(drop[:, :, self.l:].sum()))
         elapsed, inference = perf_counter()-start, actor_end-start
@@ -356,7 +392,9 @@ class Collector:
 
 def benchmark(**kwargs):
     cfg = RolloutConfig(**kwargs)
-    actor = ApexActor.from_npz(command_delay_ticks=cfg.command_delay_ticks, use_oracle=bool(cfg.oracle_mode)).cuda()
+    actor = ApexActor.from_npz(command_delay_ticks=cfg.command_delay_ticks, use_oracle=bool(cfg.oracle_mode),
+                               reaction_delay_ticks=cfg.reaction_delay_ticks, strict_human_obs=cfg.strict_human_obs,
+                               use_phys_ghost=not cfg.strict_human_obs, use_observer_ledger=not cfg.strict_human_obs).cuda()
     critic = DualLaneCritic(seed=cfg.seed).cuda()
     with Collector(actor, critic, cfg) as c:
         c.collect()
