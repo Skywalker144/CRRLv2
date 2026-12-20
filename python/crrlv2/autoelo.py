@@ -1,5 +1,5 @@
 """Paired checkpoint comparisons, a joint sparse Elo fit and full final cross-play."""
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 from time import perf_counter
 from itertools import combinations
@@ -10,14 +10,15 @@ from pathlib import Path
 
 import numpy as np
 
-from .evaluation import BLOCK, SAMPLER, evaluate, play_pooled, summary_counts
-from .env.decks import CLASSIC6, fixed, sample_pair
+from .evaluation import (BLOCK, RECURRENT_BLOCK, RECURRENT_EXECUTOR, SAMPLER, evaluate,
+                         play_pooled, summary_counts)
+from .env.decks import CLASSIC6, POOLS, fixed, sample_pair
 from .env.schema import Observation, match_protocol
 from .publication import observation_from_manifest
-from .models import ApexConfig
+from .models.registry import PROFILES, profile_name
 from .models.apex_deploy import ACTOR_FORMAT, temperatures
 from .profiles import output_dir, read_sections
-from .provenance import fingerprints, lease
+from .provenance import effective_config, fingerprints, lease
 from .solvers import bradley_terry_elo, solve_projected_replicator_dynamics, solve_symmetric_nash
 from .training import checkpoint as cp
 
@@ -25,7 +26,42 @@ DEFAULTS = dict(pairs=8, seed=7301, stride=1, neighbors=1, final_cross=True,
                 temperature='standard', prd_exploration_gamma=.4, prior_games=2., match_by='update',
                 skip_strides='', anchor_first=False, precision='bf16_compensated',
                 pool_envs=256, workers=16, bootstrap=1000, deck_matrix_pairs=0,
-                stratified_decks=True, cross_milestones='')
+                stratified_decks=True, cross_milestones='',
+                eval_pool='', eval_deck='', eval_exclude7='', eval_exclude8='')
+
+EVAL_KEYS = ('eval_pool', 'eval_deck', 'eval_exclude7', 'eval_exclude8')
+
+
+@dataclass(frozen=True)
+class EvalSpec:
+    pool: str
+    deck: str
+    exclude7: bool
+    exclude8: bool
+
+    @classmethod
+    def resolve(cls, settings, arms=()):
+        configs = [a['config'] for a in arms]
+        views = [Observation(**{k:c[k] for k in asdict(Observation()) if k in c}) for c in configs]
+        if views:
+            match_protocol(views)
+        explicit = settings.get('eval_pool')
+        if explicit and len(set(views)) > 1:
+            raise ValueError('Cross-pool evaluation requires identical Observation contracts')
+        if not explicit and len({tuple(c[k] for k in ('pool','deck','exclude7','exclude8'))
+                                 for c in configs}) != 1:
+            raise ValueError('Mismatched evaluation pools')
+        first = configs[0] if configs else {}
+        pool = explicit or first['pool']
+        deck = settings.get('eval_deck') or ('xbow' if explicit else first['deck'])
+
+        def flag(key):
+            override = settings.get('eval_'+key)
+            if override:
+                return override == 'true'
+            return pool not in ('fixed', 'classic6') if explicit else first[key]
+
+        return cls(pool, deck, flag('exclude7'), flag('exclude8'))
 
 
 def _strides(cfg):
@@ -47,8 +83,17 @@ def _milestones(cfg):
 
 
 def _validate(cfg):
+    if type(cfg.get('recurrent_cuda_graphs',True)) is not bool:
+        raise ValueError('recurrent_cuda_graphs must be a boolean')
     _strides(cfg)
     _milestones(cfg)
+    for key in EVAL_KEYS:
+        value = cfg.get(key)
+        value = '' if value is None else str(value).strip().strip('"').strip("'").lower()
+        choices = POOLS if key == 'eval_pool' else CLASSIC6 if key == 'eval_deck' else ('true','false')
+        if value and value not in choices:
+            raise ValueError(f'Invalid {key}')
+        cfg[key] = value
     if (not 0<=cfg['seed']<=2**64-max(cfg['pairs'],30*cfg['deck_matrix_pairs'])
             or min(cfg['pairs'],cfg['stride'],cfg['pool_envs'],cfg['workers'])<1
             or cfg['workers']>128 or min(cfg['bootstrap'],cfg['deck_matrix_pairs'],cfg['neighbors'])<0
@@ -62,6 +107,7 @@ def _validate(cfg):
 
 def load_evaluation(path):
     schema = {'evaluation': {k:type(v) for k,v in DEFAULTS.items()}}
+    schema['evaluation']['recurrent_cuda_graphs'] = bool
     source, sections, _ = read_sections(path, 'eval.cfg', schema)
     cfg = DEFAULTS | sections['evaluation']
     return _validate(dict(cfg, config=str(source)))
@@ -71,9 +117,14 @@ def _history(arm):
     folder = Path(arm['run_dir'])
     doc = json.loads((folder/'config.json').read_bytes())
     body = {k:doc[k] for k in ('config','hashes','origin')}
-    if doc['config'] != arm['config'] or sha256(cp.canonical(body)).hexdigest()!=doc['run_id']:
+    if sha256(cp.canonical(body)).hexdigest()!=doc['run_id']:
         raise ValueError('Arm configuration mismatch')
-    _, head = cp.load(folder/'checkpoints', config=arm['config'],
+    if doc['config'] != arm['config']:
+        # A previously pending arm may have been launched from a pre-extension plan.
+        from .config import TrainConfig
+        if effective_config(TrainConfig(**doc['config']), arm['config']) != arm['config']:
+            raise ValueError('Arm configuration mismatch')
+    _, head = cp.load(folder/'checkpoints', config=doc['config'],
                       hashes=dict(doc['hashes'],run_id=doc['run_id']), verify_only=True)
     times = {0:0.}
     frames = {0:0}
@@ -114,12 +165,13 @@ def _history(arm):
         raw = file.read_bytes()
         meta = json.loads(raw)
         obs = observation_from_manifest(meta)
-        if (obs != expected or meta['profile'] != ApexConfig(doc['config']['profile']).name or
+        if (obs != expected or meta['profile'] != profile_name(doc['config']['profile']) or
                 (partial and meta['format']!=ACTOR_FORMAT) or type(meta['update']) is not int or
                 meta['update'] != u or meta['npz_sha256'] != cp.digest(path) or u not in times):
             raise ValueError(f'Invalid published policy {path}')
         entries.append(dict(arm=arm['name'], update=u, elapsed=times[u], frames=frames[u], gpu=gpu, path=str(path),
-                            sha256=meta['npz_sha256'], manifest=sha256(raw).hexdigest(), observation=asdict(obs)))
+                            sha256=meta['npz_sha256'], manifest=sha256(raw).hexdigest(), observation=asdict(obs),
+                            architecture=meta['profile'], layout_sha256=meta.get('layout_sha256')))
     entries.sort(key=lambda e:e['update'])
     updates = {e['update'] for e in entries}
     if len(updates) != len(entries):
@@ -272,6 +324,51 @@ def fit(entries, records, finals, settings):
     return result
 
 
+def _edge_counts(games, specs, core):
+    # A paired opening swaps policy owners, leaving decks in physical seat order.
+    sides = [dict(effective_plays=0, accepted_cards=0, stale_rejected=0, same_slot=0,
+                  stale_same_slot=0, archetypes={}) for _ in range(2)]
+    for g, (_, _, _, decks) in zip(games, specs):
+        for seat, owner in enumerate((g['blue'], g['red'])):
+            row = sides[owner]
+            row['effective_plays'] += g['plays'][seat]
+            row['stale_rejected'] += g['stale_by_seat'][seat]
+            for k in ('accepted_cards', 'same_slot', 'stale_same_slot'):
+                row[k] += g[k][seat]
+            if core:
+                key = str(decks[seat].archetype_id)
+                bucket = row['archetypes'].setdefault(key, dict(wins=0, draws=0, losses=0))
+                outcome = g['winner'] * (1 if seat == 0 else -1)
+                bucket[{1:'wins', 0:'draws', -1:'losses'}[outcome]] += 1
+    return sides
+
+
+def _summaries(records, core):
+    from collections import Counter
+    totals, archetypes = {}, {}
+    for record in records:
+        for name, row in zip((record['left'], record['right']), record['sides']):
+            counts = totals.setdefault(name, Counter())
+            counts.update({k:v for k,v in row.items() if k != 'archetypes'})
+            if core:
+                buckets = archetypes.setdefault(name, {str(i):Counter(wins=0, draws=0, losses=0)
+                                                       for i in range(8)})
+                for key, scores in row['archetypes'].items():
+                    buckets[key].update(scores)
+    for row in totals.values():
+        # Delayed masks were checked before submission, and all other rejections abort.
+        n = row['eligible_non_wait_intents'] = row['effective_plays'] + row['stale_rejected']
+        row['r_stale'] = row['stale_rejected']/n if n else None
+        row['same_slot_repeat_rate'] = row['same_slot']/n if n else None
+    for buckets in archetypes.values():
+        buckets['overall'] = {k:sum(row[k] for row in buckets.values()) for k in ('wins','draws','losses')}
+        for row in buckets.values():
+            n = row['games'] = row['wins'] + row['draws'] + row['losses']
+            row['score'] = (row['wins'] + .5*row['draws'])/n if n else None
+            row['win_rate'] = row['wins']/n if n else None
+    return dict(diagnostics=totals, archetypes=archetypes)
+
+
 def _compare(folder, key, specs, games=None):
     """One immutable cache record per edge (or per final deck sweep)."""
     file = folder/'cache_v2'/(sha256(cp.canonical(key)).hexdigest()+'.json')
@@ -293,11 +390,19 @@ def _compare(folder, key, specs, games=None):
                 or len(g['plays']) != 2 or any(type(p) is not int or not 0<=p<=1600 for p in g['plays'])
                 or type(g['state_hash']) is not int):
             raise ValueError('Invalid cached game')
+        for field in ('stale_by_seat', 'same_slot', 'stale_same_slot', 'accepted_cards'):
+            if len(g[field]) != 2 or any(type(v) is not int or not 0 <= v <= 1600 for v in g[field]):
+                raise ValueError('Invalid seat diagnostics')
+        if sum(g['stale_by_seat']) != g['stale_rejected']:
+            raise ValueError('Invalid stale count')
         if key['kind']=='edge' and i%2 and g['state_hash']!=games[i-1]['state_hash']:
             raise ValueError('Paired opening drift')
     if write:
         cp.atomic(file,cp.canonical(dict(key=key, games=games,digest=sha256(cp.canonical(games)).hexdigest())))
-    return dict(cache=file.name, games=len(games), **summary_counts(games)) if key['kind']=='edge' else games
+    if key['kind'] != 'edge':
+        return games
+    sides = _edge_counts(games, specs, key['rules']['pool'] == 'core80')
+    return dict(cache=file.name, games=len(games), sides=sides, **summary_counts(games))
 
 
 def _matrix(games, pairs):
@@ -340,15 +445,24 @@ def _matches(folder,entries,edges,finals,cfg,rules,stopping):
     ids = {name:i for i,name in enumerate(names)}
     views = [Observation(**e['observation']) for e in entries.values()]
     protocol = match_protocol(views)
-    common = dict(abi=fingerprints(), engine=cp.digest(library()), **views[0].versions, **protocol, rules=rules,
+    common = dict(diagnostics_version=1, abi=fingerprints(), engine=cp.digest(library()), **views[0].versions, **protocol, rules=rules,
                   seed=cfg['seed'], temperature=cfg['temperature'], precision=cfg['precision'],
                   sampler=SAMPLER, block=BLOCK, stratified_decks=cfg['stratified_decks'])
     def identity(name):
-        return {k:entries[name][k] for k in ('sha256','manifest','observation')}
+        item = {k:entries[name].get(k) for k in
+                ('sha256','manifest','observation','architecture','layout_sha256')}
+        if item['architecture'] in PROFILES:
+            item['recurrent_block'] = RECURRENT_BLOCK
+            # Retain the old eager cache. Never mix full-block graph sampling
+            # with eager subset sampling, even on devices where they agree.
+            if cfg.get('recurrent_cuda_graphs',True):
+                item['recurrent_executor'] = RECURRENT_EXECUTOR
+        return item
     openings = _openings(cfg,rules)
     paired = [(i,1-i,cfg['seed']+k,d) for k,d in enumerate(openings) for i in (0,1)]
     count = cfg['deck_matrix_pairs'] if rules['pool']=='classic6' else 0
-    decks = [fixed(name) for name in CLASSIC6]
+    decks = [fixed(name, exclude7=rules['exclude7'], exclude8=rules['exclude8'])
+             for name in CLASSIC6] if count else []
     ordered = ((i,j) for i in range(6) for j in range(6) if i!=j for _ in range(count))
     sweep = [(i,j,cfg['seed']+k,(decks[i],decks[j])) for k,(i,j) in enumerate(ordered)]
     tasks = [(a,b) for a,b in edges]+([(a,) for a in finals] if count else [])
@@ -359,7 +473,7 @@ def _matches(folder,entries,edges,finals,cfg,rules,stopping):
         key = dict(common, kind='edge' if edge else 'deck_matrix', pairs=cfg['pairs'] if edge else count,
                    identity=[identity(n) for n in task],
                    openings=sha256(cp.canonical([[s,*[list(d.card_ids) for d in ds]] for _,_,s,ds in specs])).hexdigest())
-        cached = _compare(folder,key,specs)
+        cached = None if cfg.get('force_recompute') else _compare(folder,key,specs)
         if cached is not None:
             done[task] = cached
             continue
@@ -380,7 +494,7 @@ def _matches(folder,entries,edges,finals,cfg,rules,stopping):
             done[task] = _compare(folder,key,specs,[games[k] for k in range(len(specs))])
             del pending[task]
             cp.atomic(folder/'PROGRESS.md', f"# AutoElo\n\nCompleted {len(done)} of {len(tasks)} batches.\n".encode())
-    stats = play_pooled(list(entries.values()), jobs, cfg, complete, stopping) or {}
+    stats = (play_pooled(list(entries.values()), jobs, cfg, complete, stopping) or {}) if jobs else {}
     elapsed = perf_counter()-start
     if pending:
         return None
@@ -437,27 +551,34 @@ def run_autoelo(work_dir=None, config=None, dry_run=False, *, plan=None, stoppin
     if workers is not None:
         settings['workers'] = workers
     _validate(settings)
-    rules = {k:plan['arms'][0]['config'][k] for k in ('pool','deck','exclude7','exclude8')}
-    if any(any(a['config'][k]!=v for k,v in rules.items()) for a in plan['arms']):
-        raise ValueError('Mismatched evaluation pools')
+    rules = asdict(EvalSpec.resolve(settings, plan['arms']))
     protocol = match_protocol(Observation(**{k:a['config'][k] for k in asdict(Observation()) if k in a['config']})
                               for a in plan['arms'])
     if dry_run and run_dir is None and not manifest.exists():
-        return dict(settings=settings, arms=plan['arms'], work_dir=str(root))
+        return dict(settings=settings, rules=rules, arms=plan['arms'], work_dir=str(root))
     entries,edges,finals = selection(plan,settings)
     if dry_run:
-        return dict(settings=settings,selection=(entries,edges,finals),partial_history=partial)
+        return dict(settings=settings,rules=rules,selection=(entries,edges,finals),partial_history=partial)
+    return rate_policies(folder, entries, edges, finals, settings, rules, protocol,
+                         partial=partial, stopping=stopping, plot=plot_autoelo)
+
+
+def rate_policies(folder, entries, edges, finals, settings, rules, protocol, *,
+                  partial=False, stopping=None, plot=None):
     with lease(folder):
         measured = _matches(folder,entries,edges,finals,settings,rules,stopping)
         if measured is None:
             return dict(interrupted=True)
         records,matrices,stats = measured
         result = fit(entries,records,finals,settings)
-        result.update(deck_matrix=matrices,partial_history=partial,performance=stats,
-                      **protocol)
+        result.update(deck_matrix=matrices,partial_history=partial,performance=stats,rules=rules,
+                      **_summaries(records, rules['pool'] == 'core80'), **protocol)
+        if settings.get('holdout_evaluation'):
+            result['holdout_evaluation'] = True
         cp.atomic(folder/'results.json',cp.canonical(result))
         _report(folder,result)
-        plot_autoelo(folder,result)
+        if plot:
+            plot(folder,result)
         return result
 
 
@@ -465,7 +586,7 @@ def _report(folder,result):
     cfg = result['settings']
     perf = result['performance']
     lines = ['# AutoElo','',f"partial_history={result['partial_history']} · D{result['command_delay_ticks']} · "
-             f"{cfg['precision']} · {cfg['temperature']} · seed {cfg['seed']}",
+             f"{result['rules']['pool']} · {cfg['precision']} · {cfg['temperature']} · seed {cfg['seed']}",
              '',f"{len(result['matches'])} comparisons · {cfg['pairs']} openings each · {cfg['bootstrap']} paired bootstrap draws",
              '',f"{perf['simulated_games']} new games in {perf['seconds']:.2f} s · "
              f"{perf['games_per_second']:.2f} games/s · {perf['cache_hits']} cache hits",
@@ -487,6 +608,22 @@ def _report(folder,result):
         lines += ['', f"Nash duality gap {end['nash']['duality_gap']:.3g} · PRD exploitability {end['prd']['max_exploit']:.3g}"]
         if np.all(np.asarray(end['win_rates']) == .5):
             lines += ['', 'All final scores are tied. Every mixture is a Nash equilibrium.']
+    def pct(x):
+        return 'N/A' if x is None else f'{x:.2%}'
+
+    lines += ['', '## Paired games', '',
+              'Repeats count consecutive decisions with the same non-WAIT slot. Both rates use eligible non-WAIT intents.',
+              '', '| Policy | Intents | Stale | Stale rate | Repeat rate | Stale repeats | Accepted | Cards |',
+              '|---|---:|---:|---:|---:|---:|---:|---:|']
+    for name,d in result['diagnostics'].items():
+        lines.append(f"| {name} | {d['eligible_non_wait_intents']} | {d['stale_rejected']} | {pct(d['r_stale'])} | "
+                     f"{pct(d['same_slot_repeat_rate'])} | {d['stale_same_slot']} | {d['effective_plays']} | {d['accepted_cards']} |")
+    for name,buckets in result['archetypes'].items():
+        lines += ['', f'## Core80 · {name}', '', '| Own archetype | Games | W/D/L | Win rate | Score |',
+                  '|---|---:|---:|---:|---:|']
+        for key,r in buckets.items():
+            lines.append(f"| {key} | {r['games']} | {r['wins']}/{r['draws']}/{r['losses']} | "
+                         f"{pct(r['win_rate'])} | {pct(r['score'])} |")
     for name,m in result['deck_matrix'].items():
         lines += ['',f'## Classic6 · {name}', '', 'Blue rows vs red columns. Cells show W/D/L and mean score.',
                   '', '| Deck | '+' | '.join(m['labels'])+' |','|---|'+'---:|'*6]

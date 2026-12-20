@@ -1,0 +1,679 @@
+"""Offline diagnostics for published A1 policies. No probe data enters a learner."""
+import argparse
+from collections import Counter, defaultdict
+from dataclasses import replace
+import json
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+import torch
+from scipy.special import softmax
+from scipy.stats import rankdata
+
+from .env._tables import load_schema_v2
+from .env.decks import sample_pair
+from .env.engine import CrSimVecEnvV2, Engine
+from .env.reaction import Reaction
+from .env.schema import ROOT
+from .eval_suite import HOLDOUT_SEEDS
+from .evaluation import _step
+from .models import anci, registry
+from .models.apex_deploy import extract_legal_masks, init_seat_rng, sample_logits
+from .models.primitives import COMPENSATED
+from .publication import policy
+from .training.auxiliary import _f, belief_labels
+from .training.checkpoint import atomic, digest
+
+PROBES = ('memory_zeroing','effect_oracle','r_stale','belief_probe','anci_residual')
+PARTS = {'macro': ('h_inv','h_l','h_r'),
+         'micro': ('g_prev','g_ema_fast','g_ema_slow','g_init'), 'echo': ('echo',), 'mem': ('mem',)}
+STRICT = dict(strict_human_obs=True,include_privileged=False,oracle_mode=0)
+
+
+def _ratio(a,b):
+    return float(a)/b if b else 0.
+
+
+def intervene(state, part, rows=None):
+    if state is None:
+        return None
+    def zero(x):
+        if rows is None:
+            return torch.zeros_like(x)
+        return torch.where(rows.view(-1,*([1]*(x.ndim-1))),torch.zeros_like(x),x)
+    fields = sum(PARTS.values(),()) if part=='all' else PARTS[part]
+    return replace(state,**{k:zero(getattr(state,k)) for k in fields if getattr(state,k) is not None})
+
+
+def _js(a,b):
+    p,q = softmax(a.astype(float)),softmax(b.astype(float))
+    m = .5*(p+q)
+    return .5*sum(float((r*np.log(r.clip(1.e-30)/m.clip(1.e-30))).sum()) for r in (p,q))
+
+
+def _sensitivity(items, packet, a, tiles, other, other_tiles):
+    legal,cells = extract_legal_masks(packet)
+    if not legal.any():
+        return
+    act = np.r_[True,legal]
+    av,bv = a[act],other[act]
+    items['count'] += 1
+    items['wait_abs'] += abs(float(softmax(av)[0])-float(softmax(bv)[0]))
+    items['card_js'] += _js(av[1:],bv[1:])
+    items['top1_agree'] += int(av.argmax()==bv.argmax())
+    for k in np.flatnonzero(legal[:4]):
+        items['tile_count'] += 1
+        left,right = tiles[k,cells[k]],other_tiles[k,cells[k]]
+        items['tile_js'] += _js(left,right)
+        items['tile_flips'] += int(left.argmax()!=right.argmax())
+
+
+def _memory_report(x,applicable):
+    return dict(applicable=applicable, decisions=x['count'],hands=x['tile_count'],
+                **{k:_ratio(x[k],x['tile_count' if k=='tile_js' else 'count'])
+                   for k in ('wait_abs','card_js','tile_js','top1_agree')})
+
+
+def _oracle(stats,u,tiles,reference,schema,*,ranks=None):
+    # Channels are defined in oracle_v4.hpp. Spell tower damage uses a
+    # different scale. Unit and building maps measure target cost, not damage.
+    opts,cells = extract_legal_masks(u)
+    effects = reference.view(np.int8).reshape(4,576,16).astype(float)/32
+    for k in np.flatnonzero(opts[:4]):
+        a = effects[k,cells[k]]
+        card = u[1+k]&65535
+        if int(u[176]) & (1<<(12+k)):
+            kind = 'spell'
+            score = a[:,0]+.5*a[:,2]+a[:,10]
+        elif schema.v2_card_is_building[card]:
+            kind = 'building'
+            score = a[:,1]
+        else:
+            kind = 'unit'
+            score = a[:,7]
+        s = stats[kind]
+        s['hands'] += 1
+        if len(score)<2 or np.ptp(score)==0:
+            s['flat_oracle'] += 1
+            continue
+        pred = tiles[k,cells[k]]
+        best = score==score.max()
+        rank = np.argsort(-pred,kind='stable')
+        s['count'] += 1
+        s['top1'] += int(best[rank[0]])
+        s['top5'] += int(best[rank[:5]].any())
+        s['chance'] += float(best.mean())
+        if np.ptp(pred)>0:
+            s['rho_n'] += 1
+            rho = float(np.corrcoef(rankdata(pred),rankdata(score))[0,1])
+            s['rho'] += rho
+            if ranks is not None:
+                ranks[kind,int(k)] = rho
+
+
+def _oracle_report(stats):
+    result = {}
+    for key in ('spell','building','unit'):
+        v = stats[key]
+        result[key] = dict(hands=v['hands'],informative=v['count'],flat=v['flat_oracle'],
+                           top1=_ratio(v['top1'],v['count']),top5=_ratio(v['top5'],v['count']),
+                           chance_top1=_ratio(v['chance'],v['count']),rho_n=v['rho_n'],
+                           spearman=_ratio(v['rho'],v['rho_n']))
+    return result
+
+
+class _PairedOracle:
+    """Replay the driver's submitted intentions on every peer, including forced WAIT."""
+    def __init__(self,peers,openings):
+        self.peers = peers
+        self.seeds = [seed for seed,_ in openings]
+        self.n = len(openings)
+        self.states = {name:registry.initial_state(p.model,2*self.n) for name,p in peers.items()}
+        self.stats = {name:defaultdict(Counter) for name in peers}
+        # Count and sum ranks per opening. Keep both physical seats together.
+        self.totals = {k:np.zeros((self.n,2+len(peers))) for k in ('spell','building','unit')}
+
+    def advance(self,u,intent,measure):
+        actions = torch.from_numpy(intent).to(u.device)
+        self.tiles = {}
+        for name,p in self.peers.items():
+            out,state = registry.step(p.model,u,u[:,:0],self.states[name],auxiliary=False)
+            self.states[name] = registry.record_action(state,u,actions)
+            if measure:
+                self.tiles[name] = out.tile.cpu().numpy()
+
+    def score(self,row,packet,reference,schema,driver):
+        ranks = [driver]
+        for name,tile in self.tiles.items():
+            if not np.isfinite(tile[row]).all():
+                raise FloatingPointError(f'Nonfinite tile scores from {name}')
+            peer = {}
+            _oracle(self.stats[name],packet,tile[row],reference,schema,ranks=peer)
+            ranks.append(peer)
+        for key in driver:
+            if all(key in scores for scores in ranks):
+                self.totals[key[0]][row%self.n] += [1.,*(scores[key] for scores in ranks)]
+
+    def report(self):
+        # Compute mean per-hand Spearman only on the intersection of non-flat
+        # predictions. Each bootstrap draw resamples complete paired openings.
+        common = {}
+        draws = np.random.default_rng(0).integers(self.n,size=(4096,self.n))
+        for kind,rows in self.totals.items():
+            total = rows.sum(0)
+            count = int(total[0])
+            means = total[1:]/max(count,1)
+            sampled = rows[draws].sum(1)
+            sampled = sampled[sampled[:,0]>0]
+            deltas = {}
+            for i,name in enumerate(self.peers,1):
+                ci = None
+                if np.count_nonzero(rows[:,0])>1:
+                    diff = (sampled[:,1]-sampled[:,1+i])/sampled[:,0]
+                    ci = np.quantile(diff,[.025,.975]).tolist()
+                deltas[name] = dict(spearman=float(means[i]) if count else None,
+                                    driver_minus_peer=float(means[0]-means[i]) if count else None,
+                                    opening_bootstrap_ci95=ci)
+            common[kind] = dict(hands=count,driver_spearman=float(means[0]) if count else None,
+                                peers=deltas,counts_by_opening=rows[:,0].astype(int).tolist())
+        return dict(history='driver public frames and submitted intentions',seeds=self.seeds,
+                    bootstrap_draws=len(draws),common=common,
+                    peers={k:_oracle_report(v) for k,v in self.stats.items()})
+
+
+class Stale:
+    def __init__(self,n):
+        self.last = np.zeros((n,2),np.int32)
+        self.previous_play = np.zeros(n,bool)
+        self.total = Counter()
+        self.bands = [Counter() for _ in range(5)]
+
+    def add(self,u,actions,stale,active):
+        # _step already checked every intent against the exact delayed mask.
+        slot = actions[:,0]
+        hand = np.clip(slot,1,4)
+        word = u[np.arange(len(u)),384+32*hand+11]
+        card = ((word&65535)<<16).astype(np.uint32).view(np.float32)*256
+        ids = np.where((slot>0)&(slot<=4),card,0).astype(np.int32)
+        eligible = active & (slot!=0)
+        prev,old = self.last.T
+        pair = active & (ids>0) & (old>0)
+        diff = pair & (ids!=old)
+        for key,mask in dict(intents=eligible,stale=eligible&stale,
+                             repeat_slot=eligible&(slot==prev),repeat_card=pair&(ids==old),
+                             adjacent_cards=pair,different=diff,success=diff&~stale,
+                             both_success=diff&self.previous_play&~stale,
+                             plays=active&(ids>0)&~stale).items():
+            self.total[key] += int(mask.sum())
+        for i,s in enumerate(self.bands):
+            hit = eligible & (np.minimum(4,u[:,186]//20000)==i)
+            s['n'] += int(hit.sum())
+            s['stale'] += int((hit&stale).sum())
+        self.previous_play = active & (ids>0) & ~stale
+        self.last[:] = np.stack((slot,ids),-1)
+
+    def report(self):
+        c = self.total
+        return dict(eligible_non_wait_intents=c['intents'],stale_rejected=c['stale'],
+                    r_stale=_ratio(c['stale'],c['intents']),effective_plays=c['plays'],
+                    same_slot_repeat_rate=_ratio(c['repeat_slot'],c['intents']),
+                    same_card_repeat_rate=_ratio(c['repeat_card'],c['intents']),
+                    adjacent_cards=c['adjacent_cards'],different_card_intents=c['different'],
+                    different_card_success_rate=_ratio(c['success'],c['different']),
+                    both_cards_accepted_rate=_ratio(c['both_success'],c['different']),
+                    available_elixir=[dict(low=2*i,**s,r_stale=_ratio(s['stale'],s['n']))
+                                      for i,s in enumerate(self.bands)])
+
+
+def _ridge(x,y,train,val,penalty=10.):
+    """Standardize and fit only on training openings, including the intercept."""
+    a,b = x[train].astype(float),x[val].astype(float)
+    center,scale = a.mean(0),a.std(0).clip(.01)
+    a,b = (a-center)/scale,(b-center)/scale
+    mean = y[train].mean(0)
+    w = np.linalg.solve(a.T@a+penalty*np.eye(a.shape[1]),a.T@(y[train]-mean))
+    return b@w+mean
+
+
+def _matrix_ridge(x,y,train,val,penalty=10.):
+    """Linear decoder on all 8,192 FP32 entries, with the same split and ridge prior.
+
+    Solve the smaller system. For long games accumulate sufficient statistics
+    in FP64 blocks instead of keeping several full standardized feature copies.
+    """
+    from scipy.linalg import solve
+    n,d = int(train.sum()),x.shape[1]
+    mean = y[train].mean(0)
+    if n < d:
+        a = x[train].astype(float)
+        center,scale = a.mean(0),a.std(0).clip(.01)
+        a -= center
+        a /= scale
+        gram = a@a.T
+        gram.flat[::n+1] += penalty
+        w = a.T@solve(gram,y[train]-mean,assume_a='pos',overwrite_a=True)
+        w /= scale[:,None]
+    else:
+        gram = np.zeros((d,d))
+        cross = np.zeros((d,y.shape[1]))
+        total = np.zeros(d)
+        for start in range(0,len(x),1024):
+            idx = slice(start,start+1024)
+            a = x[idx][train[idx]].astype(float)
+            if not len(a):
+                continue
+            total += a.sum(0)
+            gram += a.T@a
+            cross += a.T@(y[idx][train[idx]]-mean)
+        center = total/n
+        gram -= np.outer(total,center)
+        # In original coordinates, standardized ridge has penalty*scale²
+        # on the diagonal. The centered labels already sum to zero.
+        gram.flat[::d+1] += penalty*(gram.diagonal()/n).clip(.0001)
+        w = solve(gram,cross,assume_a='pos',overwrite_a=True)
+    return (x[val]@w-center@w)+mean
+
+
+def _top(scores,k):
+    pred = np.zeros_like(scores,dtype=bool)
+    np.put_along_axis(pred,np.argsort(-scores,axis=1,kind='stable')[:,:k],True,axis=1)
+    return pred
+
+
+def _average_precision(scores,truth):
+    order = np.argsort(-scores,axis=1,kind='stable')
+    hits = np.take_along_axis(truth,order,axis=1)
+    precision = hits.cumsum(1)/np.arange(1,hits.shape[1]+1)
+    return float(((hits*precision).sum(1)/hits.sum(1).clip(1)).mean())
+
+
+def _calibration(pred,truth,elixir):
+    # A single fixed nonnegative projection for the ridge outputs of all arms.
+    prob = pred[:,:16].clip(1.e-4)
+    prob /= prob.sum(1,keepdims=True)
+    return dict(mae=float(abs(pred[:,16].clip(0,10)-elixir).mean()),
+                nll=float(-np.log(prob[np.arange(len(prob)),truth]).mean()))
+
+
+def _belief_report(records,seeds):
+    values = {k:np.concatenate(v,axis=0) for k,v in records.items()}
+    split = max(1,min(len(seeds)-1,2*len(seeds)//3))
+    train = values['game']<split
+    val = ~train
+    if not train.any() or not val.any():
+        raise ValueError('Both opening partitions require observed frames')
+    deck,hand = values['deck'],values['hand']
+    y = np.column_stack((deck,hand,np.eye(16)[values['bucket']],values['elixir']))
+    truth = values['bucket'][val]
+    mana = values['elixir'][val]
+    base = np.broadcast_to(y[train,248:].mean(0),(int(val.sum()),17))
+    prior = base[0,:16].clip(1.e-30)
+    marginal = _calibration(base,truth,mana)
+    marginal['entropy'] = float(-(prior*np.log(prior)).sum())
+    time = values['time'][:,None]/6000.
+    public = _ridge(np.column_stack((time,time**2,time**3)),y[:,248:],train,val)
+    result = dict(train_seeds=seeds[:split],validation_seeds=seeds[split:],
+                  train_rows=int(train.sum()),validation_rows=int(val.sum()),
+                  marginal=marginal,public_time=_calibration(public,truth,mana))
+    for field in ('planner','hidden','mem'):
+        if field not in values:
+            continue
+        decode = _matrix_ridge if field=='mem' else _ridge
+        p = decode(values[field],y,train,val)
+        pred = _top(p[:,:124],8)
+        actual = deck[val]
+        seen = values['seen'][val] & actual
+        unseen = actual & ~seen
+        hands = hand[val]
+        chosen = _top(p[:,124:248],4)
+        scores = dict(recall_at_8=float((pred&actual).sum()/actual.sum()),
+                      seen_count=int(seen.sum()),unseen_count=int(unseen.sum()),
+                      recall_seen=_ratio(int((pred&seen).sum()),int(seen.sum())),
+                      recall_unseen=_ratio(int((pred&unseen).sum()),int(unseen.sum())),
+                      hand_ap=_average_precision(p[:,124:248],hands),
+                      hand_f1=_ratio(2*int((chosen&hands).sum()),int(hands.sum()+chosen.sum())),
+                      elixir=_calibration(p[:,248:],truth,mana))
+        ret = {}
+        for j,seconds in enumerate((10,20,30)):
+            due = values['due'][val,j]
+            n = int(due.sum())
+            ret[str(seconds)] = dict(samples=n,
+                accuracy=_ratio(int(((chosen==hands)&due).sum()),n),
+                hand_rate=_ratio(int((hands&due).sum()),n))
+            per_card = {}
+            for col in np.flatnonzero(due.any(0)):
+                present = due[:,col]
+                per_card[str(col+1)] = dict(samples=int(present.sum()),
+                    accuracy=float((chosen[present,col]==hands[present,col]).mean()),
+                    hand_rate=float(hands[present,col].mean()))
+            ret[str(seconds)]['by_base_id'] = per_card
+        scores['hand_return_seconds'] = ret
+        result[field] = scores
+    if 'mem' in result:
+        result['gru'] = result['hidden']
+    return result
+
+
+class _Beliefs:
+    def __init__(self,n):
+        from collections import deque
+        self.seen = np.zeros((2*n,124),bool)
+        self.previous = None
+        self.exits = deque(maxlen=121)
+        self.records = defaultdict(list)
+
+    def observe(self,packed,u,active,out,state,schema):
+        # True hand and mana are sampled at submission time, after inference.
+        # The non-strict ledger is used only to stratify scores, with a one-frame lag.
+        raw = torch.from_numpy(packed.view(np.int32))
+        n = len(raw)//2
+        labels = belief_labels(raw,raw.roll(n,0))
+        hand = labels['bv_cycle'].numpy()==0
+        self.exits.append((self.previous & ~hand) if self.previous is not None else np.zeros_like(hand))
+        self.previous = hand
+        due = np.stack([self.exits[-k-1] if len(self.exits)>k else np.zeros_like(hand)
+                        for k in (40,80,120)],1)
+        valid = active & ((u[:,0]&65536)!=0) & labels['bv_valid'].numpy()
+        data = dict(game=np.arange(len(raw))%n, deck=labels['bv_deck'].numpy().astype(bool),
+                    hand=hand,bucket=labels['bv_elixir'].numpy().astype(int),
+                    elixir=10*_f(raw,100,0).numpy(),seen=self.seen,
+                    time=u[:,177],due=due,planner=out.features['decision'][:,0].cpu().numpy())
+        if state is not None and state.h_inv.numel():
+            data['hidden'] = torch.cat((state.h_inv,state.h_l,state.h_r),-1).cpu().numpy()
+            if state.mem is not None:
+                data['mem'] = state.mem.flatten(1).cpu().numpy()
+        if (data['bucket'][valid]<0).any():
+            raise RuntimeError('Missing private probe label')
+        for key,value in data.items():
+            self.records[key].append(value[valid])
+        header = packed[:,15:23]
+        idx,slot = np.nonzero(header&65536)
+        ids = schema.v2_card_to_base[header[idx,slot]&65535]
+        form = np.stack([_f(raw,k,16).numpy() for k in range(15,23)],1)
+        ids = np.where(form[idx,slot]==.75,123,ids)
+        keep = (ids>=1)&(ids<=124)
+        self.seen[idx[keep],ids[keep]-1] = True
+
+
+def _play(actor,packets,state,rng,active,*,features=False,**options):
+    u = torch.from_numpy(packets.view(np.int32)).to(actor.device)
+    out,updated = registry.step(actor.model,u,u[:,:0],state,auxiliary=False,return_features=features,**options)
+    act,tile = out.act.cpu().numpy(),out.tile.cpu().numpy()
+    intent = np.zeros((len(u),2),np.int32)
+    for i in np.flatnonzero(active):
+        s,x,rng[i] = sample_logits(packets[i],act[i],tile[i],'standard',rng[i])
+        intent[i] = (s,x)
+    if updated is not None:
+        updated = registry.record_action(updated,u,torch.from_numpy(intent).to(actor.device))
+    return out,updated,u,act,tile,intent
+
+
+@torch.inference_mode()
+def _games(actor,openings,workers,steps,stride,belief,*,duel_every=0,part='all',selected=PROBES,
+           oracle_peers=None):
+    """Replay one physical table per opening, or two identical seats-swapped matchups."""
+    games = [v for v in openings for _ in range(2 if duel_every else 1)]
+    n = len(games)
+    rng = [init_seat_rng(seed,side) for side in range(2) for seed,_ in games]
+    memory,oracle = defaultdict(Counter),defaultdict(Counter)
+    residual = 'anci_residual' in selected and actor.model.cfg.name in anci.PROFILES and not duel_every
+    need_oracle = not duel_every and ('effect_oracle' in selected or residual)
+    paired = _PairedOracle(oracle_peers,openings) if oracle_peers and need_oracle else None
+    need_memory = not duel_every and 'memory_zeroing' in selected
+    need_stale = not duel_every and 'r_stale' in selected
+    proposal_oracle,changes = defaultdict(Counter),Counter()
+    stale = Stale(2*n)
+    state = registry.initial_state(actor.model,2*n)
+    enabled = {key:state is not None and getattr(state,fields[0]).numel()>0
+               for key,fields in PARTS.items() if key!='mem' or getattr(state,'mem',None) is not None}
+    labels = _Beliefs(n) if belief and 'belief_probe' in selected and not duel_every else None
+    schema = load_schema_v2()
+    delay = Reaction()
+    done = np.zeros(n,bool)
+    verdict = np.zeros(n,np.int32)
+    zero_seat = np.arange(n)%2
+    rows = torch.as_tensor(np.concatenate((zero_seat==0,zero_seat==1)),device=actor.device)
+    # The paired proposal ablation disables only the residuals. Both seats
+    # maintain their own intact recurrent states and action histories.
+    ablate = part=='anci_residual'
+    options = dict(anci_residual=~rows) if ablate else {}
+    reference = stamp = None
+    start = perf_counter()
+    with Engine() as tables, CrSimVecEnvV2(
+            n,tables_handle=tables,num_threads=workers,seed=games[0][0],decision_ticks=5,
+            command_delay_ticks=20,auto_reset=False,include_privileged=labels is not None,
+            ghost_horizon=60,ghost_idle_mode=1,enable_god_ghost=False) as env:
+        for i,(seed,decks) in enumerate(games):
+            env.set_env_decks(i,*decks)
+            env.set_env_next_seed(i,seed)
+        env.reset()
+        if duel_every:
+            for i in range(0,n,2):
+                if env.get_env_state_hash(i)!=env.get_env_state_hash(i+1):
+                    raise RuntimeError('Inconsistent paired opening')
+        batch = env.pack_v4(**STRICT)
+        if batch.fault.any():
+            raise RuntimeError('Initial strict observation fault')
+        for t in range(1600 if duel_every else steps):
+            active = np.tile(~done,2)
+            frame = delay.push(batch.packed,None)
+            if duel_every and not ablate and t%duel_every==0:
+                state = intervene(state,part,rows)
+            if residual and t%stride==0:
+                options = dict(residual_stats={})
+            elif residual:
+                options = {}
+            out,updated,u,act,tile,intent = _play(actor,frame.packed,state,rng,active,features=labels is not None,**options)
+            if not (np.isfinite(act).all() and np.isfinite(tile).all()):
+                raise FloatingPointError('Nonfinite public logits')
+            if paired:
+                paired.advance(u,intent,t%stride==0)
+            if labels is not None:
+                truth = env.pack_v4(oracle_mode=0,include_privileged=True)
+                if truth.fault[~done].any():
+                    raise RuntimeError('Private diagnostic packet fault')
+                labels.observe(truth.packed,frame.packed,active,out,updated,schema)
+            if (need_memory or need_oracle) and t%stride==0:
+                legal_rows = np.flatnonzero(active & ((frame.packed[:,176]&63)!=0))
+                if len(legal_rows):
+                    if need_oracle:
+                        if reference is None or not np.array_equal(stamp[legal_rows],frame.packed[legal_rows,177]):
+                            raise RuntimeError('Oracle and consumed frame timestamps differ')
+                        for i in legal_rows:
+                            ranks = {} if paired else None
+                            _oracle(oracle,frame.packed[i],tile[i],reference[i],schema,ranks=ranks)
+                            if paired:
+                                paired.score(i,frame.packed[i],reference[i],schema,ranks)
+                    if residual:
+                        norms = options['residual_stats']['norms'].cpu().numpy()[legal_rows].astype(float)
+                        changes['tile_norm'] += float(norms[:,0].sum())
+                        changes['card_norm'] += float(norms[:,1].sum())
+                        changes['norm'] += float(np.linalg.norm(norms,axis=1).sum())
+                        base,_ = registry.step(actor.model,u,u[:,:0],state,auxiliary=False,anci_residual=False)
+                        aa,tt = base.act.cpu().numpy(),base.tile.cpu().numpy()
+                        for i in legal_rows:
+                            _sensitivity(changes,frame.packed[i],act[i],tile[i],aa[i],tt[i])
+                            _oracle(proposal_oracle,frame.packed[i],tt[i],reference[i],schema)
+                    for key in enabled if need_memory else ():
+                        aa,tt = act,tile
+                        if enabled[key]:
+                            other,_ = registry.step(actor.model,u,u[:,:0],intervene(state,key),auxiliary=False)
+                            aa,tt = other.act.cpu().numpy(),other.tile.cpu().numpy()
+                        for i in legal_rows:
+                            _sensitivity(memory[key],frame.packed[i],act[i],tile[i],aa[i],tt[i])
+            if need_oracle and (t+1)%stride==0 and t+1<steps:
+                # Offline read of the state that will be consumed at the next decision.
+                # The policy never gets this buffer, including on forced WAIT rows.
+                ref = env.pack_v4(oracle_mode=1,include_privileged=False)
+                if ref.fault[~done].any():
+                    raise RuntimeError('Offline Oracle fault')
+                reference,stamp = ref.oracle.copy(),ref.packed[:,177].copy()
+            state = updated
+            wire = intent.reshape(2,n,2)
+            rejected = _step(env,batch,frame,wire,~done,STRICT,True)
+            if need_stale:
+                stale.add(frame.packed,intent,rejected.T.flatten(),active)
+            ended = batch.meta['done'].astype(bool) & ~done
+            verdict[ended] = batch.meta['winner'][ended]
+            done |= ended
+            if done.all():
+                break
+    elapsed = perf_counter()-start
+    if duel_every:
+        if not done.all():
+            raise RuntimeError('Incomplete paired memory intervention')
+        scores = np.where(zero_seat==0,verdict,-verdict)
+        normal = float((scores<0).mean())
+        reset = float((scores>0).mean())
+        if ablate:
+            return dict(seconds=elapsed,games=n,full_win_rate=normal,proposal_win_rate=reset,
+                        draw_rate=float((scores==0).mean()),win_rate_gap=normal-reset,
+                        full_score=float((1-scores.mean())/2),full_verdicts=(-scores).tolist())
+        return dict(seconds=elapsed,period=duel_every,component=part,games=n,
+                    normal_win_rate=normal,reset_win_rate=reset,draw_rate=float((scores==0).mean()),
+                    reset_score=float((1+scores.mean())/2),score_drop_from_half=float(-scores.mean()/2),
+                    win_rate_gap=normal-reset,reset_verdicts=scores.tolist())
+    results = dict(seconds=elapsed,decisions=t+1,completed=int(done.sum()))
+    if need_memory:
+        results['memory'] = {k:_memory_report(memory[k],enabled[k]) for k in enabled}
+    if need_oracle:
+        results['oracle'] = _oracle_report(oracle)
+    if paired:
+        results['paired_oracle'] = paired.report()
+    if need_stale:
+        results['stale'] = stale.report()
+    if residual:
+        baseline = _oracle_report(proposal_oracle)
+        delta = {}
+        for kind,stats in results['oracle'].items():
+            ref = baseline[kind]
+            if stats['informative'] != ref['informative']:
+                raise RuntimeError('Mismatched ANCI probe samples')
+            delta[kind] = {key:stats[key]-ref[key] for key in ('top1','top5','spearman')}
+        n_decisions = changes['count']
+        results['anci_residual'] = dict(
+            policy=_memory_report(changes,True),proposal_oracle=baseline,oracle_delta=delta,
+            residual_norm=_ratio(changes['norm'],n_decisions),
+            tile_norm=_ratio(changes['tile_norm'],n_decisions),
+            card_norm=_ratio(changes['card_norm'],n_decisions),
+            flip_rate=_ratio(n_decisions-changes['top1_agree'],n_decisions),
+            tile_flip_rate=_ratio(changes['tile_flips'],changes['tile_count']))
+    if labels is not None:
+        results['linear_belief'] = _belief_report(labels.records,[seed for seed,_ in games])
+    return results
+
+
+def _markdown(report):
+    lines = ['# A1 机理探针','',f"策略 `{report['profile']}`，开发种子 {report['seeds'][0]} 至 {report['seeds'][-1]}。",
+             f"每局最多 {report['steps']} 拍，记忆和 Oracle 每 {report['stride']} 拍采样。对照对局打至终局。",
+             f"策略 SHA-256 为 `{report['policy_sha256']}`。", '',
+             '策略只接收延迟 Strict 公包。牌组已见分层使用延迟一拍的事件账本，仅用于离线计分。',
+             'Top-5 统计前五个合法格与 Oracle 最优格集合有交集的比例。常量图单列。JS 和 NLL 使用自然对数。',
+             '不同牌成功率按连续出牌中第二张被接受计，both_cards_accepted_rate 要求两张都被接受。',
+             '10、20、30 秒以卡牌离开对手手牌为起点。各基础卡 ID 的样本量和准确率见 JSON。',
+             '无样本时比率记为 0，须结合样本数和 applicable 解读。','']
+    if report['profile'] in anci.PROFILES:
+        lines.extend(['ANCI 的 oracle_delta 和 win_rate_gap 均按完整策略减去仅提议头计算。'
+                      '换边对照整局关闭两条残差，保留记忆。',''])
+    def add(obj,prefix=''):
+        for key,v in obj.items():
+            if key in ('by_base_id','decks'):
+                continue
+            label = prefix+key
+            if isinstance(v,dict):
+                add(v,label+'.')
+            elif isinstance(v,list) and v and isinstance(v[0],dict):
+                for i,it in enumerate(v):
+                    add(it,f'{label}[{i}].')
+            else:
+                value = f'{v:.6g}' if isinstance(v,float) else str(v)
+                lines.append(f'| {label} | {value} |')
+    for name,body in report['pools'].items():
+        lines.extend([f'## {name}','','| 指标 | 数值 |','| --- | ---: |'])
+        add(body)
+        lines.append('')
+    return '\n'.join(lines)
+
+
+def run_probes(path,work_dir,*,pool='both',seed=7301,openings=12,steps=1200,stride=8,
+               workers=8,device='cuda',duel_every=0,duel_part='all',probes=None,oracle_peers=()):
+    selected = PROBES if probes is None else tuple(probes)
+    if not selected or set(selected)-set(PROBES):
+        raise ValueError('Unknown or empty probe selection')
+    if (seed<0 or openings<2 or seed+openings>2**64
+            or any(seed<=x<seed+openings for x in HOLDOUT_SEEDS)):
+        raise ValueError('Invalid development openings or overlap with reserved holdout')
+    if (pool not in ('both','core80','classic6') or not 2<=steps<=1600
+            or min(stride,workers)<1 or duel_every<0 or duel_part not in (*PARTS,'all')):
+        raise ValueError('Invalid probe configuration')
+    folder = Path(work_dir).resolve()
+    if not folder.is_relative_to(ROOT) or folder in (ROOT,ROOT/'data'):
+        raise ValueError('Specify an isolated repository output directory')
+    path = Path(path).resolve()
+    actor = policy(path,device,mode=COMPENSATED)
+    if actor.observation != registry.A1 or actor.manifest['format'] not in (
+            'crrlv2_research_policy_v3','crrlv2_research_policy_v4'):
+        raise ValueError('Expected a published v3/v4 A1 policy')
+    if duel_part=='mem' and 'mem' not in registry.state_schema(actor.model):
+        raise ValueError('The selected policy has no associative memory')
+    seeds = list(range(seed,seed+openings))
+    result = dict(profile=actor.model.cfg.name,policy_sha256=digest(path),
+                  layout=registry.layout_digest(actor.model),seeds=seeds,device=str(device),
+                  precision=COMPENSATED,stride=stride,steps=steps,temperature='standard',pools={})
+    if probes is not None:
+        result['probes'] = list(selected)
+    peers = {}
+    for arg in oracle_peers:
+        name,sep,source = str(arg).partition('=')
+        if ('effect_oracle' not in selected or not sep or not name.strip() or name in peers
+                or any(c in name for c in '|\n\r')):
+            raise ValueError('Use distinct NAME=POLICY.npz peers with effect_oracle')
+        peer = policy(Path(source).resolve(),device,mode=COMPENSATED)
+        if peer.observation!=registry.A1 or peer.manifest['format'] not in (
+                'crrlv2_research_policy_v3','crrlv2_research_policy_v4'):
+            raise ValueError('Oracle peers must be A1 policies')
+        peers[name] = peer
+    if peers:
+        result['oracle_peers'] = {k:dict(profile=p.model.cfg.name,update=p.manifest['update'],
+                                         policy_sha256=p.manifest['npz_sha256']) for k,p in peers.items()}
+    for name in (('classic6','core80') if pool=='both' else (pool,)):
+        games = [(k,sample_pair(name,np.random.default_rng(k))) for k in seeds]
+        data = _games(actor,games,workers,steps,stride,name=='core80',selected=selected,oracle_peers=peers)
+        data['decks'] = [[list(map(int,d.card_ids)) for d in ds] for _,ds in games]
+        if 'anci_residual' in data:
+            data['anci_residual']['duel'] = _games(actor,games,workers,steps,stride,False,
+                                                    duel_every=1,part='anci_residual')
+        if duel_every and 'memory_zeroing' in selected:
+            data['duel'] = _games(actor,games,workers,steps,stride,False,
+                                  duel_every=duel_every,part=duel_part)
+            if 'mem' in data['memory']:
+                data['memory']['mem']['duel'] = (data['duel'] if duel_part=='mem' else
+                    _games(actor,games,workers,steps,stride,False,duel_every=duel_every,part='mem'))
+        result['pools'][name] = data
+    folder.mkdir(parents=True,exist_ok=True)
+    atomic(folder/'probes.json',json.dumps(result,indent=2,allow_nan=False).encode())
+    atomic(folder/'probes.md',_markdown(result).encode())
+    return result
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('policy',type=Path)
+    p.add_argument('--probes',nargs='+',choices=PROBES)
+    p.add_argument('--oracle-peer',dest='oracle_peers',action='append',default=[],metavar='NAME=POLICY.npz',
+                   help='Score another A1 model on identical observations and action history. Repeatable.')
+    p.add_argument('--work-dir','--output',required=True,type=Path)
+    p.add_argument('--pool',choices=('classic6','core80','both'),default='both')
+    p.add_argument('--device',default='cuda')
+    p.add_argument('--duel-part',choices=(*PARTS,'all'),default='all')
+    for name,default in dict(seed=7301,openings=12,steps=1200,stride=8,workers=8,duel_every=0).items():
+        p.add_argument('--'+name.replace('_','-'),type=int,default=default)
+    args = vars(p.parse_args(argv))
+    path = args.pop('policy')
+    torch.set_num_threads(1)
+    print(json.dumps(run_probes(path,**args),allow_nan=False))
+
+
+if __name__=='__main__':
+    main()

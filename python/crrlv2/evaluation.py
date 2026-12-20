@@ -6,12 +6,15 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from .cuda_graph import capture
 from .env.decks import sample_pair
 from .env.engine import vector
 from .env.schema import ACTOR, match_protocol
 from .env.reaction import Reaction, legal_intents, stale_rejections
 from .publication import policy
-from .models.apex_deploy import init_seat_rng, sample_logits, temperatures
+from .models import registry
+from .models.recurrent_state import gather_rows, reset_rows, scatter_rows
+from .models.apex_deploy import _splitmix64, init_seat_rng, sample_logits, temperatures
 from .solvers import bradley_terry_elo, solve_projected_replicator_dynamics, solve_symmetric_nash
 
 
@@ -38,6 +41,8 @@ def _step(env, batch, frame, wire, active, options, delayed):
     eligible = None
     if delayed:
         eligible = legal_intents(frame.packed, *wire.reshape(-1, 2).T).reshape(2, n).T
+        if ((wire[:, active, 0] != 0) & ~eligible[active].T).any():
+            raise RuntimeError('Intent outside the consumed delayed mask')
     env.step_v4(*(wire[s,:,k] for s in range(2) for k in range(2)), out=batch, **options)
     stale = stale_rejections(eligible, batch.accepted, batch.fault)
     rejected = (batch.accepted == 0) & ~stale
@@ -47,6 +52,65 @@ def _step(env, batch, frame, wire, active, options, delayed):
     return stale
 
 
+# Keep the GEMM and cuDNN geometry independent of other games ending or
+# changing policy. Graph padding is sampled, masked and never scattered.
+RECURRENT_BLOCK = 48
+RECURRENT_EXECUTOR = 'masked-graph-v1'
+
+
+class SeatMemory:
+    """One object per live bank. Row order is physical blue[0:n], red[0:n]."""
+    def __init__(self, n):
+        self.reset_before = np.ones(2*n, dtype=bool)
+        self.states = {}
+
+    def begin(self, i):
+        self.reset_before[i::len(self.reset_before)//2] = True
+
+    def prepare(self):
+        # Only the inference thread touches device state. The native worker sets reset flags.
+        if self.reset_before.any():
+            for name, state in self.states.items():
+                mask = torch.as_tensor(self.reset_before,device=state.echo.device)
+                self.states[name] = reset_rows(state,mask)
+            self.reset_before.fill(False)
+
+    def for_model(self, model):
+        name = model.cfg.name
+        if name not in self.states:
+            self.states[name] = registry.initial_state(model,len(self.reset_before))
+        return self.states[name]
+
+    def forward(self, model, u, rows):
+        n = len(rows)
+        if not 0 < n <= RECURRENT_BLOCK or len(u) != n:
+            raise ValueError('Invalid recurrent inference block')
+        if n < RECURRENT_BLOCK:
+            pad = RECURRENT_BLOCK-n
+            rows = torch.cat((rows,rows[-1:].expand(pad)))
+            u = torch.cat((u,u[-1:].expand(pad,-1)))
+        state = gather_rows(self.for_model(model),rows)
+        out, state = registry.step(model,u,u[:,:0],state,auxiliary=False)
+        out.act, out.tile = out.act[:n], out.tile[:n]
+        return out, gather_rows(state,slice(n))
+
+    def commit(self, model, u, rows, state, actions):
+        name = model.cfg.name
+        next_state = registry.record_action(state,u,actions)
+        self.states[name] = scatter_rows(self.states[name],rows,next_state)
+
+
+def _live_blocks(actors, owners, done):
+    for actor in dict.fromkeys(actors):
+        rows = np.flatnonzero([actors[k] is actor and not done[i%len(done)] for i,k in enumerate(owners)])
+        if registry.recurrent(getattr(actor,'model',None)):
+            for start in range(0,len(rows),RECURRENT_BLOCK):
+                yield actor, rows[start:start+RECURRENT_BLOCK]
+        elif len(rows):
+            yield actor, rows
+
+
+@torch.inference_mode()
 def play(env, records, actors, temps, *, reaction_delay_ticks=0, strict_human_obs=False):
     n = len(records)
     owners = np.array([r[seat] for seat in ('blue', 'red') for r in records])
@@ -60,20 +124,32 @@ def play(env, records, actors, temps, *, reaction_delay_ticks=0, strict_human_ob
     for pair in range(0, n, 2):
         if env.get_env_state_hash(pair) != env.get_env_state_hash(pair+1):
             raise RuntimeError('Paired opening drift')
+    memory = SeatMemory(n)
     done = np.zeros(n, bool)
     for _ in range(1600):
         frame = delay.push(batch.packed, batch.oracle) if delay else batch
         slots, tiles = np.zeros((2, 2*n), np.int32)
-        for actor in dict.fromkeys(actors):
-            rows = np.flatnonzero([actors[k] is actor and not done[i%n] for i, k in enumerate(owners)])
-            if not len(rows):
-                continue
-            actions, cells = actor.forward_batch(frame.packed[rows], None if frame.oracle is None else frame.oracle[rows])
+        memory.prepare()
+        for actor,rows in _live_blocks(actors,owners,done):
+            model = getattr(actor,'model',None)
+            if registry.recurrent(model):
+                u = torch.from_numpy(frame.packed[rows].view(np.int32)).to(actor.device)
+                ix = torch.as_tensor(rows,device=actor.device)
+                out, state = memory.forward(model,u,ix)
+                actions,cells = out.act.cpu().numpy(),out.tile.cpu().numpy()
+            else:
+                actions, cells = actor.forward_batch(frame.packed[rows], None if frame.oracle is None else frame.oracle[rows])
             for j, row in enumerate(rows):
+                if registry.recurrent(model) and not (frame.packed[row,176] & 63):
+                    states[row],_ = _splitmix64(states[row])
+                    continue
                 slots[row], tiles[row], states[row] = sample_logits(
                     frame.packed[row], actions[j], cells[j], temps[owners[row]], states[row])
                 if slots[row]:
                     records[row%n]['plays'][row//n] += 1
+            if registry.recurrent(model):
+                intent = torch.as_tensor(np.stack((slots[rows],tiles[rows]),-1),device=actor.device)
+                memory.commit(model,u,ix,state,intent)
         active = ~done
         wire = np.stack((slots, tiles), -1).reshape(2, n, 2)
         stale = _step(env, batch, frame, wire, active, options, delay)
@@ -86,6 +162,7 @@ def play(env, records, actors, temps, *, reaction_delay_ticks=0, strict_human_ob
                 raise RuntimeError('Invalid verdict')
             records[i].update(winner=winner, tick=int(batch.meta['tick'][i]))
             done[i] = True
+            memory.begin(i)
         if done.all():
             return
     raise RuntimeError('Incomplete games')
@@ -107,7 +184,9 @@ def evaluate(entrants, *, pairs, seed, pool, deck, exclude7, exclude8, device):
         if path not in cache:
             cache[path] = policy(path, device)
         actors.append(cache[path])
-        policies.append(dict(name=entry, temps=temps[-1], npz_sha256=actors[-1].manifest['npz_sha256']))
+        meta = actors[-1].manifest
+        policies.append(dict(name=entry, temps=temps[-1], npz_sha256=meta['npz_sha256'],
+                             architecture=meta['profile'], layout_sha256=meta.get('layout_sha256')))
     records = []
     from .publication import observation_from_manifest
     protocol = match_protocol(observation_from_manifest(a.manifest) for a in actors)
@@ -242,7 +321,6 @@ def load_model(entry, precision, device='cuda'):
     """Use the trainable public forward for both formats, including 18M BF16."""
     from .models import ApexActor
     from .models.apex_deploy import ACTOR_FORMAT
-    from .models.primitives import expand
     from .training.checkpoint import digest
     path = Path(entry['path'])
     meta = path.with_suffix('.json')
@@ -258,15 +336,15 @@ def load_model(entry, precision, device='cuda'):
     from dataclasses import asdict
     if digest(meta) != entry['manifest'] or asdict(model.observation)!=entry['observation']:
         raise ValueError('Policy or observation contract changed during load')
-    model._rollout_weights = {k:expand(k,v) for k,v in model.p.items()}
+    model._rollout_weights = registry.expand_frozen_weights(model)
     return model
 
 
 class _Executor:
     """Permanent graph inputs and weights for one geometry and observation view.
 
-    Capture, weight selection and replay all run on the same stream. No graph
-    references an evictable model or an environment's reusable buffers.
+    Weight selection and replay run on the caller stream, ordered with capture.
+    No graph references an evictable model or reusable environment buffers.
     """
     def __init__(self, model, flat, temps):
         self.model, self.temps = model, temps
@@ -296,11 +374,7 @@ class _Executor:
                 x[:, 178] = 1 << 20  # WAIT padding, including graph warmup
             y = x.new_zeros((size,4,576,4)) if self.model.observation.use_oracle else None
             k = keys.new_zeros((size,3))
-            for _ in range(3):
-                self.forward(x,y,k)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph,stream=torch.cuda.current_stream()):
-                actions = self.forward(x,y,k)
+            graph, actions = capture(lambda: self.forward(x,y,k), warmup=3)
             self.graphs[size] = graph,x,y,k,actions
         graph,x,y,k,actions = self.graphs[size]
         n = len(u)
@@ -312,18 +386,122 @@ class _Executor:
         return actions[:n]
 
 
+class _RecurrentExecutor:
+    """One static policy slot, never an owner of live episode state.
+
+    Keep the reference forward's 48 rows and expanded weight strides. A
+    contiguous re-packing of permuted conv kernels can change cuDNN dispatch.
+    """
+    @staticmethod
+    def _parts(model):
+        for key, raw in model.p.items():
+            yield key, False, raw
+            expanded = model._rollout_weights[key]
+            if expanded is not raw:
+                yield key, True, expanded
+
+    @staticmethod
+    def _size(t):
+        return (t.numel()+63)//64*64  # preserve 256-byte alignment for FP32
+
+    @classmethod
+    def flatten(cls, model):
+        chunks = []
+        for _, _, t in cls._parts(model):
+            if (t.dtype != torch.float32 or t.storage_offset() or
+                    t.untyped_storage().nbytes() != t.numel()*t.element_size()):
+                raise ValueError('Expected dense frozen weights')
+            raw = t.as_strided((t.numel(),),(1,))
+            chunks.append(raw)
+            if cls._size(t)>t.numel():
+                chunks.append(raw.new_zeros(cls._size(t)-t.numel()))
+        return torch.cat(chunks)
+
+    def __init__(self, model, flat, temps):
+        self.model, self.temps = model, temps
+        self.weights = flat.clone()
+        self.owner = None
+        offset = 0
+        for key, expanded, t in list(self._parts(model)):
+            view = self.weights.as_strided(t.shape,t.stride(),offset)
+            if expanded:
+                model._rollout_weights[key] = view
+            else:
+                # Unexpanded entries reference this very Parameter, including
+                # the direct embedding lookup used by _decode_public.
+                t.set_(view)
+            offset += self._size(t)
+        if offset != flat.numel():
+            raise ValueError('Incompatible recurrent policy storage')
+        self.graph = None
+
+    def select(self, owner, flat):
+        if owner != self.owner:
+            self.weights.copy_(flat)
+            self.owner = owner
+
+    def forward(self):
+        out, state = registry.step(self.model,self.u,None,self.prev,auxiliary=False)
+        sampled = sample_gpu(out.act,out.tile,self.keys,self.temps)
+        actions = torch.where(self.can_act[:,None],sampled,0)
+        # Keep the negative error sentinel for the host, never use it as an
+        # embedding or packet index. WAIT rows still commit a real intent.
+        return actions, registry.record_action(state,self.u,actions.clamp_min(0))
+
+    def _capture(self, u, keys):
+        self.u = u.new_zeros((RECURRENT_BLOCK,u.size(1)))
+        self.u[:,178] = 1 << 20
+        self.u[:,192:366] = -1
+        self.keys = keys.new_zeros((RECURRENT_BLOCK,3))
+        self.can_act = torch.zeros(RECURRENT_BLOCK,dtype=torch.bool,device=u.device)
+        self.prev = registry.initial_state(self.model,RECURRENT_BLOCK)
+        self.used = 0
+        self.graph, (self.actions, self.next_state) = capture(self.forward, warmup=3)
+
+    def replay(self, u, keys, can_act, memory, rows):
+        if self.graph is None:
+            self._capture(u,keys)
+        n = len(rows)
+        if not 0 < n <= RECURRENT_BLOCK:
+            raise ValueError('Invalid graph batch')
+        if n < self.used:
+            pad = slice(n,self.used)
+            self.u[pad].zero_()
+            self.u[pad,178] = 1 << 20
+            self.u[pad,192:366] = -1
+            self.keys[pad].zero_()
+            self.can_act[pad].zero_()
+        self.u[:n].copy_(u)
+        self.keys[:n].copy_(keys)
+        self.can_act[:n].copy_(can_act)
+        bank = memory.for_model(self.model)
+        bank.gather_into(rows,self.prev,self.used)
+        self.used = n
+        self.graph.replay()
+        bank.scatter_from(rows,self.next_state)
+        return self.actions[:n]
+
+
 class InferencePool:
     def __init__(self, entries, settings):
         self.entries = entries
         self.temps = temperatures(settings['temperature'])
         self.precision = settings['precision']
         self.cache, self.executors = {}, {}
+        self.stateful = np.array([json.loads(Path(e['path']).with_suffix('.json').read_bytes())['profile']
+                                  in registry.PROFILES for e in entries])
         n = 2*settings['pool_envs']
         def host(*shape,dtype=torch.int32):
             return torch.empty(shape,dtype=dtype,pin_memory=True)
         self.u = host(n,3712)
         self.o = host(n,4,576,4)
         self.keys = host(n,3,dtype=torch.long)
+        # Low-level callers can use the eager reference with Python hooks.
+        # play_pooled explicitly selects the graphed path by default.
+        self.graph_recurrent = settings.get('recurrent_cuda_graphs',False) and self.stateful.any()
+        if self.graph_recurrent:
+            self.row_ids = host(n,dtype=torch.long)
+            self.can_act = host(n,dtype=torch.bool)
         self.result = host(n,2)
         self.actions = torch.empty_like(self.result,device='cuda')
         self.seats = self.active = self.forwards = self.loads = 0
@@ -335,19 +513,36 @@ class InferencePool:
                 del self.cache[next(iter(self.cache))]
             model = load_model(self.entries[name],self.precision)
             self.loads += 1
-            sig = model.cfg.name,model.observation
-            flat = torch.cat([w.reshape(-1) for w in model._rollout_weights.values()])
-            if sig not in self.executors:
-                self.executors[sig] = _Executor(model,flat,self.temps)
+            if registry.recurrent(model):
+                if not self.graph_recurrent:
+                    self.cache[name] = model
+                    return model
+                sig = model.cfg.name,model.observation,self.precision,tuple(self.temps)
+                flat = _RecurrentExecutor.flatten(model)
+                if sig not in self.executors:
+                    self.executors[sig] = _RecurrentExecutor(model,flat,self.temps)
+            else:
+                sig = model.cfg.name,model.observation
+                flat = torch.cat([w.reshape(-1) for w in model._rollout_weights.values()])
+                if sig not in self.executors:
+                    self.executors[sig] = _Executor(model,flat,self.temps)
             self.cache[name] = self.executors[sig],flat
+        if registry.recurrent(self.cache[name]):
+            return self.cache[name]
         executor, flat = self.cache[name]
         executor.select(name,flat)
         return executor
 
-    def act(self, batch, owners, keys):
-        active = np.flatnonzero((owners >= 0) & ((batch.packed[:,176] & 63) != 0))
-        self.seats += int(np.count_nonzero(owners>=0))
-        self.active += len(active)
+    def act(self, batch, owners, keys, memory=None):
+        live = owners >= 0
+        can_act = (batch.packed[:,176] & 63) != 0
+        active = np.flatnonzero(live & (can_act | self.stateful[owners]))
+        if memory is not None:
+            memory.prepare()
+        elif self.stateful.any():
+            raise ValueError('Stateful pooled evaluation needs bank-local SeatMemory')
+        self.seats += int(np.count_nonzero(live))
+        self.active += int(np.count_nonzero(live & can_act))
         wire = np.zeros((len(owners),2),np.int32)
         if not len(active):
             return wire
@@ -361,10 +556,36 @@ class InferencePool:
         u = upload(self.u,batch.packed.view(np.int32))
         o = None if batch.oracle is None else upload(self.o,batch.oracle.view(np.int32))
         key = upload(self.keys,keys.view(np.int64))
+        if self.graph_recurrent:
+            allowed = upload(self.can_act,can_act)
+            self.row_ids[:n].numpy()[:] = rows
+            row_ids = self.row_ids[:n].to('cuda',non_blocking=True)
         start = 0
         for name,count in zip(ids,counts):
             runner = self._model(int(name))
             end = start+int(count)
+            if isinstance(runner,_RecurrentExecutor):
+                for first in range(start,end,RECURRENT_BLOCK):
+                    self.forwards += 1
+                    s = slice(first,min(end,first+RECURRENT_BLOCK))
+                    self.actions[s].copy_(runner.replay(u[s],key[s],allowed[s],memory,row_ids[s]))
+                start = end
+                continue
+            if registry.recurrent(runner):
+                for first in range(start,end,RECURRENT_BLOCK):
+                    self.forwards += 1
+                    s = slice(first,min(end,first+RECURRENT_BLOCK))
+                    ix = torch.as_tensor(rows[s],device=u.device)
+                    out,state = memory.forward(runner,u[s],ix)
+                    intent = self.actions[s].zero_()
+                    free = np.flatnonzero(can_act[rows[s]])
+                    if len(free):
+                        selected = torch.as_tensor(free,device=u.device)
+                        choice = sample_gpu(out.act[selected],out.tile[selected],key[s][selected],self.temps)
+                        intent.index_copy_(0,selected,choice)
+                    memory.commit(runner,u[s],ix,state,intent)
+                start = end
+                continue
             while start<end:
                 self.forwards += 1
                 size = next((b for b in runner.sizes if b>=end-start),runner.sizes[-1])
@@ -389,11 +610,16 @@ def _bank(env, jobs, oracle_mode, complete, view):
     """
     n = env.num_envs
     todo = iter(jobs)
+    memory = SeatMemory(n)
     owners = np.full(2*n,-1,np.int32)
     keys = np.zeros((2*n,3),np.uint64)
     keys[n:,1] = 1
     plays = np.zeros((2,n),np.int32)
-    stale_counts = np.zeros(n, np.int32)
+    cards = np.zeros_like(plays)
+    stale_counts = np.zeros_like(plays)
+    previous = np.zeros_like(plays)
+    repeats = np.zeros_like(plays)
+    stale_repeats = np.zeros_like(plays)
     delay = Reaction() if view.reaction_delay_ticks else None
     options = dict(oracle_mode=oracle_mode, strict_human_obs=view.strict_human_obs)
     def stage(i):
@@ -403,6 +629,7 @@ def _bank(env, jobs, oracle_mode, complete, view):
             env.set_env_next_seed(i,job['seed'],swap_player_words=False)
         return job
     def begin(i,job):
+        memory.begin(i)
         if job is None:
             owners[i::n] = -1
             return
@@ -410,8 +637,8 @@ def _bank(env, jobs, oracle_mode, complete, view):
         owners[i::n] = job['actors']
         keys[i::n,0] = job['seed']
         keys[i::n,2] = 0
-        plays[:,i] = 0
-        stale_counts[i] = 0
+        cards[:,i] = plays[:,i] = 0
+        stale_counts[:,i] = previous[:,i] = repeats[:,i] = stale_repeats[:,i] = 0
 
     current = [stage(i) for i in range(n)]
     env.reset()
@@ -424,13 +651,19 @@ def _bank(env, jobs, oracle_mode, complete, view):
     left = len(jobs)
     while left:
         frame = delay.push(batch.packed, batch.oracle) if delay else batch
-        wire = (yield frame,owners,keys).reshape(2,n,2)
+        wire = (yield frame,owners,keys,memory).reshape(2,n,2)
         plays += wire[:,:,0] != 0
         keys[:,2] += 1
         live = owners[:n] >= 0
         stale = _step(env, batch, frame, wire, live, options, delay)
         plays -= stale.T
-        stale_counts += stale.sum(1).astype(np.int32)
+        stale_counts += stale.T
+        slots = wire[:,:,0]
+        cards += (slots > 0) & (slots <= 4) & ~stale.T
+        same = (slots != 0) & (slots == previous)
+        repeats += same
+        stale_repeats += same & stale.T
+        previous[:] = slots
         done = batch.meta['done']
         if (live & (done == 0) & (keys[:n,2]>=1600)).any():
             raise RuntimeError('Incomplete evaluation game')
@@ -440,7 +673,10 @@ def _bank(env, jobs, oracle_mode, complete, view):
             if winner not in (-1,0,1):
                 raise RuntimeError('Invalid verdict')
             complete(job,dict(winner=winner, tick=int(batch.meta['tick'][i]), plays=plays[:,i].tolist(),
-                              stale_rejected=int(stale_counts[i]), state_hash=job['state_hash']))
+                              accepted_cards=cards[:,i].tolist(),
+                              stale_rejected=int(stale_counts[:,i].sum()), stale_by_seat=stale_counts[:,i].tolist(),
+                              same_slot=repeats[:,i].tolist(), stale_same_slot=stale_repeats[:,i].tolist(),
+                              state_hash=job['state_hash']))
             left -= 1
             current[i] = staged[i]
             begin(i,current[i])
@@ -495,7 +731,7 @@ def play_pooled(entries, jobs, settings, complete, stopping=None):
         groups[a.use_oracle or b.use_oracle, a.use_phys_ghost or b.use_phys_ghost].append(job)
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
-        pool = InferencePool(entries,settings)
+        pool = InferencePool(entries,{'recurrent_cuda_graphs':True, **settings})
         try:
             for (oracle,ghost),group in groups.items():
                 width = min(settings['pool_envs'],len(group))
