@@ -139,6 +139,139 @@ bash scripts/run.sh plot data/example20
 - `[logging] auto_plot = true` 在评测、快照与存档后更新 `plots/training.png`、`health.png`，有评测时增加 `evaluation.png`。漏水率按引擎实际损失圣水的有效学习席占比统计。评测和绘图计时独立于训练吞吐。评测和绘图错误写入 `eval_errors.jsonl`，训练继续，失败的评测不计分。
 - 正式配置在 `[run]` 设 `export_every = 100`、`max_pure_actors = 24`、`export_milestone_every = 600`。保留最近 24 份及全部 600 轮里程碑的 NPZ 与配套 JSON。留存上限为 0 时全部保留。实验单独发布到 `policies/`，不受纯 Actor 留存规则影响。
 
+### Wave 2 高速训练
+
+`configs/wave2_fast/rs_10m_full.cfg` 使用 Actor 和 Critic 各 256 帧的微批。
+`rs_10m_full_16g.cfg` 和 `apex_10m_echo.cfg` 使用 192/256。三者继承原训练预算和 PPG 频率。
+使用独立运行目录。恢复时沿用原配置，图和半局状态随 new-games 重新建立。
+
+- `[train] fast_data` 让当前 Critic 输入留在 GPU。主机只取计算标签和回放抽样所需的数据。回放补丁写入独立副本。
+- `[train] cuda_graphs` 在有状态 A1 Actor 上捕获固定形状的损失与反向、锚点及 KL 复查前向。它与 `compile` 互斥。各宏批的分母、调度系数、初始状态和标签在重放前更新，优化器与事务在图外执行。
+- `[train] fast_embedding` 使用 PyTorch 的嵌入查表反向。它和微批大小都可能影响浮点累加顺序。做逐位复现时固定配置、硬件和软件版本。
+- `[rollout] prepack` 在另一个 Bank 推理期间准备 Strict 公包。`value_micro` 按行拆分单拍估值。`frozen_graph_rows` 限制冻结对手推理图的最大行数，首个符合条件的形状会被缓存，异形批走 eager。
+
+以上开关均默认关闭，行数设为 0 表示关闭。记录 `metrics.jsonl` 中整轮 `learner_sps` 和 `peak_reserved_gib` 时要覆盖 PPG 轮以及回放开始混入后的轮次。
+
+### Wave 3 辅助任务与离线探针
+
+`configs/wave3/rs_10m_*.cfg` 继承 Wave 2 高速 Full，使用 192/256 微批。
+四臂均显式设置 `actor_value_distill=false`，禁用 PPO 和 PPG 对 Critic 长期目标的蒸馏。
+主策略优势仍使用同一个特权 Critic 和终局零和奖励。下表描述训练期辅助任务可用的信息。
+
+| `[learner] aux_mode` | 私有状态标签 | 对手动作条件 | 学习目标 |
+| --- | --- | --- | --- |
+| `legacy`（默认） | 有 | 无 | 保持原 PPG，默认允许价值蒸馏 |
+| `belief_v2` | 有 | 无 | 对手八卡、手牌及四个队列位置、16 桶圣水，保留 WDL、塔血变化和空间监督 |
+| `spr_self` | 无 | 无 | 自身意图条件的未来公包潜向量、占格、可见生命存量变化和敌方出现事件 |
+| `spr_both` | 无 | 有 | 增加对手同拍提交意图，按延迟手牌几何旋转 180° |
+| `hybrid` | 有 | 无 | `belief_v2` 与 `spr_self` |
+
+四种新模式可用于有状态 A1。默认 `aux_phase=ppg`，改为 `ppo` 后新增损失按 0.1 倍施加，PPG 锚点和 KL 复查保留。
+`spr_weight`、`pub_spatial_weight`、`pub_hp_weight` 和 `belief_v2_weight` 默认依次为 0.25、0.20、0.10、1.0。
+潜向量预测使用同 Bank 的 2、6、12、20 拍，允许跨 16 拍 BPTT 段，截断于换局、断链和 rollout 尾部。
+目标编码器只读取单帧延迟公包，使用共享 ID 表及两层投影的 EMA，默认 `spr_ema_decay=0.99`。
+每批目标在更新前冻结，编码器随优化事务回滚并写入断点。v4 发布仅保留策略白名单。
+占格和可见生命存量变化使用 4、8 拍，单位为千点 HP（含护盾）。变化量包含移动、显隐等因素。
+出现事件比较未来第 1、2 拍可见单位和投射物的类别与边路计数，无法识别等量同时进出。
+
+```bash
+bash scripts/run.sh check-config --config configs/wave3/rs_10m_spr_self.cfg
+conda run -n pytorch python scripts/run_probes.py "$POLICY" --work-dir data/tmp/probe_dev \
+    --pool both --seed 7301 --openings 12 --stride 8 --steps 1200 --duel-every 16 --duel-part all
+```
+
+`POLICY` 指向已发布的 A1 v3 或 v4 NPZ，旁边需有同名 JSON。输出 `probes.json` 与 `probes.md`。
+默认不运行额外胜率对照。设置 `--duel-every` 后，同一开局交换干预席位各打一局，可仅清零 `macro`、`micro` 或 `echo`。
+独立的单步反事实只干预本拍输入状态。Oracle 参考图按消费帧时间戳对齐，平坦图单列，绝不输入策略。
+Core80 线性探针按开局拆分训练和验证，两席成组，按训练集统计量标准化。已见分层只在离线计分时使用延迟的事件账本。
+手牌回归以离手时刻为起点，10、20、30 秒后判断是否在手。JSON 按基础卡 ID 细分。
+拒绝包含 97301 或 98301 的整个种子范围。小样本仅用于检查链路，请同时查看各项分母和干预适用性。
+
+### Wave 4 候选落点复评、周期参考策略与冻结对手
+
+`configs/wave4/anci_10m_full.cfg` 从高速 Full 继承训练设置，微批为 192/256。
+`anci_10m_spr_self.cfg` 使用纯公开辅助目标并关闭价值蒸馏。
+`anci_10m_rnad.cfg` 保留原 PPG，启用周期参考策略。三者都使用 A1 协议和相同的 v4 公开布局。
+
+ANCI 使用共享权重做两步潜空间实体演进，每张牌最多复评 12 个合法候选。
+两层几何交叉注意力接收公包实体坐标、网格回读、循环摘要、卡牌和落点表征。
+两条输出投影初值为零，落点修正在软截断前写入，卡牌修正在选牌和 WAIT 比较前写入。
+Top-K 截止处分数并列时，普通浮点等变性不足以保证选中相同的镜像格。
+ANCI 的训练、采集和评测始终采用历史规范化，对称历史的输出同时做镜像平均。
+逐位核对冷启动时请对 Full 同样设置 `exact_z2=True`。
+实体演进步数没有预设的物理时间含义，推理不调用模拟器或 Oracle。
+
+`scripts/run_probes.py` 自动为 ANCI 输出 `anci_residual`。
+在固定的完整策略轨迹上关闭两条残差，报告动作分布变化和同帧 Oracle 指标差值。
+另为每个开局增加两局换边对战，关闭残差的一方使用自己的完整记忆。
+差值均按完整策略减仅提议头计算。原有 `--duel-every` 独立控制记忆清零对照。
+
+`[magnet] mode = rnad` 对参考策略到当前策略的前向 KL 使用 `alpha` 权重。
+每完成 `refresh_updates` 轮（默认 50），按本轮所有事务结束后的 Actor 原位覆盖参考参数。
+参考参数和周期随断点恢复，该模式忽略 `decay`。
+这里仅实现 R-NaD 的周期参考策略机制，奖励、优势和 PPO 更新继续沿用本仓实现。
+
+```bash
+bash scripts/run.sh check-config --config configs/wave4/anci_10m_rnad.cfg
+bash scripts/run.sh run --config configs/wave4/anci_10m_rnad.cfg \
+    --run-dir data/anci_hardening --weights "$CHAMPION" --inject-exploiter "$RESPONSE"
+```
+
+新运行可重复传入 `--inject-exploiter`。A1 训练接受同架构同观测的 v3 无状态或 v4 有状态研究策略。
+每份 NPZ 都须附同名 JSON。v3 以完整参数白名单和逐张量校验确认布局，v4 另校验布局摘要及状态契约。
+冻结对手缺少的训练专用头统一补零。指定 `--weights` 会从公开权重开始新的训练，优化器与进度重新初始化。
+`--resume` 按原断点恢复已有联赛，不接受新增注入。
+
+### Wave 5 信用分配、Critic Ghost 与开发评测
+
+`[learner]` 的 `gae_lambda_policy` 和 `gae_lambda_value` 默认均为 0.99，范围为 0 到 1。
+前者控制策略优势，后者控制长短价值目标。`replay_mix_frac` 默认 0.05，范围为 0 到 0.5。
+终局回放仅替换 Critic 样本，前 4096 个样本线性升温，设为 0 可关闭替换。
+
+`[rollout]` 的 `critic_ghost_horizon` 默认为 60，Strict Human-S0 可取 0 到 120 的整数 tick。
+设为 0 时 `PrivCritic=NoGhost` 仍使用当前私有状态。预测期短于 20 tick 时首个物理快照截到末拍，
+短于 30 tick 时关闭技能预测。跨机同步后请用 `bash scripts/build.sh` 重建引擎以支持完整范围。
+公开包独立打包，始终关闭 Ghost。共享单包的旧配置只接受默认值。
+
+```bash
+conda run --no-capture-output -n pytorch python scripts/arena_report.py \
+  --runs spr=data/exp_s1_w3_spr_self_10m anci=data/exp_s1_w4_anci_spr_10m \
+  --benchmark legacy=data/exp_s1_a4_rs_full_10m --update 50 --pairs 32 \
+  --pools classic6 core80 --with-probes --probe-games 16 --out-dir data/tmp/arena_u50
+conda run --no-capture-output -n pytorch python scripts/benchmark_recurrent.py \
+  data/exp_s1_w3_spr_self_10m/policies/actor_u000050.npz \
+  data/exp_s1_w4_anci_spr_10m/policies/actor_u000050.npz --pairs 16 --out-dir data/tmp/bench_u50
+```
+
+Arena 可直接接收带清单的 A1 NPZ。目录默认取最新发布版，搜索 `policies/`、`actors/`、`history/` 和
+`pure_actor/`。找不到指定版本时可将同轮原生断点导出到输出目录的 `exported/`。
+`--benchmark` 指定固定参照，可直接用单独轮次的 NPZ。`--mode benchmark` 只打参照对局，
+`both` 在完整循环赛中复用参照对局。结果见 `REPORT.md` 和 `report.json`，
+`eval/` 与 `probes/` 保留按权重和评测设置区分的缓存，`--force` 强制重算。
+探针使用标准温度和补偿 BF16，`scripts/run_probes.py --probes` 可选择子集。
+
+有状态池化评测默认以固定 48 行捕获 CUDA Graph，保留强制 WAIT 拍的记忆更新。
+用 `--no-recurrent-cuda-graphs` 或 AutoElo 的 `[evaluation] recurrent_cuda_graphs = false` 切回独立缓存的 eager 路径。
+基准计时包含加载、预热和捕获，检查每个存活席位的动作、完整终局记录和配对开局。
+开发工具拒绝与留出种子重叠的区间。最终冻结后仅 `python -m crrlv2.eval_suite` 支持
+`--allow-final-holdout-freeze`，结果 JSON 显式标记 `holdout_evaluation=true`。
+
+### Wave 6 多时间尺度联想记忆
+
+`configs/wave6/` 提供 `rs_10m_mem_spr_self.cfg`、`anci_10m_mem_spr_self.cfg` 和
+`anci_10m_mem_hybrid.cfg`。无矩阵的 ANCI Hybrid 对照为 `configs/exp_s1_w4_anci_hybrid_10m/run.cfg`。
+前两臂仅用公开辅助目标，Hybrid 额外使用训练期信念标签，四者均关闭价值蒸馏。
+
+每席的 `mem` 为 8×32×32 个 FP32 数，镜像交换相邻头。两种新模型均使用历史规范方向。
+初始化时读出投影为零，比较父模型时同样指定 `exact_z2=True`。首轮反传先训练读出，再向读写网络传递梯度。
+初始保留率为 0.90、0.97、0.99、0.997。每拍 250 ms，无同方向干扰时对应半衰期约
+1.64、5.69、17.24、57.68 秒。矩阵可跨分段保留，梯度仍在 16 拍边界截断。每局重新置零。
+
+`scripts/run_probes.py` 的 `memory_zeroing` 分列矩阵干预效果。启用 `--duel-every 16`
+时额外测量仅清零矩阵的换边对局，指定 `--duel-part mem` 可单独跑这组对照。
+Core80 的 `linear_belief.mem` 用原始矩阵的 8192 个分量做岭回归，与 GRU 和 Planner 共用开局划分。
+解码精度表示信息可读性，策略是否使用记忆还需对照清零探针。
+
 ## 多臂实验与 AutoElo
 
 ```bash

@@ -1,0 +1,509 @@
+# CRRLv2 方向 A 研究日志（Chief Researcher: Neon）
+
+> 本文档为 CRRLv2 方向 A 一周自主研发的持续研究档案，记录：独立构思、实验设计、三维度纯度标注、事前预测 vs 实际结果与偏差复盘、失败尝试、系统性能与双机资产、以及 Neon × Codex（GPT-6.3 Astra）的技术分歧与实验裁决。
+
+---
+
+## 0. 启动核查：双机硬件与仓库基态（2026-12-19 22:34）
+
+| 机器 | CPU / RAM | GPU / 显存 | 磁盘余量 | 当前 GPU 占用 | 仓库状态 |
+|---|---|---|---|---|---|
+| 本机 `sky-5090` | Intel Core Ultra 7 265K (20C) / 62 GiB | RTX 5090 (32,607 MiB) | **92 GiB 可用（94% 已用，高危！）** | 0% (15 MiB Xorg) | `main` ahead 70，含最新 A1 与文档 |
+| 副机 `sky-5080` | Intel Core Ultra 7 265K (20C) / 46 GiB | RTX 5080 (16,303 MiB) | 507 GiB 可用（67% 已用） | 0% (16 MiB Xorg) | 代码落后于 5090（停留在 12-18，无 `docs/`），须先同步并重编 C++ 库 |
+
+**运维警示**：本机 `sky-5090` 磁盘仅剩 92 GiB，本周所有实验必须严格控制断点数量、临时缓存与评估快照体积，并定期清理 `data/tmp` 中不再需要的中间产物。
+
+---
+
+## Stage -1 独立思考（未查阅 `docs/RESEARCH_IDEAS.md`）
+
+> **声明**：本节严格在**未打开、未查阅 `docs/RESEARCH_IDEAS.md`** 之前完成，完全基于 `RESEARCH_CHARTER.md`、`human_protocol.md`、`README.md`、`RULES.md`、Exp1 消融报告与仓库源码/日志实测，从第一性原理独立推导。
+
+### 1. 第一性原理诊断：A1 协议下皇室战争的本质结构与现有 RL 的根本瓶颈
+
+在 `D20 (1000ms) + 5-tick 反应延迟 (250ms) + Strict Human-S0 + 零部署外挂 + 零人工主奖励塑形` 条件下，皇室战争不是标准 MDP，而是一个**双延迟、连续空间高精度操作、强隐藏信息、超长视界（180–300s ≈ 720–1200 决策步）的实时双人零和部分可观测博弈（POSG）**。结合 Exp1 数据与源码审读，我认为单帧基线 `a3_human_s0`（1070 Elo，较 `a0_full` 暴跌 224 Elo，且 `hog-cycle` 胜率 12.5%、`xbow` 胜率 10.0%）的崩塌并非单一原因，而是**五个相互耦合的根本瓶颈**：
+
+#### 瓶颈 1：A1 反应延迟导致的「自动作盲区」（文档未显式指出的结构性缺陷）
+审读 `human_protocol.md` 与 `python/crrlv2/env/reaction.py` 后发现一个极其致命的事实：
+- 在决策时刻 $t$，Actor 看到的观测是上一拍 $t-5$ **提交动作之前**打包的 $o_{t-5}$；
+- 因此在时刻 $t$，无记忆 Actor **根本不知道自己 250ms 前（$t-5$）刚刚提交了什么动作 $a_{t-5}$**！在 $o_{t-5}$ 中，自己刚打出的牌依然显示合法、圣水依然未扣、己方待执行命令槽 `tokens 11–14` 中也尚未出现 $a_{t-5}$；
+- 后果：单帧策略会频繁重复提交刚打过的同一张牌（直接触发大量 `stale_rejected`），且无法在 250ms 级节奏上打出连招（如冰人+野猪、连弩+电塔、骑士+飞桶），被迫多等 500ms 才能从公包里“看见”自己的上一手。
+- **合规解法**：Actor 内部自维护上一拍（及近几拍）己方提交动作 $a_{t-5}, a_{t-10}, \dots$ 作为自身状态的一部分，完全合法且零外挂。
+
+#### 瓶颈 2：时间尺度分离的「双层信息缺失」（微观运动学 vs 宏观手牌/圣水）
+Strict Human-S0 剥离了单帧速度、投射物目标与落点、单位仇恨边、攻击/部署倒计时以及全部对手账本。这两种信息缺失的数学性质截然不同：
+1. **微观运动学与弹道（0.25s – 2.5s，高维几何连续量）**：单帧无法区分飞桶落塔后/塔前/心机桶、火球砸塔还是砸火枪、单位朝向与部署剩余倒计时。但连续 $K=4\sim 6$ 帧（1.0–1.5s）的坐标差分 $(\Delta x, \Delta y, \Delta z)$ 与 `deploying` 持续拍数在物理上几乎**完全可辨识**弹道落点、抵达时间、移速与仇恨趋势！这类信息只需要短时序对齐（极易学习、无长程梯度消失）。
+2. **宏观手牌循环与圣水账本（5s – 300s，离散组合+守恒律状态）**：对手 8 张牌的 FIFO 抽牌队列（打出一张后进队尾，隔 4 张必回手）和圣水守恒（随固定倍速增长、扣减公开牌费、上限 10）是**长程确定性/半确定性动力系统**。实测 `a3_human_s0@296` 的 `ppg_elixir` 交叉熵高达 **2.535**（16 桶均匀分布为 $\ln 16 = 2.773$，几乎等于瞎猜！）；Classic6 下 `ppg_hand = 0.225` 纯属 31/38 张单卡对应唯一卡组的捷径，一到 Core80 必然崩溃。这需要跨整局的长期记忆状态。
+
+#### 瓶颈 3：被 EffectOracle 掩盖的「空间分辨率黑洞」（对既有归因的批判）
+Exp1 仅按外挂拆解为 Oracle (-121) / Ghost (-66) / Ledger (-37)，但深入审读 `python/crrlv2/models/apex.py` 发现一个极其关键的架构盲点：
+- **Apex 的主干网格只有 16×9（每格 2×2 瓦片，2000mm×2000mm）**！所有实体坐标经三角形核模糊 splat 到 16×9，最后仅靠一次线性上采样 (`up_half`) + 一层 3×3 深度卷积 (`fine_sym_dw`) 映射到 32×18（576 格）；
+- 在 `a0_full` 中，Apex 主干根本不需要 1 瓦片精度，因为 `EffectOracle` 在最终 `tile_raw` 层直接注入了 **32×18 逐格精确反事实伤害/拉扯图** 及手工 `ALPHA_PHYS_INIT`；
+- 一旦关闭 Oracle，**Apex 在 1 瓦片精度上实质是半盲的**！这精确解释了为什么 `a3_human_s0` 在需要 1 格精确落点的 `hog-cycle`（12.5%，土炮/骷髅黄金拉扯位）和 `xbow`（10.0%，桥头锁塔精确格）上彻底崩盘，而粗落点推进卡组 `golem`（60%）和 `lava-balloon`（70%）反倒称霸。
+
+#### 瓶颈 4：稀疏终局奖励 × 2,304 维动作空间 × 16 秒截断视界的信用分配瓶颈
+- 终局胜负（±1）发生在 720–1,200 步后，而每次 Rollout 切片仅 64 决策步（**16 秒**），超过 90% 的轨迹片段不触及终局；
+- 当前 Critic 虽然 `online_ev = 0.96–0.97`，但在 $\gamma=0.9998, \lambda=0.99$ 下，$(0.9998\times 0.99)^{64} = 0.52$，极高 EV 很大程度上来自 `v(s_t)` 对 `v(s_{t+64})` 的自洽自举，真实胜负信号向开局/中局的反传依赖仅 5% 的 `TerminalReplay` 与每轮 1 epoch 的 Critic 更新；
+- 更致命的是，在没有 Oracle 之后，PPO 仅靠 400 步后的稀疏胜负，对 4×576=2,304 个落点做信用分配极其低效；而现有的 `aux_spatial` 既不以动作 $a_t$ 为条件、又只在 16×9 粗网格上预测、且每 8 轮才做一次 PPG！
+- **对特权 Critic 假设的理论审视**：在 POSG 中，单帧特权 Critic $V(s_t)$ 虽然能降低与隐藏信息无关动作的方差，但在信息探索/试探/诈唬动作上存在理论偏差（$V(s_t)$ 不感知己方信息集 $h_t$ 的改善），且对无记忆 Actor 而言，Critic 的高准确度无法替代 Actor 自身对长期与短期的物理表征。
+
+#### 瓶颈 5：系统吞吐、超参调度与博弈稳定性的三重工程/算法浪费（质疑现有基线假设）
+从 `metrics.jsonl` 与源码中发现了四个立刻能释放数倍收益的硬伤：
+1. **GPU 算力严重闲置（70%–80% 墙钟时间浪费在 Eager 微批）**：5090 跑 `a3_human_s0` 10M 单轮 38.9s 中，Rollout 仅 11.8s，而更新高达 24.9s（PPG 轮更新 47.2s，总计 59.6s！）；18M 更是单轮 46.7s / PPG 轮 77.0s，却只用了 11.4 / 32 GiB 显存！原因包括 `compile=false`、`actor_micro=384` 导致每轮 256+ 次小微批 Python 调度、自定义 `_Project` 与 `F.unfold` im2col 卷积、手工 attention 未用 SDPA/FlashAttention、以及 PPG 轮高达 6 次全量前向；
+2. **60 亿帧默认调度完全不适配一周预算**：`schedules.py` 前 150 轮线性 warmup（烧掉短中程一半预算）、`k3_max` 均值仅 `[0.0027, 0.0020, 0.0209]`（仅用掉 KL 信托域的 10%，0 次回滚，严重欠步长）、`beta_prior=0.04` 锁死 60M 帧（~610 轮）、`beta_tile=0.008` 锁死 100M 帧（~1017 轮，导致 `a3@300` 的 `h_tile=0.796` 严重压制精准落点！）、而 `Stage 2`（Sharp 对手 + `adaptive_decks` 弱卡组课程）直到 800M 帧（8,139 轮）才开启——本周全程死代码！
+3. **`full_mana_leak_kl` 永不衰减**：`ppo.py` 第 160 行将 `+.06 * leak` 写死为常量，永久禁止了高水平对战中合理的“满费等先手”（尤其是连弩/自闭桶开局）；
+4. **单靠前期固定 EMA Magnet 无法解决弱卡组塌陷与 Elo 震荡**：Exp1 中 `a3` 在 u250→u275 暴跌 55 Elo，根源在于缺乏弱原型课程（`hog-cycle`/`xbow` 死亡）+ 强波动单步更新；过早加固定 EMA Magnet 反而拖慢技能爬坡。
+
+---
+
+### 2. 独立提出的 4 条实质差异研究路线
+
+围绕上述五大瓶颈，设计 4 条结构正交、各自配专属机理探针的研究路线（所有路线严格遵守 `human_protocol.md` 与新架构四项门禁）：
+
+#### 路线 1（架构主线）：**双时间尺度 Z2 等变记忆 + 32×18 实体-瓦片直接几何交互网络（Spatio-Temporal Native Actor）**
+- **核心思路**：正面击穿瓶颈 1、2、3，使通用网络原生具备微观弹道辨识、自动作记忆、宏观记牌算费与 1 瓦片精确几何定位。
+- **关键设计**：
+  1. **微观短窗历史 + 自动作反馈（Micro-Temporal Kinematics & Action Echo）**：维护近 $K=4\sim 6$ 拍（1.0–1.5s）公开帧 + 己方刚提交动作 $a_{t-5}, \dots, a_{t-5K}$（含落点坐标）。通过实体/网格级时间差分与短程时序融合，无梯度衰减地直接暴露投射物速度/落点、单位朝向、部署倒计时，并彻底根治 $a_{t-5}$ 导致的重复提交（`stale_rejected`）；
+  2. **严格 Z2 等变双分支长程循环记忆（Z2-Equivariant Macro Recurrence）**：将跨整局隐状态拆分为 $h_t = (h_t^{\text{inv}}, h_t^{\text{L}}, h_t^{\text{R}})$，满足镜像变换 $M(h_t^{\text{inv}}) = h_t^{\text{inv}}$、$M(h_t^{\text{L}}, h_t^{\text{R}}) = (h_t^{\text{R}}, h_t^{\text{L}})$。用现有 Z2 半权重原语构建 GRU / Gated Linear Recurrence（或轻量 SSM），训练采用同 Bank 时间轴 `t -> t+2` 的分块截断 BPTT（如 $L=16\sim 32$ 步），`done` 严格逐行清零；
+  3. **32×18 细粒度实体-瓦片几何交叉注意力（Fine Entity-to-Tile Cross-Attention）**：绕开 16×9 粗网格瓶颈，让 576 个候选瓦片直接以 Z2 等变相对坐标 $(|x_g-x_e|, y_g-y_e, r_{ge}, \text{lane\_parity})$ 交叉注意 48 个含速度表征的实体 token（576×48×64 仅占原 FLOPs <3%），原生恢复 1 瓦片级拉扯、锁塔与法术溅射精度。
+- **三维度纯度**：先测 `(Prior=Yes/No对照, PrivAux=Yes/No对照, PrivCritic=Yes)`。
+- **Stage 1 专属机理探针**：
+  - ① **记忆清零反事实探针**：推理时清零长程 $h_t$ / 遮蔽短窗帧，测量胜率跌幅、策略 JS 散度与弹道拦截行为变化；
+  - ② **跨卡组（Core80）对手圣水/手牌与弹道落点探针**：验证 `ppg_elixir` CE 显著跌破 2.54 基线（目标 <1.8），Core80 手牌预测显著高于单帧基线，投射物落点预测精度大幅跃升；
+  - ③ **`stale_rejected` 下降率 & `hog-cycle / xbow` 胜率抬升斜率**。
+
+#### 路线 2（世界模型/自监督表征主线）：**无特权动作条件动力学与自监督「神经物理先知」（Action-Conditional Self-Supervised World Model）**
+- **核心思路**：正面击穿瓶颈 4，用纯公开帧流上的**动作条件前向预测**替代外挂式 EffectOracle 与特权辅助标签（目标实现 `训练期特权辅助监督 = No` 甚至反超 `Yes`！）。
+- **关键设计**：
+  1. **动作条件局部物理结果辅助头（Learned Neural Oracle）**：针对真实选中的动作 $(c_t, x_t, y_t)$ 对应的细粒度瓦片特征 $u(c_t, x_t, y_t)$，在线预测未来公开观测 $o_{t+4}, o_{t+8}, o_{t+16}$ 中的局部战斗变化（如目标邻域敌方总血量变化、未来 32×18/16×9 占格变化、己方下牌存活/推进进展）。**严守红线**：该损失仅作用于表征梯度（不进入策略优势 `adv`，零主奖励塑形），且每轮/高频更新而非 1/8 PPG；
+  2. **无特权自监督对手行为预测（Emergent Belief Without Private Labels）**：不喂引擎私有 `opp_hand` / `opp_elx`，改为让循环记忆 $h_t$ 预测**下一段公开时间窗内对手会打出哪张牌及大致时机/边路**。理论上，预测对手下一手牌与时机的最优充分统计量正是对手手牌与圣水后验——从而实现完全通用的自监督信念涌现；
+  3. **对照验证**：严格对比 `特权辅助监督 = No（纯公开自监督）` vs `特权辅助监督 = Yes（私有手牌/圣水标签）` 在 Classic6 与 Core80 上的表征质量与 Elo。
+- **Stage 1 专属机理探针**：
+  - ① **离线 Oracle 相关度探针**：在固定战斗测试集上（仅离线诊断，不进训练），测量 Actor 瓦片 logit 与真实 EffectOracle 伤害/拉扯图的秩相关（Spearman/Top-5 命中率）；
+  - ② **动作反事实灵敏度探针**：切换输入动作（空地放火球 vs 砸兵堆），检查动力学预测头的物理响应幅度与非塌缩表征秩；
+  - ③ **线性读出探针（Linear Probe）**：冻结自监督 `PrivAux=No` 模型的循环状态 $h_t$，在外部用线性层探测其隐含编码的对手圣水/手牌信息量。
+
+#### 路线 3（算法、系统与博弈范式革新线）：**高吞吐 GPU 引擎 × 预算校准无先验 RL × 对抗式联盟（System + Zero-Prior Game-Theoretic RL）**
+- **核心思路**：正面击穿瓶颈 5，为全实验室提供 2.5×–3.5× 吞吐倍增器，同时改造 PPO/PPG/League/先验机制，完成硬性要求的高质量 `人工动作先验 = No` 对照与长程防退化博弈体系。
+- **关键设计**：
+  1. **系统级吞吐引擎升级**（服务所有路线！）：`torch.compile` 稳定化 + 大微批饱和 5090/5080 显存 + `F.scaled_dot_product_attention` + 消除 im2col 与低效拷贝 + 审计 PPG/KL 复查的冗余前向，目标单轮提速 2.5×+（严格复核固定输入梯度、回滚与续训一致性）；
+  2. **预算校准调度与「零人工动作先验（Prior=No）」通用算法**：
+     - 彻底移除 `WAIT_BIAS_INIT=2.75`、`mana_prior_7way` 与 `full_mana_leak_kl`，改用**解耦分层策略（Binary WAIT-vs-ACT Gate + Conditional Card + Conditional Tile）**配通用退火熵正则（或按目标 KL 步长自适应调节学习率），验证纯零先验下智能体能否自主学会蓄水下大费牌（石头人/天狗/皮卡）及合理满费等先手；
+     - 同步做 `Prior=Yes（但取消/衰减 leak_kl + 加速退火 beta_tile）` 对照，量化人工动作先验在短/中/长程的真实净贡献；
+  3. **长视界价值强化 + 周期锚点镜像下降（R-NaD 风格）+ 双机 Exploiter 协同**：
+     - 提升 Critic 效用（`critic_epochs=2`、提高 `TerminalReplay` 混合比至 10–15%、探索双视角+信念感知 Critic）；
+     - 提前在 u50–u100 启用 `adaptive_decks`（拯救 `hog-cycle`/`xbow`）与适度 `sharp_frac`；
+     - 中后期用 5080 周期性针对 5090 主力冠军训练 **Best-Response Exploiter** 并通过 `--inject-exploiter` 回注主联赛，配合周期性刷新锚点的 R-NaD 风格 KL 正则（克服固定 EMA Magnet 拖慢前期学习的问题），直接压低真实可利用度。
+- **Stage 1 专属机理探针**：
+  - ① **双轴效率曲线**（帧效率 + 墙钟小时效率）与真实显存/吞吐审计；
+  - ② **零先验下高费牌（7–8 费）打出频率与圣水泄漏曲线**（检验能否自主涌现蓄水）；
+  - ③ **Classic6 `arch_gap` 敛散度**与独立 Best-Response Exploiter 实测胜率（真实可利用度）。
+
+#### 路线 4（20% 高风险高收益原创探索）：**摊销神经反事实推演（Amortized Neural Counterfactual Imagination, ANCI）**
+- **核心思路**：不调用任何模拟器、单次神经网络前向完成“先想一步再落子”——在潜空间里直接重构 EffectOracle + PhysGhost 的组合推理能力！
+- **原创机制**：
+  1. **潜空间物理演进模块（Learned Neural PhysGhost）**：一个轻量共享权重空间-实体更新模块，基于短窗推理出的运动学状态，在潜空间自监督推演 $+1\text{s}$ 与 $+2\text{s}$ 的未来实体/棋盘表示；
+  2. **Top-K 候选落点反事实复评（Amortized Neural Counterfactual Rescoring）**：
+     - 阶段一（Proposal）：32×18 细粒度头输出初步落点分布，每张合法牌选出 Top-K 候选落点（如 $K=8$，训练时混入若干探索候选防漏解）；
+     - 阶段二（Imagination）：将这 $\le 32$ 个假设性“我在此格打出该牌”的动作 token，放入共享权重反事实交叉注意力模块中，与推演出的 $+1\text{s}/+2\text{s}$ 未来实体/塔表征进行多步交互（计算量 <5% FLOPs！），输出精确的残差 logit 修正 $\Delta \ell(c, x, y)$ 与汇总后的选牌/WAIT 价值信号；
+     - 严格满足 Z2 等变与零部署模拟器调用红线。
+- **为什么高风险/高收益**：风险在于 Top-K 离散选点早期可能存在梯度噪声或选点偏差；收益在于若机理成立，网络将首次具备显式比较“电塔放左 1 格 vs 右 1 格对未来 2 秒野猪路径影响”的通用神经推演能力，有望突破纯反应式策略的天花板！
+- **Stage 1 专属机理探针**：
+  - ① **复评修正有效率**：对比 Proposal logit 与 Imagination 修正后 logit 在离线 Oracle 最佳格上的 Top-1/Top-5 命中提升；
+  - ② **清零残差探针**：推理时置零 $\Delta \ell$，测量对 `hog-cycle`/`xbow` 和法术命中的真实跌幅。
+
+---
+
+### 3. Stage -1 独立优先级预判（阅览参考文档前的锚点记录）
+
+如果完全由我独立拍板，我会按以下顺序推进：
+1. **第 0 步（系统与评测地基）**：同步 `sky-5080`，做双机多轮（含 PPG）真实吞吐摸底；立刻落地**不改变数学语义的 GPU 吞吐优化**（目标提速 2×–3×），并封存 A1 零点基线与固定基准池 + Core80 评测脚手架 + 实验级源码快照工具；
+2. **第一波并行（Stage 0 → Stage 1）**：5090 攻 **路线 1（双尺度记忆 + 32×18 细粒度几何交互 + 预算校准调度）**，5080 同步攻 **路线 3 的 `Prior=No` 纯净对照** + **路线 2 的动作条件自监督物理头**；
+3. **第二波（20% 高风险探索 + 组合集成）**：将路线 1+2+3 中经探针自证有效的组件融合，并在 5080 上开辟独立 20% 预算验证 **路线 4（ANCI 摊销神经反事实推演）**；
+4. **第三波（Stage 2 → Stage 3）**：双机过夜中程擂台赛马（Classic6 + Core80 双轴评测），胜出冠军进入 5090 多日长训 + 5080 Exploiter 攻防淬炼 + 反事实消融 + 留出集盲测终评。
+
+---
+
+*Stage -1 独立思考已正式落盘。下一步（Stage -1 第二步）：阅读 `docs/RESEARCH_IDEAS.md`，进行客观对比、批判、吸收与路线定型。*
+
+
+---
+
+## Stage -1 第二步：对照 `docs/RESEARCH_IDEAS.md` 的批判、吸收与最终研发总纲（2026-12-19 22:45）
+
+### 1. 逐项对照与批判性吸收
+
+| 主题 | `Stage -1` 独立推导 | `RESEARCH_IDEAS.md` 参考思路 | 最终采纳 / 批判 / 升级决策 |
+|---|---|---|---|
+| **长期记忆与 Z2 等变** | 提出双尺度记忆：微观短窗运动学 + 宏观 Z2 三分支循环状态 $(h^{\text{inv}}, h^{\text{L}}, h^{\text{R}})$ + 自动作回显 $a_{t-5}$ | 提出 Z2 全局+左+右拆分 LSTM/GRU/SSM、残差零初始化、跨 `collect()` 保留整局隐状态、分段 BPTT + burn-in（参考只读 `../CRRL/.../recurrent.py`） | **高度共振，双向融合升级！** ① 吸收残差零初始化（保证 u0 干净对照）与分段 BPTT 工程规范；② **坚持保留我独立发现的两个关键点**：(a) **己方 $a_{t-5}$ 动作回显**（根治 A1 反应延迟下的自动作盲区与 `stale_rejected`）；(b) **置换不变的微观运动学通道**（因为 Strict Human-S0 每拍重排实体槽 `46..87`，单靠全局 GRU 无法提取精确弹道速度，必须用空间网格短窗时序/EMA 或跨帧实体注意力捕捉弹道与部署倒计时）。 |
+| **无 Oracle 空间精度** | 诊断 16×9 粗网格瓶颈，提出 32×18 实体-瓦片直接几何交叉注意力 | 同样诊断 16×9 瓶颈，建议直接双线性 splat 到 **32×18 原生全分辨率棋盘 + Z2 对称空洞残差块（dilation 1/2/4）** | **合并对比！** 32×18 原生双线性 splat + Z2 空洞残差块极度规整、利于 `torch.compile` 加速且天然承接短窗帧差分（直接计算 `grid_t - grid_{t-1}` 即可无视实体槽重排提取全场运动学/弹道流！）；在此基础上再评估是否叠加轻量实体-瓦片精细交互。 |
+| **自监督世界模型 vs 特权信念监督** | 提出动作条件局部物理结果预测（Neural Oracle）+ 无特权下一张对手牌预测 | 提出 SPR/PBL/RSSM 潜空间自预测，并重点指出双人博弈动作解耦：**`SPR-Self` vs `SPR-Both` vs `SPR-Hybrid`**；以及显式信念升级为 **8 卡识别 + 5 分类循环位置 + 圣水分布** | **强力吸收双项精华！** ① 采纳 **`SPR-Both`（训练期条件化双方动作学纯物理，部署零对手动作）** 与 **`SPR-Self` / 动作条件物理结果预测** 的对照，这是极漂亮的通用世界模型实验；② 采纳 **5 分类循环位置**（`手牌/下一张/队2/队3/刚打出`）作为 `PrivAux=Yes` 的强基准，与 `PrivAux=No`（纯公开自监督）进行严格对照。 |
+| **去人工动作先验（`Prior=No`）** | 指出 `WAIT_BIAS_INIT=2.75`、`mana_prior_7way`、`full_mana_leak_kl`（永不衰减！）的局限，提出解耦分层门控 + 通用退火熵正则 | 建议开设独立 `Tier-0` 去先验对照臂 | **完全采纳并提前落地！** 不仅在 Stage 1/2 中设立严格 `Prior=No` 对照臂，同时在 `Prior=Yes` 臂中也测试衰减/取消 `full_mana_leak_kl` 与预算校准调度。 |
+| **多智能体收敛与博弈稳定性** | 判断固定 EMA Magnet 在前期拖慢爬坡，提出周期刷新锚点（R-NaD 风格）+ 早期启用 `adaptive_decks`/`sharp_frac` + 5080 Exploiter 攻防 | 建议中长程探索 EMAgnet / R-NaD / MMD 与自适应 PFSP | **完全一致！** Stage 1 优先攻克架构、记忆、吞吐与调度，Stage 2/3 引入 R-NaD 周期磁铁与双机 Exploiter 淬炼。 |
+| **高风险原创探索（20%）与系统吞吐** | 独立提出 **系统级 GPU 吞吐加速（2.5×–3.5× 倍增器）**、**预算校准调度** 与 **路线 4：ANCI 摊销神经反事实推演** | 未提及系统吞吐优化、未提及 A1 自动作回显、未提及 Top-K 神经反事实复评 | **保留为本实验室核心差异化优势！** 系统吞吐优化优先在 Stage 0 落地，ANCI 划拨 20% 专属预算在 Stage 1–2 独立验证。 |
+
+### 2. 一周总体研发路线与预算治理
+
+- **总原则**：严格执行四级漏斗（Stage 0 正确性/吞吐 → Stage 1 机理探针/斜率 → Stage 2 双机过夜中程擂台 → Stage 3 多日冠军长训 + 消融 + 留出集盲测），严守三集合评测（固定基准池 / 动态冠军池 / 最终独立留出集 Classic6+Core80），所有正式实验保存独立源码快照、配置、摘要与三维度纯度标签。
+- **阶段排程**：
+  1. **Phase 0（立即启动，~1–2 小时）**：
+     - 同步 `sky-5080` 代码并编译 C++ 双库，核对双机引擎与契约哈希一致；
+     - 双机实测 A1 严格协议多轮（10 轮含第 8 轮 PPG）稳态吞吐与显存（`apex_10m` / `apex_6m`）；
+     - 同步启用 Codex（`gpt-6.3-astra`, `high`）并行落地：① 实验级源码快照与独立跨池评测（Classic6 + Core80 + 兼容有状态 Actor）；② GPU 训练吞吐加速与数值/回滚/续训验收；
+     - 跑出并封存 **A1 零点无记忆基线（Zero-Point Baseline，`apex_10m` A1 300 轮）** 建立固定基准池。
+  2. **Phase 1（Stage 0 → Stage 1 机理快筛，Day 1–2）**：
+     - **Track 1（空间+微观运动学+自动作回显）**：32×18 原生高分辨率棋盘（Z2 空洞残差）+ 己方 $a_{t-5}$ 动作回显 + 短窗帧流/运动学差分 + 预算校准调度；
+     - **Track 2（Z2 长程循环记忆 + 信念/世界模型对照）**：在 Track 1 上接入严格 Z2 等变三分支 GRU/LSTM（分段 BPTT + 跨 collect 隐状态 + 零初始化残差），严格对照 `PrivAux=Yes (5-way cycle + elixir + 8-card)` vs `PrivAux=No (纯公开 SPR-Self / SPR-Both + 下一张对手牌预测)`；
+     - **Track 3（纯净零动作先验对照，`Prior=No`）**：在主力架构上彻底移除 `WAIT_BIAS_INIT` / `mana_prior_7way` / `full_mana_leak_kl`，验证纯零先验的探索、蓄水与中程上限；
+     - **Track 4（20% 高风险原创探索：ANCI 摊销神经反事实推演）**：潜空间未来演进 + Top-K 候选落点反事实交叉注意复评，按专属机理探针评判。
+  3. **Phase 2（Stage 2 双机过夜中程擂台，Day 3–4）**：
+     - 将通过机理探针的 2–3 条最强候选（含至少一条 `Prior=No` 与一条 `PrivAux=No` 或混合最优）推至 800–1,200 轮中程（Classic6 + Core80 双轴评测，检验后半段斜率、记忆清零跌幅、`hog-cycle`/`xbow` 恢复度与跨卡组泛化）。
+  4. **Phase 3（Stage 3 多日长训 + Exploiter 淬炼 + 反事实消融 + 留出集终评，Day 5–7）**：
+     - 5090 集中算力长训最强冠军候选（2,500–5,000+ 轮，启用 R-NaD 周期锚点与自适应卡池/Core80 混合训练）；
+     - 5080 并行执行反事实消融（逐一砍掉核心组件核实真实 Elo 贡献）与 Best-Response Exploiter 攻防回注；
+     - 最终冻结全部候选后，启用从未触碰的独立留出集（Classic6 + Core80）盲测定级并出具完整研究报告。
+
+
+---
+
+## Codex（GPT-6.3 Astra）首轮只读审计与分歧裁决（2026-12-19 22:50）
+
+### 1. Codex 纠偏的 5 项关键事实/数学边界（全部采纳并更正）
+1. **Exp1 的 `a3_human_s0` 实为 D25（`reaction_delay=0, strict_human_obs=false`），并非正式 A1**：不能把 Exp1 的 1070 Elo 当作 A1 零点基线，也不能直接将 Exp1 的 `hog-cycle`/`xbow` 弱势归因于 A1 反应延迟；必须独立训练并封存正式 A1 Zero-Point 基线。
+2. **吞吐优化现实上限（反驳我 Stage -1 的 2.5×–3.5× 乐观预估）**：基于 Exp1 全 300 轮均值（38.01s = Rollout 9.56s + Target 0.82s + PPO 18.02s + Critic 6.82s + 摊销 PPG 2.74s），结合 `data/phase4/acceptance.md` 真机反例（扩大微批 768/1024 反而慢 8.5%，全图 `torch.compile` 相对 L2 误差 1.64e-3 超 1e-4 门槛），Level 1 无损提速合理预期为 **1.10×–1.30×**，Level 1+2 为 **1.25×–1.60×**。同时**新 32×18 网络绝不能复用 `primitives.py` 的显式 `F.unfold` im2col**（96 通道单次 unfold 即占 729 MiB！），须使用原生卷积。
+3. **A1 状态重置与循环评测的两大隐蔽陷阱**：
+   - **不能用 Actor 收到的 `packed[...,177]==0` 判断重置**（首拍空帧与次拍真实 tick 0 公包的 tick 均为 0），必须由环境生命周期层显式传递 `reset_before`；
+   - **`evaluation.py` L347–353 池化评测默认跳过强制 WAIT 席位（跳过 >50% 拍数）**，对有状态循环 Actor 必须改为所有存活席位均更新状态、仅对可行动席位采样。
+4. **SPR 因果对齐与纯度标注**：
+   - 因为 $X_k = P(S_{k-1})$，故 $X_{k+1}=P(S_k)$ 在 $A_k$ 执行前，因果上 $X_{k+1} \perp A_k \mid S_k$；D20 命令最早于 $k+2$ 见预留、$k+6$（$t+25$）首次执行，故 SPR 预测步长定为 **`h ∈ {2, 6, 12, 20}`**；
+   - **`SPR-Both` 使用了对手同拍提交意图，不可标为纯公开 `PrivAux=No`**——后续所有实验表统一升级为 **三维度纯度 + 透明补充列 `OppActionCond`**（严格三维口径下 `SPR-Both` 保守记作 `PrivAux=Yes (opp-action-cond)`）；同时 `PrivAux=No` 的空间目标必须严格从延迟公开包 `packed` 而非 `critic_packed` 构造。
+5. **5 分类循环标签修正**：队列第 4 位在开局未出牌时即存在，不能命名为“刚打出”，统一严格定义为 `{HAND, Q1, Q2, Q3, Q4}`（异常/未出现牌加 mask）。
+
+### 2. Neon × Codex 共识推进节拍
+- **Wave 1（立刻派发 Codex 落地）**：① 实验级源码快照与双机摘要校验；② 独立跨池评测（`EvalSpec` 支持 Classic6 / Core80 与独立留出集种子隔离 + `stale_rejected` 细粒度诊断）；③ 预算校准调度参数化 + 纯净 `Prior=No`（去 `WAIT_BIAS_INIT` / `mana_prior_7way` / `full_mana_leak_kl`）开关；④ 保留全部既有测试与 14 项 A1 门禁 100% 绿灯。
+- **Wave 2（随后派发 Codex 落地）**：统一模型工厂 + `crrlv2_research_policy_v4` 权重格式 + 显式状态接口（`step` / `record_action` / `forward_sequence`）+ 渐进消融架构家族：`A0(Apex)` → `A1(+ActionEcho)` → `A2(+32×18原生网格与Z2空洞残差)` → `A3(+双尺度空间EMA差分运动学)` → `A4(+严格Z2三分支GRU与chunk=16分段BPTT)` + 18 项新架构专属协议门禁测试。
+- **Wave 3**：世界模型模块（`PrivAux=No: SPR-Self` vs `SPR-Both` vs `PrivAux=Yes: Deck+5-way Cycle+Elixir`）+ Level 1/2 吞吐优化 + 20% 探索线 **ANCI 摊销神经反事实推演**。
+
+### 3. 双机 A1 10M 稳态校准（实测中）
+- **本机 RTX 5090 (`cal_a1_10m_5090`, 10 轮含 u8 PPG，已完成)**：
+  - 稳态普通轮 **34.95s**（rollout 9.15s, target 0.81s, PPO 18.09s, Critic 6.84s，2,814 有效学习席/s）；
+  - 第 8 轮 PPG **57.36s**（PPG 22.31s，1,714 有效学习席/s）；
+  - **8 轮有效稳态均值 = 37.75 s/轮（2,604.1 有效学习席/s），峰值保留显存 = 10.30 GiB**，0 faults，0 rollbacks；
+  - `stale_rejected` 双席计数每轮达 **460–894 次**（u1–u10 均值 642 次/轮）。
+- **本机 RTX 5090 (`cal_a1_6m_5090`) 与副机 RTX 5080 (`cal_a1_10m_5080`)**：正在运行中，完成后补录。
+
+
+---
+
+## Phase 0：双机 2×2 稳态吞吐校准表、Wave 1 验收与首批正式实验启动（2026-12-19 23:08）
+
+### 1. 双机 A1 严苛协议稳态吞吐矩阵（10 轮含 u8 PPG，0 faults / 0 rollbacks）
+
+| 机器 | 模型 | 非 PPG 稳态 | PPG 轮 (u8) | 8 轮有效均值 | 有效学习席/s | 峰值保留显存 | 均值双席 `stale` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `sky-5090` (RTX 5090 32G) | `apex_10m` | 34.95 s | 57.36 s | **37.75 s** | **2,604.1** | 10.30 GiB | 642 |
+| `sky-5090` (RTX 5090 32G) | `apex_6m` | 29.43 s | 46.95 s | **31.62 s** | **3,108.9** | 9.15 GiB | 462 |
+| `sky-5080` (RTX 5080 16G) | `apex_10m` | 59.65 s | 98.44 s | **64.50 s** | **1,524.1** | 10.30 GiB | 642 |
+| `sky-5080` (RTX 5080 16G) | `apex_6m` | 48.54 s | 77.26 s | **52.13 s** | **1,885.8** | 9.15 GiB | 462 |
+
+**关键洞察**：`apex_6m` 仅比 `apex_10m` 快 19.5%（因 Critic 与 Rollout 占比固定）；`5080` 约等于 `5090` 的 **58.5%** 吞吐，双机合计 **1.585× RTX 5090**。后续 Stage 1/2 架构研发直接以 ~10M 规模为主最划算。
+
+### 2. Wave 1 基础设施验收（来源：Codex `gpt-6.3-astra` high）
+- 落地：实验级源码快照 (`snapshot.py`)、跨池 Classic6/Core80 `EvalSpec` 与独立 CLI (`eval_suite.py`, `scripts/eval_pool.py`, 保护留出集种子 `97301/98301`)、预算校准调度参数化、纯净 `Prior=No` 开关（零 `wait_bias` + 禁用 `mana_prior_7way` & `full_mana_leak_kl` + 可选通用门/选项熵）。
+- 验收：81 项单测全绿、`scripts/run.sh verify` 误差 0、默认 PPO 18 张量逐位等价、冻结 4 文件零改动。
+- 双机核验源码摘要一致：`d35f32b41984534b495722597a4cd8fdb64531fa92e503e9f469e010ef35a526`。
+
+### 3. 首批正式实验启动与事前预测（均自动落盘 `provenance/` 源码快照）
+
+| 实验 ID | 机器 | 配置 / 规模 | 三维度纯度 (`Prior / PrivStateAux / PrivCritic`) + `OppActionCond` | 事前预测（预期机理与曲线） |
+|---|---|---|---|---|
+| `exp_p0_a0_zero_10m` | `sky-5080` | `apex_10m`, Classic6, 300 轮 (u25 断点), 正式 A1 零点基线 | `Yes / Yes / Yes` + `OppAct=No` | 建立固定基准池锚点。预测 u300 时 `r_stale` 仍高（~5%–15%），`hog-cycle`/`xbow` 明显弱于推进卡组，`ppg_elixir` 接近 ~2.5，Elo 曲线中后期震荡。 |
+| `exp_p0_a0_prior_no_10m` | `sky-5090` | `apex_10m`, Classic6, 先跑 50 轮机理探针再续至 300 轮（仅关闭先验，单变量控制） | **`No` / Yes / Yes** + `OppAct=No` | **预测**：前 15–30 轮因 `wait_bias=0` 初始出牌率飙升（~80%），7–8 费大牌难以攒水打出；若纯零和终端梯度有效，u30–u50 内应观察到 `play_rate` 自主回落、`h_gate` 收敛且不发散，进而续跑至 u300 与 `zero_10m` 严格对比。 |
+
+
+### 4. `exp_p0_a0_prior_no_10m`（`Prior=No`）u50 机理探针实测与事前预测复盘（2026-12-19 23:41）
+- **实测曲线（5090，0 faults / 0 rollbacks，峰值保留显存 10.30 GiB）**：
+  - `u1 → u25`：`play_rate` 维持 0.60–0.66 高位，`5–6 费`牌出手一度跌至 `2 次/轮`、`7+ 费`跌至 `1 次/轮`，且因无自动作回显叠加高频出牌，`stale_rejected` 高达 3,688–4,243 次/轮；
+  - `u32 → u50`（**相变涌现！**）：纯靠终局 ±1 零和胜负，策略在 u32 起自主学会等待与蓄水——`play_rate` 从 `0.609` 一路回落至 **`0.233`**，`h_gate: 0.950 → 0.401`，`h_opt: 0.998 → 0.296`，`5–6 费`牌出手从 `2` 回升至 **`279–336 次/轮`**，`7+ 费`从 `1` 回升至 **`39 次/轮`**，`ev_a = 0.753`、`ev_c = 0.952`，对 u0 胜率达 **67.0%**！
+- **偏差复盘**：事前预测完全命中！纯零先验（`Prior=No`）在 A1 严苛协议下不会崩溃，仅比 `Prior=Yes`（5080 u31 时 `play=0.066, 5_6=383, 7p=118`）慢约 25–35 轮完成蓄水起步。后续可继续 `--resume` 推至 u300，完成与 `exp_p0_a0_zero_10m` 的严谨单变量对照。
+
+
+---
+
+## Wave 2 新架构平台 5090 真机验收与 Stage 0 满尺寸实测（2026-12-19 23:54）
+
+- **来源**：Codex（`gpt-6.3-astra`, `xhigh + fast`, Turn #3–#4），源码摘要 `3038d91fa6de5cbb2a7abc1a3572a5395bd34498d8c7e164db2527d142fa3506`，冻结文件零改动。
+- **验收全绿**：
+  - 48 项新架构专属门禁（覆盖全部 18 类断言，含跨 `collect()`、new-games 断点双分支续训、强制 WAIT 三路状态一致、BPTT 序列/单步一致、多权重防污染、`v4` 白名单与跨池 Classic6/Core80 `eval_suite`）**48 passed (148.32s)**；
+  - 既有 75 项回归（14 冻结 A1 门禁 + 6 Wave 1 + 33 training + 5 checkpoint + 13 autoelo + 4 evaluation）**75 passed (286.42s)**；
+  - `scripts/run.sh verify` 误差 0；四档 × 双精度 GPU 多拍 `exact_z2=True` 逐位通过。
+- **Stage 0 满尺寸实测（RTX 5090, `E=128, T=128`, 98,304 席/轮, `seq_len=16, actor_micro=192, compile=false`）**：
+
+| Profile | 公开参数 | Rollout | PPO (8 步) | PPG (8 步) | Critic (16 步) | 非 PPG 估算 | 8 轮均值估算 | 峰值保留显存 | 故障/回滚 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `apex_10m_echo` | 9.58M | 9.43 s | 22.13 s | 26.99 s | 6.82 s | 39.75 s | **43.12 s** | **8.70 GiB** | 0 / 0 |
+| `rs_10m_grid32` | 9.34M | — | — | — | — | — | — | — | — |
+| `rs_10m_ema` | 9.35M | — | — | — | — | — | — | — | — |
+| `rs_10m_full` | 10.69M | **7.72 s** | 31.82 s | 38.24 s | 6.83 s | 47.72 s | **52.50 s** | **10.20 GiB** | 0 / 0 |
+
+- **核心性能诊断**：`rs_10m_full` 原生 32×18 `F.conv2d`（零 im2col）令 Rollout 反超原版 Apex（7.72s vs 9.15s）且满尺寸 PPG 峰值显存仅 **10.20 GiB**（5090 空余 >22 GiB，5080 余量 5.8 GiB）；但 **82.7% 墙钟耗时（43.4s/轮）全卡在 `actor_micro=192` 的 Eager 反向与复查（PPG 轮高达 2,560 次微小微批调度）**！立即启动深度性能剖析与系统加速，为后续整周期研发吃满复利。
+
+
+---
+
+## Turn A：深度性能剖析与复合复利系统优化验收（2026-12-20 00:42）
+
+- **来源**：Codex（`gpt-6.3-astra`, `xhigh + fast`, Turn #5），源码摘要 `c1f0994f9b157f64698b7718388262ea9ed7d89b76e2bdc2b1c58f22f8b8c39a`，冻结文件零改动。
+- **核心 Profiler 发现**：原始 `rs_10m_full` 在 RTX 5090 上 PPO/PPG 阶段 GPU 忙时仅 **57.7%**（192 帧微批多达 5,976 次 CUDA 活动，严重受 kernel 发射开销限制）；Critic 则因高级索引反向（14.45ms/步）与数据搬运受限。
+- **落地组合优化（全部默认关闭开关控制，向后兼容）**：
+  1. `cuda_graphs = true`（`training/graphs.py`：微批前向+损失+反向及无梯度打分图重放，学习率/优化器/KL/回滚留在图外）；
+  2. `fast_data = true`（Target 双向搬运从 3.90 GB 压缩至 **65 MB，60×**；PPG 轮从 4.04 GB 压缩至 433 MB）；
+  3. `fast_embedding = true`（`F.embedding` 替代索引查表，Critic 单步 1.368× 提速，前向误差 0.0、梯度误差 `4.8e-9`）；
+  4. `prepack = true` + `value_micro = 256`（130 拍 Critic 估值批处理，输出逐位一致）；
+  5. 5090 最优微批 `256/256`（峰值 12.68 GiB），5080 16G 候选微批 `192/256`（5090 实测峰值 11.21 GiB，待 5080 实机复核）。
+- **满尺寸 8 轮实测对照（RTX 5090, `rs_10m_full`, Classic6, A1, 98,304 席/轮, u8 含完整 PPG）**：
+
+| 指标 | 原始 Wave 2 | 高速模式 (`256/256`) | 提速 / 精度 |
+|---|---:|---:|---:|
+| 非 PPG 稳态 (u2–7) | 47.03 s | **24.30 s** | **1.94×** |
+| PPG 轮 (u8) | 87.43 s | **41.17 s** | **2.12×** |
+| **8 轮有效均值** | **51.19 s** | **26.13 s** | **1.959× (3,762 有效席/s)** |
+| GPU 忙时 (PPO / PPG) | 57.8% / 57.5% | **99.95% / 99.96%** | 算力彻底跑满 |
+| 峰值保留显存 | 10.21 GiB | **12.68 GiB** | +2.47 GiB |
+| 前向误差 (policy/value) | — | **0.0 / 0.0** | 逐位精确 |
+| 梯度相对 L2 (PPO/PPG/Critic) | — | **2.93e-5 / 2.47e-5 / 3.24e-6** | 全远优于 1e-4 门槛 |
+| 全量回归与验证 | — | **139 passed** + `verify` `diff_bits=0` | 双分支续训 SHA-256 逐位一致 |
+
+- **5090 单卡并发度实测裁决**：单臂独占（3,104 席/s，含高密 PPG）> 双臂并行聚合（2,927 席/s，0.943×），因高速模式已将 GPU 忙时填满至 99.95%。**决策：5090 与 5080 均采用单卡单臂独占排程。**
+- **战略收益**：单卡 5090 现日产 **3.25 亿有效学习席（~3,300 轮/天）**，300 轮 Stage 1 仅需 **2.18 小时**，1,000 轮过夜 Stage 2 仅需 **7.25 小时**！
+
+
+---
+
+## Stage 1 首批架构实验启动与事前预测（2026-12-20 00:45）
+
+| 实验 ID | 机器 | 架构 / 规模 | 纯度 (`Prior / PrivStateAux / PrivCritic` + `OppAct`) | 事前预测（预期机理） |
+|---|---|---|---|---|
+| `exp_s1_a4_rs_full_10m` | `sky-5090` | `rs_10m_full` (10.69M, 高速 256/256, 同基线调度/seed 642, 先跑 50 轮验长稳态再续至 300 轮) | `Yes / Yes (legacy PPG) / Yes` + `OppAct=No` | ① 自动作回显唤醒后 `stale_rejected` 较 `A0_zero`（~435–640/轮）显著下降（预测降幅 >40–60%）；② 32×18 原生网格 + 双尺度 EMA 改善高操作卡组与 `aux_spatial`；③ Z2 三分支 GRU 令 `ppg_elixir` 明显跌破单帧 ~2.53 平台；④ 50 轮（含 6 次 PPG）保持 0 回滚、显存稳态 ≤ 13.5 GiB。 |
+
+
+### Stage 1 探针：`exp_s1_a4_rs_full_10m` u50 体检（2026-12-20 01:06）
+- **运行表现**：50 轮总计仅 **22 分 05 秒**（稳态非 PPG **24.5s**、PPG **40.8s**），峰值保留显存 **13.91 GiB**，**0 faults / 0 nonfinite / 0 rollbacks**。
+- **策略与机制信号（u50）**：
+  - `ev_a = 0.815`、`ev_c = 0.942`、`normal_score` 对 u0 达 **71.8%**、`arch_gap = 0.634`（明显优于 `Prior=No@50` 的 `0.889`）；
+  - 零初始化残差唤醒核验：受 AdamW 梯度归一化保护，无鞍点卡死——`gru/planner` 范数升至 `0.334`、`echo/decision` 升至 `0.148`、`gru/inv/x` 相对权重变化达 **8.89%**（超过 `grid32/d1/conv` 的 3.60%）；
+  - u48 仅经历 6 次低 LR warmup 期的 `legacy` PPG（`elixir` 权重仅 0.04），因此 `ppg_elixir` 仍为 `2.783`；待后续续训至 u300 及启用 Wave 3 的 `belief_v2` / `spr_self` 后检验真实记牌算费跃升。
+
+
+---
+
+## Wave 3 世界模型、升级信念与机理探针 5090 真机验收（2026-12-20 01:23）
+
+- **来源**：Codex（`gpt-6.3-astra`, `xhigh + fast`, Turn #6–#7），冻结文件零改动。
+- **全量验收**：**165 / 165 passed**（Wave 3 32 项 + Wave 2 48 项 + 高速 10 项 + 核心/冻结 75 项）+ `verify` `diff_bits=0` + `hybrid` 双分支续训 SHA-256 逐位一致 + 四模式零部署辅助参数泄露。
+- **四模式满尺寸基准（5090, `rs_10m_full`, 高速 `192/256`, `ppg_every=2` 测试）**：
+
+| 模式 | `PrivStateAux` | `OppAct` | 非 PPG (u1) | PPG (u2) | 峰值保留显存 | 故障/回滚 |
+|---|---|---|---:|---:|---:|---|
+| `spr_self` | **No** | **No** | 22.48 s | 43.00 s | 11.34 GiB | 0 / 0 |
+| `spr_both` | No | **Yes** | 22.48 s | 43.04 s | 11.33 GiB | 0 / 0 |
+| `belief_v2` | Yes | No | 22.47 s | 42.62 s | 11.20 GiB | 0 / 0 |
+| `hybrid` | Yes | No | 22.47 s | 43.54 s | **11.54 GiB** | 0 / 0 |
+
+- **首个真实 u50 机理探针发现（`exp_s1_a4_rs_full_10m@50` vs `exp_p0_a0_prior_no_10m@50`）**：
+  1. **清晰的功能自发分化**：清零宏观 GRU 主要影响 `WAIT` 概率（Core80 `1.054 pp`）与选牌 JS（`5.00e-4`）；清零微观空间 EMA 主要影响条件落点 JS（**`8.85e-4`**，超越 GRU），对 `WAIT` 几乎无扰动（`0.026 pp`）；周期清零对照在 Classic6 和 Core80 均测得正常版 9–7 领先（56.25%）。
+  2. **Core80 跨卡组隐状态信念涌现（重大正向信号！）**：仅在 Classic6 训 50 轮后，在完全未见的 Core80 开局上线性探针测得 **`Full GRU` 的 8 卡 Recall@8 达 37.41%（`Apex Planner` 8.80% 的 4.25 倍，`Full Planner` 17.50% 的 2.14 倍）、Hand AP 达 28.49%（Apex 的 3.27 倍）**！但圣水估计 NLL 尚逊于公开时间基线（4.11 vs 2.58），待 `belief_v2`/`spr_self` 中程验证。
+  3. **关键警示（Offline EffectOracle 探针）**：`rs_10m_full@50` 在 Core80 法术落点上与离线 Oracle 相关度为负（Spearman **-0.153**，Top-1 仅 2.07%），原因在于 u50 仅用无动作条件的 `legacy` 16×9 占位辅助且落点头仍是浅点积；这直接凸显了 **Wave 3（动作条件 `SPR-Self` + 公开局部可见生命变化）** 与 **Wave 4（20% 原创探索 `ANCI` 摊销神经反事实推演）** 的高研究价值！
+
+
+### Stage 1 探针启动：`exp_s1_w3_spr_self_10m`（纯公开自监督世界模型，2026-12-20 01:24）
+- **配置与纯度**：`rs_10m_full`, 高速 `192/256`, `aux_mode = spr_self`, `actor_value_distill = false`, Classic6, seed 642；纯度 **`Prior=Yes / PrivStateAux=No / PrivCritic=Yes` + `OppAct=No`（且零 Actor 价值蒸馏）**；先跑 50 轮机理探针再续至 300 轮。
+- **事前预测**：① 潜空间 SPR 余弦损失与公开未来占格/可见血量变化损失应稳定下降且无表征塌缩；② 与同 u50 的 `legacy` `rs_10m_full@50` 相比，在 Offline EffectOracle 探针上的法术/建筑落点相关度应明显改善（扭转 -0.153 负相关），且 Core80 线性信念探针在完全无特权辅助标签下应维持较高的 GRU 牌组解码率。
+
+
+### Stage 1 探针：`exp_s1_w3_spr_self_10m`（纯公开 `SPR-Self`）u50 突破性实测（2026-12-20 01:48）
+- **运行表现**：50 轮 22 分 42 秒（稳态非 PPG **25.0–25.7s**、PPG **42.6s**，峰值 **12.67 GiB**，**0 故障 / 0 回滚**）。
+- **与同 u50、同骨架 `legacy` PPG (`exp_s1_a4_rs_full_10m`) 关键指标对照**：
+  - `spr` 潜空间前向余弦损失单调下降：`1.929 → 1.516 → 1.320 → 1.148 → 1.073 → 1.008`；纯公开占格 `pub_spatial` 降至 **`0.410`**（远优于 legacy u48 的 `0.629`）；
+  - 策略收敛速度全面领先：`normal_score` 对 u0 达 **`81.2%`**（vs legacy `71.8%`，**+9.4 pp**），`h_opt = 0.404`（vs `0.513`），`h_chosen = 0.889`（vs `0.935`），`arch_gap = 0.607`（vs `0.634`）；
+  - **严格科学留注**：与 legacy 相比同时关闭了 `actor_value_distill=False`（去除了 PPO 中 `.08*value` 梯度对策略梯度的淹没效应，可见 `k3_max` 落点步长增至 `0.0114` vs `0.0038`），因此需通过同为 `actor_value_distill=False` 的 `belief_v2` 对照臂把“去价值蒸馏”与“SPR-Self 自监督”的贡献拆开归因！
+- 真实 GPU 机理探针（Offline Oracle + Core80 线性信念）正由 Codex 在 Wave 4 验收中同步跑出。
+
+
+---
+
+## Wave 4（ANCI 原创架构 + R-NaD + A1 Exploiter）5090 真机验收与 `SPR-Self@u50` 探针复核（2026-12-20 02:06）
+
+- **来源**：Codex（`gpt-6.3-astra`, `xhigh + fast`, Turn #8–#9），冻结文件零改动。
+- **全量验收**：**203 / 203 passed**（Wave 4 28 项 + Wave 3/2/高速/冻结 A1 与核心回归 175 项）+ `verify` `diff_bits=0` + ANCI+R-NaD 双分支续训 SHA-256 逐位一致；ANCI 强制历史规范化后完全对称平局、正常与镜像误差均为 **0.0**。
+- **ANCI 满尺寸基准（5090, `E=128, T=128`, 高速 `192/256`, `ppg_every=2`, 11.31M 公开参数）**：
+
+| 模型 | 非 PPG (u1) | PPG (u2) | 两轮均速 | 峰值保留显存 | 故障/回滚 |
+|---|---:|---:|---:|---:|---|
+| `anci_10m_full` | 25.14 s | 48.64 s | 2,665 席/s | **11.52 GiB** | 0 / 0 |
+| `anci_10m_spr_self` | 25.08 s | 49.09 s | 2,651 席/s | **11.69 GiB** | 0 / 0 |
+
+- **`SPR-Self@u50` vs `Legacy Full@u50` 机理探针（含同轨迹固定双模型复核）**：
+  1. **Offline EffectOracle 法术相关度显著改善**：Classic6 Spearman `-0.232 → -0.176`（**+0.0566**, `p=0.031`），Core80 `-0.153 → -0.102`（**+0.0506**, `p=0.016`）；同轨迹固定复核双池同向为正（Classic6 `+0.053/+0.060`，Core80 `+0.038/+0.023`）。但两池绝对值仍为负，证明浅点积落点头仍是物理精度瓶颈——**直接验证了投入 20% 预算攻关 `ANCI` 的必要性！**
+  2. **反向发现（GRU 显式卡组解码分化）**：Core80 线性探针下，无私有标签的 `SPR-Self@u50` GRU 8 卡 Recall@8 为 **26.98%**，低于有私有手牌监督的 `Legacy@u50`（**37.41%**；同轨迹复核 `29.57% vs 37.41%`），但在 20s 回手准确率上 `SPR-Self` 略优（81.2% vs 78.2%）。由此导出清晰假设：**`Hybrid`（`belief_v2` + `SPR-Self`）与 `ANCI + SPR-Self / Hybrid` 有望同时兼具高卡组解码与强物理落点！**
+  3. **动作先验留注**：u50 `SPR-Self` 的 `r_stale` 为 8.98%（Classic6）/ 8.18%（Core80），高于 Legacy（6.08% / 6.84%），因策略分布更集中导致连续意图略增，待 u300 观察回显权重充分成熟后的稳态表现。
+
+### Stage 1 原创探索启动：`exp_s1_w4_anci_spr_10m`（20% 探索份额，2026-12-20 02:08）
+- **配置与纯度**：`anci_10m_full` (11.31M), 高速 `192/256`, `aux_mode = spr_self`, `actor_value_distill = false`, Classic6, seed 642；纯度 **`Prior=Yes / PrivStateAux=No / PrivCritic=Yes` + `OppAct=No`（且零 Actor 价值蒸馏）**；先跑 50 轮机理探针再续至 300 轮。
+- **事前预测**：① 相比同条件 `rs_10m_spr_self@u50`（法术 Spearman `-0.176 / -0.102`），Top-12 候选 × 48 实体连续几何交叉注意力复评应在 u50–u300 更快将法术与建筑 Offline EffectOracle 相关度推向显著正值；② `anci_residual` 残差清零探针应呈现正向 Oracle Top-5 与胜率增益；③ 50 轮稳态显存 ≤ 13.5 GiB、0 回滚。
+
+
+---
+
+## Wave 5（状态模型 CUDA-Graph 评测加速 + 信用分配/Critic-Ghost 消融旋钮 + Arena 聚合器）5090 验收与 `ANCI-SPR@u50` 机理深度复盘（2026-12-20 03:54）
+
+- **来源**：Codex（`gpt-6.3-astra`, `xhigh + fast`, Turn #10–#11），冻结文件 **145/145 SHA-256 逐位一致**，零 Git 提交。
+- **全量真机验收**：**388 / 388 passed**（含 45 项 Wave 5 专测 + 1 项配对 Oracle 回归 + 全仓回归）+ `bash scripts/run.sh verify` **`diff_bits = 0`** + CUDA 参考误差 `0.0` + 确定性双分支续训 SHA-256 逐位一致 + KL/NaN/Inf 回滚全部通过。
+- **C++ 引擎轻量扩展**：放开 Privileged V4（无 Oracle）的 Critic Ghost 视野至精确 `0..120` 拍（原 `0/20/60/80/120` 750 步逐位一致，`sim/abi.txt` 未改动，strict public V4 强制 `H=0`）；**备忘：同步 `sky-5080` 时须同步重编 C++ 双库**。
+
+### 1. `play_pooled` 状态模型 CUDA-Graph 评测加速（RTX 5090, BF16 compensated, 16 对 × 2 池 = 192 局）
+- **合并墙钟**：`232.77s → 152.06s`（**1.531× 提速**，其中 Echo×Full/ANCI 达 **1.63×–1.66×**，GPU forwards/s `93.41 → 142.99`），峰值显存仅 `0.758 GiB`。
+- **逐动作数值等价性**：**0 / 244,252 动作差异，192 / 192 对局记录逐位一致**。已设为默认开启，长期吃复利。
+
+### 2. `exp_s1_w4_anci_spr_10m@u50` 实测与事前预测复盘（重大机理发现！）
+- **训练指标（50 轮，25m 35s，0 故障 / 0 回滚，峰值保留显存 `15.69 GiB`）**：
+  - 相对同种子、同 `SPR-Self` 损失的 `rs_10m_full@u50`，u48 物理世界模型指标**全线单调占优**：`spr` **`0.9515`** vs `1.0081`，`pub_spatial` **`0.3507`** vs `0.4097`（**-14.4%**），`visible_hp_delta` **`0.0938`** vs `0.1052`（**-10.8%**），PPG 策略漂移 `kd` **`0.0003`** vs `0.0009`，`arch_gap = 0.600`（三臂最低），`normal_score = 76.53%`。
+  - **5080 显存发现**：50 轮长程峰值保留显存 `15.69 GiB`（超过 2 轮短测 `11.69 GiB`），故 `anci_10m_*` 固定部署于 5090（32 GiB），5080（16 GiB）主跑 `rs_10m_*` / `apex_10m_*`。
+- **同轨迹配对 Offline EffectOracle 法术落点探针（相同延迟观测与提交历史，含强制 WAIT）**：
+
+| 卡池 | 手牌样本数 | Legacy RS Full | RS Full + SPR-Self | **ANCI + SPR-Self** | Δ vs Legacy | 95% 配对 Bootstrap CI |
+|---|---:|---:|---:|---:|---:|---|
+| Classic6 | 1,373 | −0.24145 | −0.19752 | **+0.04993** | **+0.29138** | `[+0.24987, +0.33058]` |
+| Core80（零样本） | 1,335 | −0.15882 | −0.14808 | **+0.07770** | **+0.23652** | `[+0.20564, +0.26449]` |
+
+- **事前预测 vs 实际偏差的硬核机理拆解（`anci_residual` 探针立大功！）**：
+  - **预测① 命中**：法术落点 Offline EffectOracle 相关度在仅 u50 就从强烈负相关直接反转为双池显著正相关（Classic6 `+0.050`、Core80 `+0.078`）！
+  - **预测② 出现关键机制偏差**：关闭 Top-12 反事实残差头后，`Full − Proposal` 法术 Spearman 差值仅 `+5.2e-6 / +7.1e-6`，残差 L2 范数 `1.86 / 1.80`、落点 argmax 翻转率 `0.95% / 0.85%`、选牌翻转率 `0%`（但 Core80 Full vs Proposal 对抗胜率已达 `56.25%`）。这说明 u50 的 **`+0.24 ~ +0.29` 法术物理精度跃升几乎全部来自“2 步共享权重潜实体演化器 (`anci_entity_evolver`) 连接 `SPR-Self` 后对主干实体/棋盘表征的重塑”**，而零初始化的直接 Top-K 残差头在 u50 才刚苏醒（需观察 u300 成熟后的真实贡献）！
+  - **反向规律确认（短程 BPTT 记忆瓶颈）**：Core80 隐状态线性探针下，无特权标签的 `ANCI-SPR@u50` 8 卡 Recall@8 为 **21.25%**（Hand AP 22.97%，Elixir MAE 1.654），低于 `SPR-Self@u50`（26.98%）与 `Legacy@u50`（37.41%）。根因在于对手 4 张牌循环周期长达 15–35 秒（30–70 决策步），而 `chunk_len = 16` BPTT 仅覆盖 4–8 秒且稠密 GRU 逐拍覆写旧记忆。
+- **u50 真实快照 Arena 联调（312 局非缓存图加速对局，仅供参考趋势，绝不作淘汰依据）**：
+  - Classic6 Elo：`ANCI-SPR` **1080.3** (66.7%) > `SPR-Self` 1019.6 (54.2%) > `RS Full` 960.1 (41.7%) > `Apex Prior-No` 940.0 (37.5%)；
+  - Core80 零样本 Elo：`SPR-Self` **1062.0** (62.5%) > `ANCI-SPR` 1031.4 (56.3%) = `RS Full` 1031.4 (56.3%) > `Apex Prior-No` 875.3 (25.0%)；`ANCI-SPR` 与 `SPR-Self` 直接交手在双池均打成 **8–8 平手**。
+
+### 3. 通宵 Stage-1（u300）主力队列启动与 Wave 6 原创架构派发（2026-12-20 03:54）
+- **`sky-5090` 通宵顺序队列已启动**（Wrapper PID `2021881`，已验证 `exp_s1_a4_rs_full_10m` 在 u50 无缝 `--resume`，GPU 100%，11.45 GiB）：
+  1. `exp_s1_a4_rs_full_10m`（u50 → u300，约 1h49m）
+  2. `exp_s1_w3_spr_self_10m`（u50 → u300，约 1h51m）
+  3. `exp_s1_w4_anci_spr_10m`（u50 → u300，约 2h05m）
+- **Wave 6 原创构想派发至 `codex-xhigh`（严格纯 CPU 实现+单测，零 5090 显存争用；利用重置前剩余 13% `xhigh + fast` 额度）**：
+  - **来源**：Neon 第一性原理诊断（针对上述 25 秒牌序循环 vs 16 步 BPTT 瓶颈）。
+  - **方案**：通用、零领域 Hack、严格 Strict Human-S0 且 Z2 镜像等变的**多时间尺度门控 DeltaNet 联想矩阵记忆**（`models/associative_memory.py`，8 头 = 4 组左右镜像配对 × 32×32 FP32 状态，半衰期初始化覆盖 ~4s / 15s / 45s / 180s，单位化实体键 + 自稳定 Delta Rule 更新 + 零初始化读出门控），注册新架构 `rs_10m_mem` 与 `anci_10m_mem` 并补齐 `mem` 清零探针与 `mem` 线性信念探针。
+  - **事前预测**：① 合成 60 步长程测试中，慢时间尺度头应能在 59 步干扰写入后仍高保真检出第 0 步写入键值且范数严格有界；② 在 Stage 2 纯公开 `SPR-Self`（`PrivStateAux=No`）条件下，`anci_10m_mem` 应在 Core80 线性卡组解码 Recall@8 上显著缩小甚至抹平与有特权监督 `belief_v2` 的差距，同时保留 `ANCI` 的 `+0.25~+0.30` 物理法术优势。
+
+
+### Wave 6（Z2 多时间尺度门控 DeltaNet 联想矩阵记忆）纯 CPU 交付与数学纠偏（2026-12-20 04:14）
+- **来源**：Neon 第一性原理构想 → Codex（`gpt-6.3-astra`, `xhigh + fast`, Turn #12, 18m 50s，严格零 GPU 接触）实现与 CPU 验收；同步源码指纹 `aafcfac8484b1dd9c7b9134228846e3ecf7063edfe9d7c5678f572856fa67008`，145/145 冻结文件未改。
+- **架构规格**：
+  - `rs_10m_mem`（11.15M 公开参数，+460,804，每席 32 KiB FP32 状态 `[8, 32, 32]`）；
+  - `anci_10m_mem`（11.77M 公开参数，+460,804，每席 32 KiB FP32 状态）；
+  - 原 5 个状态架构在参考样例上的布局、参数、输出与状态哈希 100% 不变；4 个已有 u50 断点身份均兼容续训。
+- **纯 CPU 验收**：**313 / 313 passed**（含 60 项 Wave 6 专测 + 159 项 Wave 1–5 回归 + 93 项核心回归 + 1 项快照单测）；精确多步 Z2 对称（含 ANCI 平局截断）、64 步逐拍 vs 四段 16 步块零误差、强制 WAIT 一致性、KL/非有限值回滚与确定性双分支断点全部通过。
+- **合成长程保持测试与 Neon × Codex 数学纠偏**：
+  - **Codex 纠偏记录**：我在任务书中粗估 250ms 决策节拍下 $\lambda \in \{0.90, 0.97, 0.99, 0.997\}$ 对应 ~4s / 15s / 45s / 180s 半衰期；Codex 精确换算指出 250ms/步下真实半衰期为 **1.64s / 5.69s / 17.24s / 57.68s**（第 60 步 = 15s 信号保留率为 `0.20% / 16.58% / 55.27% / 83.76%`，512 次随机重叠干扰写入压力测试下慢头组仍保留 **50.35%**，500 步 Frobenius 范数严格有界 ≤ **7.763**）。同时 Codex 提醒：虽然前向矩阵可跨块无损传递信息，但 16 步截断 BPTT 仍在块边界截断梯度，实际是否显著提升学得的卡组召回率须以真实训练与 Core80 线性探针实证裁决（必要时后续可对照 `seq_len = 32`）。
+- **待 GPU 验收项**：待 `sky-5080` 完成 `A0_zero` 同步或 `sky-5090` 通宵队列完成后补跑全量 GPU 回归、`verify`、CUDA-Graph 等价性与 2 轮满尺寸显存/吞吐基准。
+
+
+### 固定基准池锚点封存：`exp_p0_a0_zero_10m`（Official A1 Zero-Point Baseline, u300 完成，2026-12-20 04:33）
+- **运行表现（`sky-5080`，优化前原始 64.92s/轮基线）**：300 轮总耗时 **5.41 小时**，**0 故障 / 0 回滚**（ppo/ppg/critic/nonfinite 均为 0）；
+- **终态指标（u300）**：`normal_score = 0.6594`，`arch_gap = 0.5908`，`critic_ev = 0.9668`，`h_gate/opt/tile/chosen = [0.2228, 0.6705, 0.7366, 0.6967]`；
+- **纯度标签**：`Prior=Yes / PrivStateAux=Yes [legacy PPG] / OppAct=No / PrivCritic=Yes / ValDistill=Yes`；
+- **归档**：共 13 个里程碑策略（`u000000`–`u000300`）+ `metrics.jsonl` + `provenance/` 已双机镜像封存于 `data/exp_p0_a0_zero_10m/`，正式作为后续全周期 Stage 1/2/3 的固定基准池锚点。
+
+
+### 双机源码同步、Wave 6 的 5080 真机 GPU 验收与 5080 通宵 Stage-1 队列启动（2026-12-20 04:42）
+- **双机源码一致核验**：同步 Wave 1–6 至 `sky-5080` 并重编 C++ 双库（`Verified 46 + 47 exports`），双机 `source_sha256` 逐位一致为 `aafcfac8484b1dd9c7b9134228846e3ecf7063edfe9d7c5678f572856fa67008`。
+- **`sky-5080`（RTX 5080 16 GiB）真机 GPU 验收与高速 16G 校准**：
+  - `bash scripts/run.sh verify`：`diff_bits = 0`，CUDA `max_abs = [0.0, 0.0]`；
+  - `test_wave6_associative_memory.py`（60/60）+ `test_human_protocol_gatekeeper.py`（14/14）= **74 / 74 全部通过**；
+  - 满尺寸 2 轮（`E=128, T=128`, 高速 `192/256`, `ppg_every=2`）实测：
+    - `rs_10m_hybrid`：u1 `39.34s` / u2 PPG `73.02s`，峰值保留显存 **`11.54 GiB` / 16.0 GiB**，0 故障 / 0 回滚（比优化前无状态 `apex_10m` 64.9s/轮还快 ~1.38×！）；
+    - Wave 6 `rs_10m_mem_spr_self`：u1 `40.80s` / u2 PPG `75.96s`（仅多 3.7%），峰值保留显存 **`11.66 GiB` / 16.0 GiB**，0 故障 / 0 回滚。
+- **`sky-5080` 通宵 Stage-1（u300）四臂顺序队列已启动**（Wrapper PID `3625777`，`exp_s1_w3_hybrid_10m` 已输出 `ready`，全部 Classic6 / seed 642 / A1 / 高速 `192/256`）：
+  1. `exp_s1_w3_hybrid_10m`（`rs_10m_full`, `Hybrid = belief_v2 + SPR-Self`, `ValDistill=No`, `Prior=Yes / PrivStateAux=Yes / OppAct=No / PrivCritic=Yes`）；
+  2. `exp_s1_w6_rs_mem_spr_10m`（Wave 6 `rs_10m_mem`, 纯公开 `SPR-Self`, `ValDistill=No`, `Prior=Yes / PrivStateAux=No / OppAct=No / PrivCritic=Yes`）；
+  3. `exp_s1_w3_belief_v2_10m`（`rs_10m_full`, `belief_v2`, `ValDistill=No`）；
+  4. `exp_s1_a1_echo_10m`（`apex_10m_echo`, 最小因果对照）。
+- **事前预测**：
+  - `exp_s1_w3_hybrid_10m@u300` 应同时兼具 `Legacy` 的高 Core80 线性卡组解码（Recall@8 ≥ 35%）与 `SPR-Self` 的正向法术 Offline EffectOracle 增益，在 Classic6 与 Core80 双池 Arena 均显著领先 `A0_zero` 与 `Legacy RS Full`；
+  - `exp_s1_w6_rs_mem_spr_10m@u300` 与 `exp_s1_w3_spr_self_10m@u300` 构成严格单变量对照（仅增 Z2 多时间尺度 DeltaNet 矩阵记忆），预测其 `mem` 线性探针在纯公开无特权辅助下可显著提升 Core80 卡组召回率（相对 `SPR-Self` 27% 明显抬升），且 `mem` 清零探针将测得正向对局胜率贡献。
+
+
+### 系统级隐患根治：PyTorch 2.12 CUDA Graph 32 流回绕 cuBLAS Workspace 悬空指针（2026-12-20 05:20）
+- **故障现象**：`exp_s1_a4_rs_full_10m` 在 5090 顺利推进至 u176（0 回滚/0 故障，u175 断点安全落盘）后，于 **u177**（续训后第 16 次 PPG 切回 PPO 重捕训练图之后）在 `self.graphs.evaluate()` → `self.inference.replay()` 触发 `CUDA error: an illegal memory access was encountered`（无硬件 Xid 错误）。
+- **深度根因（Codex `xhigh + fast`, Turn #13）**：PyTorch 2.12 销毁 `CUDAGraph` 时按 `capture_stream` 释放整条流上的 cuBLAS workspace；而 `torch.cuda.Stream()` 底层在 32 条原生流上轮询分配。第 16 轮 PPG 切换恰为第 32 次图捕获，流句柄回绕撞上了常驻 `self.inference` 推理图的捕获流，释放旧训练图时直接清掉了存活推理图引用的 cuBLAS workspace！若不根治，双机所有 300+ 轮 `cuda_graphs = true` 长训均会在第 16 个 PPG 边界必崩。
+- **彻底修复**：新增 [cuda_graph.py](file:///home/sky/RL/CRRLv2/python/crrlv2/cuda_graph.py) 原生 `cudaStream_t` 独占弱引用租借池，同步接入 [graphs.py](file:///home/sky/RL/CRRLv2/python/crrlv2/training/graphs.py) 与 [evaluation.py](file:///home/sky/RL/CRRLv2/python/crrlv2/evaluation.py)；新增 35 次跨流重捕回归单测，**119/119 项回归全绿**，`verify` `diff_bits = 0`，隔离克隆 `u175` 在正常与 `CUDA_LAUNCH_BLOCKING=1` 模式下均稳定通过 u177–u180 且逐位同哈希，峰值显存零增加（192/256 Legacy `11.82 GiB` / Hybrid `11.84 GiB`）。
+- **双机无缝热更新与续训**：优雅 `SIGTERM` 落盘暂停 `sky-5080` 的 `exp_s1_w3_hybrid_10m`（零损失停于 u48），双机同步补丁核验同源指纹 **`27ab7fecc232214c912fb42f087731a8952d534935f6cfec9e3c45bed33c2bf4`**，双机现已满载续训：`sky-5090`（`rs_full` u175→300 → `spr_self` → `anci_spr_self`），`sky-5080`（`hybrid` u48→300 → `rs_mem_spr` → `belief_v2` → `echo`）。
+
+
+### 早间 Stage-1 长程进展与关键曲线洞察（2026-12-20 08:15）
+- **CUDA Graph 补丁长程稳定性实证**：`exp_s1_a4_rs_full_10m` 从 u175 续训连续无故障跑满至 **u475**（注：`--resume` 的 `updates = 300` 语义为“额外续训 300 轮”，故自动保留完整 `actor_u000300.npz` 同尺快照的同时额外获得了 u300→u475 后期斜率数据！），累计穿越 **37 次以上 PPG 阶段切换、0 崩溃、0 引擎故障、0 nonfinite/ppg/critic 回滚**（仅 8 次正常 PPO KL 回滚），u300 `ev_c = 0.966`、`h_chosen = 0.815`，u472 `hand` 辅助损失降至 `0.189`。
+- **`exp_s1_w3_hybrid_10m`（`sky-5080`, `rs_10m_full + belief_v2 + SPR-Self`, `ValDistill=No`）惊艳中期实测（u261/348）**：
+  - 全程 **261 轮 0 任何回滚（ppo=0, ppg=0, critic=0, nonfinite=0）、0 故障**，显存稳定 `14.14 GiB / 16.30 GiB`；
+  - 世界模型与显式信念双向强劲收敛：`spr` `1.756 → 0.0619`、`pub_spatial` `0.602 → 0.197`、`visible_hp_delta` `0.366 → 0.0262`、`event_ce` `8.615 → 5.350`（公开事件/占格/血量同步大降，初步排除表征塌缩，待 u300 探针严格复核）、5 路牌序位置 `cycle_acc` 达 **`50.09%`**、`recall_at_8` **`42.64%`**、全 8 卡完全猜中率 `deck_exact` **`4.23%`**；
+  - 策略清晰度领先同阶段：`h_chosen` 收敛至 `0.627–0.676`（明显锐于 Legacy `0.815`），`arch_gap = 0.553–0.579`（低于 `A0_zero` `0.591` 与 Legacy `0.616`），`ev_c = 0.973`。
+- **`exp_s1_w3_spr_self_10m`（`sky-5090`, 纯公开 `PrivStateAux=No`）健康推进至 u102/350**（0 回滚/0 故障，`spr 1.929 → 0.610`，`pub_spatial 0.883 → 0.297`，`visible_hp_delta 0.327 → 0.051`，`ev_c = 0.976`）。
+
+
+### Stage-1 陆续完赛与 Wave 6 DeltaNet 首个真实单变量信号（2026-12-20 10:15）
+- **`exp_s1_w3_hybrid_10m`（`sky-5080`）圆满收官（u348，09:26 完成，全部策略与指标已拉回本机镜像）**：
+  - 全程 **348 轮 0 任何回滚（ppo=0, ppg=0, critic=0, nonfinite=0）、0 故障**；
+  - 终态（u344 PPG / u300–u348）：`deck_exact` 升至 **`6.02%`**，`recall_at_8 = 45.61%`，`cycle_acc = 49.74%`，`event_ce 8.615 → 4.471`，`pub_spatial 0.602 → 0.188`，`visible_hp_delta 0.366 → 0.0267`，`spr 1.756 → 0.0552`，u300 `h_chosen = 0.604`、`ev_c = 0.975`。
+- **`exp_s1_w3_spr_self_10m`（`sky-5090`, 纯公开 `PrivStateAux=No`）冲线收官中（u342/350，已落盘 `actor_u000300.npz`）**：
+  - 0 故障 / 0 nonfinite / 0 critic 回滚（仅 5 次 PPO + 1 次 PPG 正常 KL 拒绝）；无任何私有标签下 `event_ce` 同样从 `8.305` 大降至 **`4.634`**，`pub_spatial = 0.190`，`visible_hp_delta = 0.0449`，`spr = 0.0748`，`ev_c = 0.973`。
+- **Wave 6 `exp_s1_w6_rs_mem_spr_10m`（`sky-5080`, Z2 多时间尺度 DeltaNet 联想矩阵记忆 + 纯公开 `SPR-Self`，现 u58/300，0 回滚/0 故障）**：
+  - 与严格单变量对照 `exp_s1_w3_spr_self_10m`（同种子 642、同 `SPR-Self`）在 u48/u56 横向对比：**`pub_spatial` 降 12.3%（`0.359` vs `0.410`），`visible_hp_delta` 降 8.4%（`0.0857` vs `0.0936`），`spr` 更低（`0.929` vs `0.949`），`arch_gap` 降至 `0.569`（全臂 u50 期最低）**——DeltaNet 联想矩阵记忆在真实训练早期即展现出显著的公开动力学预测增益，静待 u300 完赛后通过 `mem` 线性信念探针与 `mem` 清零对抗检验其核心假设！
+
+
+---
+
+## Stage-1（u300 同尺）5 臂联合 Arena 与机理探针大考裁决（2026-12-20 13:27）
+
+- **评测规格**（[REPORT.md](file:///home/sky/RL/CRRLv2/data/stage1_u300_arena/REPORT.md)，`seed=7301`，64 对/配对 = 2,560 局 + 全 5 项机理探针 12 开局/池，CUDA-Graph 加速仅耗时 **20m 15s**，全部严格 300 轮 / 29.49M 帧同尺）：
+
+| 臂名 | 架构 | `ValDistill` | `aux_mode` | `PrivStateAux` | **Classic6 Elo (95% CI)** | **Core80 零样本 Elo (95% CI)** | **Core80 vs `A0_zero`** | `r_stale` (C6/C80) | Spell Top-1 / ρ (C6 \| C80) | Core80 线性 Recall@8 |
+|---|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| **`A4_rs_full`** | `rs_10m_full` | **Yes** | `legacy` | Yes | **1034.5** (1017–1054) | **1036.6 (#1)** (1018–1056) | **53.91% (69–59)** | **5.08% / 4.92%** | 6.8% / +0.24 \| 5.3% / +0.30 | 17.06% |
+| `A0_zero` | `apex_10m` | **Yes** | `legacy` | Yes | **1036.7** (1016–1057) | 1015.0 (#2) (998–1031) | 50.00% | 8.38% / 7.87% | 4.1% / +0.21 \| 2.5% / +0.23 | 14.80% |
+| **`W4_anci_spr`** | `anci_10m_full` | **No** | `spr_self` | **No** | **1029.0** (1012–1048) | 996.8 (#3) (977–1015) | 46.09% (59–69) | **4.56% / 4.49% (最优)** | **19.9% / +0.27 \| 20.4% / +0.32 (5–8×!)** | 16.10% |
+| `W3_spr_self` | `rs_10m_full` | **No** | `spr_self` | **No** | 1001.6 (#4) (982–1020) | 979.6 (#4) (963–997) | 45.31% (58–70) | 5.68% / 5.33% | 6.0% / −0.14 \| 4.3% / −0.15 | **25.91% (最高!)** |
+| `W3_hybrid` | `rs_10m_full` | **No** | `hybrid` | Yes | **898.3 (#5 崩盘)** | **972.0 (#5)** | 43.75% (56–72) | **7.76% / 7.28% (探针 10.4%)** | 6.6% / +0.01 \| 3.6% / +0.03 | 21.08% |
+
+### 事前预测 vs 实测偏差复盘与四大硬核发现
+1. **重大预测纠偏（`W3_hybrid` 假阳性崩盘）**：事前我因 `W3_hybrid` 训练损失极低（`deck_exact=6.0%`、`spr=0.055`、`0 回滚`）预测其双池夺冠，但真实对弈跌落 **−138 Elo（Classic6 898.3，对 `A0_zero` 仅 31.25%）**！机理探针一眼锁死根因：
+   - **关闭 `actor_value_distill`（`ValDistill=No`）导致全部 3 个 Wave 3/4 臂在 Core80 上系统性亏损 ~35–55 Elo**（失去稠密 Critic 价值蒸馏 `EV_A = 0.910` 后，`GRU Tile JS` 从 `A4_rs_full` 的 `0.0685` 暴跌至 `W3_spr_self` 的 `0.0114` 与 `W3_hybrid` 的 `0.00227`，降幅 **6×–30×**；`Echo Tile JS` 降幅 **8×–72×**！）；
+   - 更糟的是，`W3_hybrid` 在无 `ValDistill` 护航下叠加高权重 `belief_v2 (1.0)` + `SPR`，导致主干被 Classic6 卡组分类过拟合劫持、落点熵过早坍缩（`h_chosen = 0.604`）、`r_stale` 反弹至 `10.40%`（比无状态 `A0_zero` 的 `8.73%` 还差！）。
+2. **`A4_rs_full`（`rs_10m_full`, `ValDistill=Yes`）登顶 Stage-1 现有总冠军**：
+   - 在完全未见的 **Core80 零样本测试**上力压全部对手夺得 **#1（1036.6，+21.6 Elo 领先 `A0_zero`，对 `A0_zero` 69–59 = 53.91%，跨池迁移零衰减 `+2.2 Elo` vs `A0_zero` 的 `−21.6 Elo`）**，Classic6 与 `A0_zero` 并列第一，`r_stale` 较 `A0_zero` 近乎腰斩（`8.38% → 5.08%`）。
+3. **20% 原创探索 `W4_anci_spr`（`anci_10m_full`）证实巨大纯架构红利（哪怕在 `ValDistill=No` + `PrivStateAux=No` 双重束缚下！）**：
+   - 与严格同配置单变量对照 `W3_spr_self` 相比，**Classic6 净胜 +27.4 Elo（71–57 = 55.47%）、Core80 净胜 +17.2 Elo（68–60 = 53.12%）**；
+   - **Offline EffectOracle 法术落点 Top-1 飙升 5×–8×（Classic6 `19.90%` / Core80 `20.39%` vs `A0_zero` `4.05% / 2.54%`）**；
+   - **全场最低 `r_stale`（`4.56% / 4.49%`）**；u300 时 `ANCI` 反事实残差已真正苏醒（`tile_flip_rate = 9.15% / 8.50%`，**Core80 Full vs Proposal 残差对抗胜率 `54.17%` (+8.3% gap)**，Classic6 记忆清零对抗胜率 `54.17%` 全场唯一为正！）。
+4. **纯公开 `SPR-Self` 证明抗过拟合迁移优势**：u300 时有私有手牌监督的 `A4_rs_full` Core80 线性 Recall@8 从 u50 的 37.4% 退化至 `17.06%`（记忆 Classic6 模板），而纯公开 `W3_spr_self` 保持全场最高 **`25.91%`**（且建筑 Top-1 高达 `55.86% / 52.40%`）。
+5. **Classic6 自博弈矩阵暴露核心瓶颈**：所有 5 臂在 300 轮时 `hog-cycle` 与 `xbow` 胜率仍极低而 `pekka-bridge` 统治全局（旧 6B 调度下 `adaptive_decks` 与 `sharp_frac` 在 300 轮从未启动且前 150 轮全在 LR warmup！），印证了 Stage-2 必须切换 **预算校准调度 + 早期自适应卡组平衡**。
+6. **核心合成假说（Stage-2 主攻方向）**：将已验证的三项最大正向增益合体——**`ANCI` 架构（+27 Elo + 8× 法术精准度） + `ValDistill = Yes`（+35–55 Elo 稠密价值主干塑造与 6× GRU/Echo 激活） + 纯公开 `SPR-Self`（零特权状态过拟合 + 建筑/单位与跨卡组表征）**，待 10 分钟后 Wave 6 `exp_s1_w6_rs_mem_spr_10m@u300` 完赛并入 6 臂总榜后，决定是否叠加 Wave 6 DeltaNet 矩阵记忆（`anci_10m_mem`）！
+
+
+### Stage-1 最终 6 臂总榜（含 Wave 6 DeltaNet）与 u300→u350/u475 后期斜率终裁（2026-12-20 13:57）
+1. **后期斜率反转证实“慢热高天花板 vs 早期过拟合回撤”**（[stage1_slope_arena/REPORT.md](file:///home/sky/RL/CRRLv2/data/stage1_slope_arena/REPORT.md)，32 对/配对）：
+   - 纯公开 `SPR-Self`（`spr_u300 → spr_u350`，仅增 50 轮）：Classic6 暴涨 **`+59.0 Elo`（`962.2 → 1021.2`）**，Core80 暴涨 **`+50.0 Elo`（`962.1 → 1012.1`，对 `A0_zero` 56.25%）**；
+   - 原创 `ANCI + SPR-Self`（`anci_u300 → anci_u350`）：Classic6 夺得 **全场第一（`1024.2`，对 `A0_zero` 54.69%，`r_stale` 降至 `3.94%` / Core80 `3.66%`）**；
+   - 反观 `Legacy RS Full`（`rs_full_u300 → rs_full_u475`）：Classic6 停滞（`1001.5 → 997.0`），Core80 零样本回撤 **`−36.5 Elo`（`1041.0 → 1004.5`）**，`r_stale` 反弹（`4.82% → 6.14%`），证实无 `R-NaD` / 无 `adaptive_decks` 的特权手牌监督在长程会发生 Classic6 过拟合与自博弈漂移。
+2. **Wave 6 原创探索 `W6_rs_mem_spr`（`rs_10m_mem`, Z2 多时间尺度 DeltaNet 联想矩阵记忆）6 臂总榜与探针双面裁决**（[stage1_u300_arena/REPORT.md](file:///home/sky/RL/CRRLv2/data/stage1_u300_arena/REPORT.md)，300 轮全程 **0 回滚/0 故障**，`arch_gap = 0.571` 全场最低）：
+   - **机理状态探针大获全胜**：在零特权辅助（`PrivStateAux=No`）下，`Matrix` 状态在未见 Core80 线性探针跑出 **全场最高 Recall@8 (`26.83%`)、最高 Hand AP (`23.73%`)、全场最佳 Elixir MAE (`1.897`，超越所有其他 5 臂！)**、**Core80 最低 `r_stale` (`4.44%`)**、最高法术/建筑 Spearman（`+0.326 / +0.365`）与正向 Matrix 清零对抗（Core80 `54.17%`）！
+   - **但对弈 Elo 落败（Classic6 `915.1` / Core80 `932.5`）且机理精确锁定瓶颈**：`Matrix JS` 仅 **`1.22e-6 ~ 2.21e-6`**（零初始化读出投影在无 `ValDistill` 的稀疏 PPO 梯度下几乎未打开），同时拖慢了主干 GRU/Echo 收敛（`GRU Tile JS` 降至 `0.00546`）。**决策**：暂不带病合入 Stage-2 主力冲冠线，留待后续专门验证“非零 LayerScale 读出 + `ValDistill=Yes`”解锁其已验证的 26.8% / 1.897 记忆金矿！
+3. **漏斗剪枝**：基于 `W3_hybrid`（`belief_v2 + ValDistill=No`）崩盘 −138 Elo 的实证，果断提前终止 `sky-5080` 上刚启动 15 分钟的 `exp_s1_w3_belief_v2_10m`（省下 3.5 小时 5080 算力），双机全部切入 **Stage-2（900 轮中程擂台，2×2 严控消融矩阵）**！
+
+---
+
+## Stage-2（900 轮中程擂台，2×2 严控冠军竞速矩阵）设计与启动（2026-12-20 14:00）
+- **共享 Stage-2 配方**（[recipe_rnad_v1.cfg](file:///home/sky/RL/CRRLv2/configs/stage2/recipe_rnad_v1.cfg)）：`warmup_updates=40`，`schedule_frames=120M`，`prior_decay=15M→90M`，`tile_decay=15M→90M`，`leak_weight=0.03`，`adaptive_decks=true` + `sharp_frac=0.35`（8M 起启，专治 `hog-cycle/xbow` 坍缩），**`[magnet] mode=rnad, alpha=0.01, refresh_updates=50`**（专治 `rs_full_u475` 漂移回撤），`replay_mix_frac=0.12`，`critic_epochs=2`，`checkpoint_every=50`。
+- **双机 2×2 严控四臂矩阵（全部 Classic6, seed 642, 900 轮, `--publish-history` 自动保留 u300/u600/u900 曲线）**：
+  1. **`S2-1`（`sky-5090` 首跑）**：`exp_s2_anci_spr_vd_rnad_10m` — `anci_10m_full` + `SPR-Self` + **`ValDistill=Yes`** + `R-NaD`（纯度：`Prior=Yes[衰减] / PrivStateAux=No / OppAct=No / PrivCritic=Yes / ValDistill=Yes`）；
+  2. **`S2-2`（`sky-5080` 首跑）**：`exp_s2_rs_spr_vd_rnad_10m` — `rs_10m_full` + 完全相同配方（严格单变量检验 900 轮尺度下 `ANCI` vs `RS Full` 与 Stage-2 配方相对 `A4_rs_full` 的净增益）；
+  3. **`S2-3`（`sky-5090` 续跑）**：`exp_s2_anci_prior_no_rnad_10m` — 与 `S2-1` 完全相同但 **`use_action_prior=false, leak_weight=0, gate/opt_entropy=0.002`**（纯度：**`Prior=No / PrivStateAux=No / OppAct=No / PrivCritic=Yes / ValDistill=Yes`**，完成宪章强制零先验大尺对照并冲击零先验天花板！）；
+  4. **`S2-4`（`sky-5080` 续跑）**：`exp_s2_rs_legacy_vd_rnad_10m` — 与 `S2-2` 完全相同但 `aux_mode=legacy`（严格单变量检验在 `ValDistill=Yes + R-NaD` 下 `SPR-Self` vs `Legacy` 的 900 轮终极对决）。
+- **事前预测**：① 补回 `ValDistill=Yes` + `warmup=40` + `adaptive_decks` + `R-NaD` 后，`S2-1` 与 `S2-2` 仅在 **u300** 即应大幅超越 Stage-1 全部 6 臂（Classic6 与 Core80 双池对 `A0_zero@u300` 胜率 >60%，`arch_gap` 从 `0.60–0.67` 压低至 `<0.45`）；② 到 **u600–u900**，`S2-1`（`ANCI`）在双池均应维持正斜率零回撤，显著超越 `S2-2`（`RS Full`）并保持 20%+ 法术 Top-1 优势；③ `S2-3`（纯零先验 `Prior=No`）在 900 轮末段应追近甚至局部超越 `Prior=Yes` 基线。
