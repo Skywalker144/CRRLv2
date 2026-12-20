@@ -398,7 +398,9 @@ CRSIM_V2_API CrSimV2VecEnv* crsim_v2_vecenv_create(
     const CrSimV2VecEnvConfig* cfg);
 
 // Call on an idle handle. The original create/config layout is unchanged.
-// H=0 disables all ghosts. Otherwise H is 20,60,80,120. Output checkpoints
+// H=0 disables all ghosts. Standard H is 20,60,80,120. Privileged V4 without
+// Oracle or GodGhost also accepts 1..120 (disable AbilityGhost below 30).
+// Strict V4 always uses H=0. Physical output checkpoints are
 // min(20,H), min(60,H), H. Ability stays at +30 if explicitly enabled.
 // idle_mode 0 = frozen obs_v3 convention, 1 = certified, 2 = full reference.
 CRSIM_V2_API int32_t crsim_v2_vecenv_set_ghost_options(

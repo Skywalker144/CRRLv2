@@ -1,6 +1,9 @@
 // V4 is an addition to the V2 ABI. Validate every declared range before
 // touching the first input or submitting work, including optional outputs.
 namespace {
+inline bool standard_ghost_horizon(int h) noexcept {
+    return h == 0 || h == 20 || h == 60 || h == 80 || h == 120;
+}
 static_assert(sizeof(CrSimV4Out) == 176 && alignof(CrSimV4Out) == 8);
 static_assert(offsetof(CrSimV4Out, first_side) == 32 && offsetof(CrSimV4Out, packed_u32) == 48 &&
               offsetof(CrSimV4Out, out_chip_counts) == 80 && offsetof(CrSimV4Out, accepted) == 104 &&
@@ -46,6 +49,11 @@ int validate_v4(const CrSimV2VecEnv& vec, const CrSimV4Out* ptr, bool step, bool
         return fail_v4(-1, "expected schema 4.2, valid N/C/layout and vector flags");
     const uint64_t e = n / c;
     const bool compact = o.oracle_mode == 3;
+    // The Oracle trace samples every five ticks. Custom tick horizons belong
+    // only to privileged Critic packets. Strict public packets always use H=0.
+    if (!standard_ghost_horizon(vec.ghost_horizon) &&
+        (o.oracle_mode || !(o.flags & (1u | CRSIM_V4_STRICT_HUMAN))))
+        return fail_v4(-1, "custom horizon requires privileged or strict V4 without Oracle");
     if ((o.oracle_mode != 0 && o.oracle_mode != 1 && !compact) ||
         (h2_only && !compact) || (compact && (o.layout != 2 || c != 4)) ||
         bool(o.flags & 2u) != bool(o.oracle_mode) ||

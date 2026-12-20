@@ -1774,7 +1774,7 @@ void run_phys_ghost_rollout(
         }
         // A terminal state is a fixed point. Fill all remaining checkpoints
         // from it without invoking the engine again.
-        if (step == CRSIM_V2_GHOST_T1) {
+        if (step == std::min(horizon, int(CRSIM_V2_GHOST_T1))) {
             for (int k = 0; k < 6; ++k) out.tower_dmg_20[k] = std::max(0.0f, out.tower_hp_0[k] - cur_hp[k]);
             capture_world_ghost_snapshot(scratch, tbl, out.snap20);
         }
@@ -4051,7 +4051,8 @@ CRSIM_V2_API int32_t crsim_v2_f32_to_bf16_rne(const float* src, uint16_t* dst, u
 
 CRSIM_V2_API int32_t crsim_v2_vecenv_set_ghost_options(
     CrSimV2VecEnv* vec, int32_t horizon, int32_t god, int32_t ability, int32_t idle_mode) {
-    if (!vec || (horizon != 0 && horizon != 20 && horizon != 60 && horizon != 80 && horizon != 120) ||
+    if (!vec || horizon < 0 || horizon > CRSIM_V2_GHOST_T3 ||
+        (!standard_ghost_horizon(horizon) && (god || (ability && horizon < CRSIM_V2_ABILITY_GHOST_T))) ||
         (god != 0 && god != 1) || (ability != 0 && ability != 1) || idle_mode < 0 || idle_mode > 2) {
         set_last_error("invalid ghost options");
         return -1;

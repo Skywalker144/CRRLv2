@@ -1380,12 +1380,15 @@ class CrSimVecEnvV2:
 
     def set_ghost_options(self, horizon: int, *, god: bool = True, ability: bool = True,
                           idle_mode: int = 0) -> None:
-        """Set H=0/20/60/80/120 for subsequent exports. Idle 0=v3, 1=certified, 2=reference."""
+        """Standard H=0/20/60/80/120. Privileged V4 without Oracle can use exact ticks."""
         if getattr(self, "_async_in_flight", False):
             raise RuntimeError("wait_step() must complete before changing ghost settings")
         if not hasattr(self.lib, "crsim_v2_vecenv_set_ghost_options"):
             raise RuntimeError("This DLL lacks configurable Ghost support")
-        if horizon not in (0, 20, 60, 80, 120) or idle_mode not in (0, 1, 2):
+        horizon = operator.index(horizon)
+        custom = horizon not in (0, 20, 60, 80, 120)
+        if (not 0 <= horizon <= 120 or idle_mode not in (0, 1, 2) or
+                (custom and (not self.include_privileged or god or (ability and horizon < 30)))):
             raise ValueError("Invalid Ghost horizon or idle mode")
         g, a = int(bool(god and self.include_privileged)), int(bool(ability))
         if self.lib.crsim_v2_vecenv_set_ghost_options(self._vec, int(horizon), g, a, int(idle_mode)):
