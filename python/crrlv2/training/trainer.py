@@ -15,9 +15,11 @@ from time import perf_counter
 import numpy as np
 import torch
 
+from ..snapshot import capture_source, record_resume
 from ..models import ApexActor, ApexConfig, DualLaneCritic
+from ..models.registry import A1, build, profile_name, public_parameter_keys
 from ..models.export import AUX_KEYS, export_actor
-from ..publication import observation_from_manifest, publish, check_opponent
+from ..publication import a1_snapshot, observation_from_manifest, publish, check_opponent
 from ..provenance import effective_config, fingerprints, identity, lease, reconcile, validate_identity
 from . import checkpoint as cp
 from .collector import Collector
@@ -187,6 +189,11 @@ def train(cfg, run_dir, *, updates=None, max_hours=None, resume=False, weights=N
                       max_hours, stopping, shared_init, publish_history)
 
 
+def _league_schedule(league, cfg, frames):
+    league.sharp_frac = cfg.sharp_frac if frames >= cfg.sharp_start_frames else 0.
+    league.adaptive_decks = cfg.adaptive_decks and frames >= cfg.adaptive_start_frames
+
+
 def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stopping,
            shared_init, publish_history):
     config, hashes = asdict(cfg), fingerprints(cfg)
@@ -196,7 +203,7 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
         hashes['eval_manifest'] = cp.digest(opponent.with_suffix('.json'))
         check_opponent(opponent, cfg.observation)
     if shared_init:
-        shared, index = cp.load(shared_init, config=dict(profile=ApexConfig(cfg.profile).name,
+        shared, index = cp.load(shared_init, config=dict(profile=profile_name(cfg.profile),
                                 seed=cfg.seed), hashes=fingerprints(), mapped=True, verify_only=resume)
         hashes['shared_init'] = index['key']
     if publish_history:
@@ -227,18 +234,32 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
     torch.manual_seed(cfg.seed)
     torch.use_deterministic_algorithms(True)
     torch.utils.deterministic.fill_uninitialized_memory = False
+    if resume:
+        record_resume(folder)
+    else:
+        capture_source(folder, config_dict=dict(config, updates=updates or 0, max_hours=max_hours or 0.))
     a_seed, c_seed = np.random.SeedSequence(cfg.seed).spawn(2)
-    if weights:
+    if weights and cfg.observation != A1:
         actor = ApexActor.from_npz(weights, seed=a_seed, **asdict(cfg.observation))
         if actor.cfg != ApexConfig(cfg.profile):
             raise ValueError('weights profile mismatch')
     else:
-        actor = ApexActor(cfg.profile, seed=a_seed, **asdict(cfg.observation))
+        actor = build(cfg.profile, seed=a_seed, use_action_prior=cfg.use_action_prior, **asdict(cfg.observation))
+        if weights:
+            imported = a1_snapshot(weights,actor)
+            with torch.no_grad():
+                for key in public_parameter_keys(actor):
+                    actor.p[key].copy_(imported.model.p[key])
+            del imported
     critic = DualLaneCritic(seed=c_seed)
     if shared_init and not resume:
         load_params(actor, shared['actor'])
         load_params(critic, shared['critic'])
         del shared
+    if not resume and not cfg.use_action_prior and (weights or shared_init):
+        # Shared and imported parameters replace the constructor's initial bias.
+        with torch.no_grad():
+            actor.p['4_heads/wait_bias'].zero_()
     actor.cuda()
     critic.cuda()
     learner = Learner(actor, critic, **cfg.learner())
@@ -246,7 +267,7 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
     league = League(cfg.seed, cfg.envs_per_chip, deck_pool=cfg.pool, deck=cfg.deck,
                     history_every=cfg.snapshot_every, exclude7=cfg.exclude7, exclude8=cfg.exclude8,
                     max_pending_pairs_per_slot=cfg.max_pending_pairs_per_slot,
-                    max_pair_age_updates=cfg.max_pair_age_updates)
+                    max_pair_age_updates=cfg.max_pair_age_updates, adaptive_min_pairs=cfg.adaptive_min_pairs)
     clocks = (0, 0)
     health = Health(folder)
     if resume:
@@ -257,13 +278,7 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
     else:
         league.register(host_params(actor), 0)
         for path in exploiters:
-            ex = ApexActor.from_npz(path)
-            if ex.cfg != actor.cfg or cfg.reaction_delay_ticks or cfg.strict_human_obs:
-                raise ValueError('incompatible exploiter')
-            frozen = host_params(ex)
-            for name in AUX_KEYS:
-                frozen[name] = np.zeros_like(frozen[name])
-            league.register(frozen, ex.update, kind='exploiter')
+            league.register_exploiter(path,actor)
         # The private staging directory is never considered a committed generation.
         stage = folder/'.checkpoints.u0'
         if stage.exists():
@@ -288,9 +303,7 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
             _optional(folder, u, 'evaluation', _evaluate, folder, cfg, actor, u, hashes['eval_npz'])
         if cfg.auto_plot:
             _optional(folder, u, 'plot', _plot, folder)
-    stage2 = learner.schedule()['stage'] >= 2
-    league.sharp_frac = cfg.sharp_frac if stage2 else 0.
-    league.adaptive_decks = cfg.adaptive_decks and stage2
+    _league_schedule(league, cfg, learner.frames)
     limit = learner.update_index+updates if updates else None
     print(json.dumps(dict(event='ready', run_id=doc['run_id'], config=config,
                           gpu=torch.cuda.get_device_name(), clocks=clocks)), flush=True)
@@ -298,15 +311,19 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
     with Collector(actor, critic, cfg.rollout(), league=league, clocks=clocks) as collector:
         while learner.frames < cfg.total_frames and (limit is None or learner.update_index < limit):
             start = perf_counter()
-            stage2 = learner.schedule()['stage'] >= 2
-            league.sharp_frac = cfg.sharp_frac if stage2 else 0.
-            league.adaptive_decks = cfg.adaptive_decks and stage2
+            _league_schedule(league, cfg, learner.frames)
             batch = collector.collect()
             collected = perf_counter()
             actions = _actions(batch)
             actor_b, critic_b, targets = prepare_targets(
                 batch, replay, seed=np.random.SeedSequence([cfg.seed, learner.update_index, 0x5245]),
-                critic_k=cfg.macro_ticks//2, need_aux=learner.need_aux())
+                critic_k=cfg.macro_ticks//2, need_aux=learner.need_aux(), fast_data=cfg.fast_data,
+                aux_mode=cfg.aux_mode, aux_phase=cfg.aux_phase, spr_ema=learner.spr_ema,
+                replay_mix_frac=cfg.replay_mix_frac, gae_lambda_policy=cfg.gae_lambda_policy,
+                gae_lambda_value=cfg.gae_lambda_value)
+            if cfg.critic_ghost_horizon != 60:
+                targets.update(critic_ghost_horizon=cfg.critic_ghost_horizon,
+                               PrivCritic='Yes' if cfg.critic_ghost_horizon else 'NoGhost')
             del batch
             torch.cuda.synchronize()
             prepared = perf_counter()

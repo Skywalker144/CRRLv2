@@ -140,25 +140,41 @@ def ev_sums(logits, targets, mask):
     return torch.stack((mask.float().sum(), y.sum(), y.square().sum(), error.sum(), error.square().sum()))
 
 
-def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0.):
+def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0., use_action_prior=True,
+             leak_weight=.06, gate_entropy_beta=0., opt_entropy_beta=0., actor_value_distill=True):
     opt, tile = legal_masks(b['packed'])
     valid, free, play, card = masks(b, opt)
     lp = logps(out, opt, tile)
     delta, k3 = policy_stats(lp, b, opt, n)
     adv = torch.where(free, b['adv'].detach(), 0.)
     pg = mean(joint_surrogate(delta, adv), free, n[FREE])
-    q, hq = mana_prior_7way(b['packed'], opt)
-    prior = mean((-(q*lp[0]).sum(-1)-hq).clamp_min(0.), free, n[FREE])
-    leak = mean(full_mana_leak_kl(lp[0], b['packed'], opt), free, n[FREE])
+    if use_action_prior:
+        q, hq = mana_prior_7way(b['packed'], opt)
+        prior = mean((-(q*lp[0]).sum(-1)-hq).clamp_min(0.), free, n[FREE])
+        leak = mean(full_mana_leak_kl(lp[0], b['packed'], opt), free, n[FREE])
+    else:
+        prior = leak = pg.new_zeros(())
+        beta_prior = leak_weight = 0.
     w = tile_weights(lp[0], opt, tile)
     ht = entropy(lp[1], tile)
     multi = tile.sum(-1) >= 2
     chain = mean((w*ht*multi).sum(-1), free, n[FREE])
     z = z_loss(out, w, free, n[FREE])
-    value = mean(cross_entropy(out.aux_val[..., :51], hl_targets(torch.where(valid, b['g'], 0.))),
-                 valid, n[VALID])
-    loss = pg+beta_prior*prior+.06*leak-beta_tile*chain+.001*z+.08*value
+    if actor_value_distill:
+        value = mean(cross_entropy(out.aux_val[..., :51], hl_targets(torch.where(valid, b['g'], 0.))),
+                     valid, n[VALID])
+    else:
+        value = pg.new_zeros(())
+    loss = pg+beta_prior*prior+leak_weight*leak-beta_tile*chain+.001*z+.08*value
     terms = dict(pg=pg, prior=prior, leak=leak, tile_entropy=chain, z=z, value=value)
+    # Average over all free decisions, independent of the sampled WAIT/ACT outcome.
+    if gate_entropy_beta:
+        gate_lp = torch.stack((lp[0][..., 0], lp[0][..., 1:].logsumexp(-1)), -1)
+        gate_h = -(gate_lp.exp()*gate_lp).sum(-1)/math.log(2.)
+        loss = loss-gate_entropy_beta*mean(gate_h, free, n[FREE])
+    if opt_entropy_beta:
+        opt_h = entropy(_logp(out.act[..., 1:], opt), opt)
+        loss = loss-opt_entropy_beta*mean(opt_h, free, n[FREE])
     if ema is not None:
         terms['magnet'] = emagnet_fwd(ema, lp, free, n[FREE])
         loss = loss+alpha*terms['magnet']
@@ -167,7 +183,9 @@ def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0.):
         gate = -(wait*wait.log()+(1-wait)*(1-wait).log())/math.log(2.)
         options = entropy(_logp(lp[0][..., 1:], opt), opt)
         hand = (b['actions'][..., 0]-1).clamp(0, 3)
-        terms.update(ev_sums=ev_sums(out.aux_val[..., :51], b['g'], valid),
+        if actor_value_distill:
+            terms['ev_sums'] = ev_sums(out.aux_val[..., :51], b['g'], valid)
+        terms.update(
                      h_gate=mean(gate, free, n[FREE]),
                      h_opt=mean(options, play & (opt.sum(-1) >= 2), n[MULTI_OPT]),
                      h_tile=mean(ht, free[..., None] & multi, n[MULTI_TILE]),

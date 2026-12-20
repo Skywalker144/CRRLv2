@@ -8,14 +8,21 @@ from .config import TrainConfig
 
 SECTIONS = {
     'run': 'profile seed checkpoint_every export_every max_pure_actors export_milestone_every updates max_hours',
-    'train': 'compile',
+    'train': 'compile fast_data cuda_graphs fast_embedding',
     'evaluation': 'eval_every eval_pairs eval_opponent eval_temperature eval_seed',
     'logging': 'auto_plot',
     'rollout': ('envs_per_chip ticks workers pool deck exclude7 exclude8 command_delay_ticks '
-                'use_oracle use_phys_ghost use_observer_ledger reaction_delay_ticks strict_human_obs'),
-    'learner': 'macro_ticks actor_micro critic_micro critic_epochs ppg_every total_frames lr_scale',
-    'league': 'snapshot_every sharp_frac adaptive_decks max_pending_pairs_per_slot max_pair_age_updates',
-    'magnet': 'mode alpha decay',
+                'use_oracle use_phys_ghost use_observer_ledger reaction_delay_ticks strict_human_obs '
+                'value_micro prepack frozen_graph_rows critic_ghost_horizon'),
+    'learner': ('macro_ticks seq_len actor_micro critic_micro critic_epochs ppg_every total_frames lr_scale '
+                'replay_mix_frac gae_lambda_policy gae_lambda_value '
+                'warmup_updates schedule_frames prior_decay_start prior_decay_end tile_decay_start '
+                'aux_mode aux_phase actor_value_distill spr_ema_decay spr_weight '
+                'pub_spatial_weight pub_hp_weight belief_v2_weight '
+                'tile_decay_end use_action_prior leak_weight gate_entropy_beta opt_entropy_beta'),
+    'league': ('snapshot_every sharp_frac adaptive_decks max_pending_pairs_per_slot max_pair_age_updates '
+               'sharp_start_frames adaptive_start_frames adaptive_min_pairs'),
+    'magnet': 'mode alpha decay refresh_updates',
 }
 
 
@@ -23,6 +30,13 @@ def load_profile(path):
     types = {f.name: f.type for f in fields(TrainConfig)}
     schema = {s: {k: types[k] for k in keys.split()} for s, keys in SECTIONS.items()}
     _, sections, _ = read_sections(path, 'run.cfg', schema)
+    for key in ('aux_mode','aux_phase'):
+        if key in sections['learner']:
+            value, = shlex.split(sections['learner'][key])
+            sections['learner'][key] = value
+    if 'mode' in sections['magnet']:
+        value, = shlex.split(sections['magnet']['mode'])
+        sections['magnet']['mode'] = value
     return TrainConfig(**{k: v for section in sections.values() for k, v in section.items()})
 
 

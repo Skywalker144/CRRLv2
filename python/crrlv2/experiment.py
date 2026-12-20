@@ -13,7 +13,9 @@ from zipfile import BadZipFile
 import numpy as np
 
 from .env.schema import ROOT
-from .models import ApexActor, ApexConfig, DualLaneCritic
+from .snapshot import capture_source, record_resume
+from .models import DualLaneCritic
+from .models.registry import build, profile_name
 from .profiles import load_profile, output_dir, read_sections
 from .provenance import effective_config, fingerprints, lease, reconcile, validate_identity
 from .training import checkpoint as cp
@@ -48,7 +50,7 @@ def experiment_plan(config, work_dir=None):
         profile = (origins['arms', name].parent/relative).resolve()
         cfg = load_profile(profile)
         views.append(cfg.observation)
-        key = ApexConfig(cfg.profile).name
+        key = profile_name(cfg.profile)
         if shared:
             if key in groups and groups[key]['seed'] != cfg.seed:
                 raise ValueError('Shared initialization requires matching seeds per model geometry')
@@ -59,14 +61,15 @@ def experiment_plan(config, work_dir=None):
         raise ValueError('Missing experiment arms')
     ev, evaluation = sections['evaluation'], None
     if ev and ev.get('enabled',True):
-        from .autoelo import load_evaluation
+        from .autoelo import EVAL_KEYS, EvalSpec, load_evaluation
         from .env.schema import match_protocol
         match_protocol(views)
         if not ev.get('config') or len(arms)<2:
             raise ValueError('AutoElo needs an evaluation config and at least two arms')
         evaluation = load_evaluation(origins['evaluation','config'].parent/ev['config'])
-        if len({tuple(a['config'][k] for k in ('pool','deck','exclude7','exclude8')) for a in arms}) != 1:
-            raise ValueError('Incompatible evaluation pools')
+        EvalSpec.resolve(evaluation, arms)
+        # Empty overrides have the historical plan representation.
+        evaluation = {k:v for k,v in evaluation.items() if k not in EVAL_KEYS or v}
     return dict(profile=str(path), work_dir=str(directory), arms=arms, slots=slots, updates=updates,
                 max_hours=hours, shared_init=shared, groups=groups, evaluation=evaluation)
 
@@ -78,7 +81,7 @@ def _initialize(path, group):
         if receipt.exists():
             raise ValueError('Missing committed initialization')
         a, c = np.random.SeedSequence(group['seed']).spawn(2)
-        state = dict(actor=host_params(ApexActor(group['profile'],seed=a)),
+        state = dict(actor=host_params(build(group['profile'],seed=a)),
                      critic=host_params(DualLaneCritic(seed=c)))
         cp.save(path, state, update=0, config=group, hashes=hashes, summary={})
     _, info = cp.load(path, config=group, hashes=hashes, verify_only=True)
@@ -106,19 +109,22 @@ def _published(path, update, profile, expected, observation):
 
 
 def _ensure_policies(folder, cfg, initial, doc, update, current):
-    profile = ApexConfig(cfg.profile).name
+    profile = profile_name(cfg.profile)
     if initial:
         state, info = cp.load(folder.parent.parent/'initialization'/profile, mapped=True,
                               config=dict(profile=profile, seed=cfg.seed), hashes=fingerprints())
         if info['key'] != initial['key'] or info['data'] != initial['sha256']:
             raise ValueError('Shared initialization digest mismatch')
         start = state['actor']
+        if not cfg.use_action_prior:
+            start = {**start, '4_heads/wait_bias': np.zeros_like(start['4_heads/wait_bias'])}
     elif update == 0:
         start = current
     elif doc['origin']['weights']:
         raise ValueError('Missing original arm weights for u0')
     else:
-        start = host_params(ApexActor(profile, seed=np.random.SeedSequence(cfg.seed).spawn(2)[0]))
+        seed = np.random.SeedSequence(cfg.seed).spawn(2)[0]
+        start = host_params(build(profile, seed=seed, use_action_prior=cfg.use_action_prior))
 
     if update == 0 and initial and public_digest(start) != public_digest(current):
         raise ValueError('Initial arm checkpoint differs from shared initialization')
@@ -127,7 +133,10 @@ def _ensure_policies(folder, cfg, initial, doc, update, current):
         expected = public_digest(params)
         if _published(path, u, profile, expected, cfg.observation):
             continue
-        actor = ApexActor(profile, **asdict(cfg.observation))
+        actor = build(profile, **asdict(cfg.observation))
+        if cfg.aux_mode != 'legacy' and any(k.startswith(('aux_wm/','aux_belief_v2/')) for k in params):
+            from .models.world_model import install
+            install(actor,cfg.aux_mode,cfg.seed)
         load_params(actor, params)
         publish(path.parent, actor, u)
         if not _published(path, u, profile, expected, cfg.observation):
@@ -145,8 +154,12 @@ def _locked_progress(folder, arm, initial):
         if head is None:
             return None, 0., 0
         # The trainer recovers the manifest if u0 was already published.
-        if head['update'] != 0 or head['config'] != arm['config']:
+        if head['update'] != 0:
             raise ValueError('Missing arm manifest')
+        if head['config'] != arm['config']:
+            cfg = load_profile(arm['profile'])
+            if any(effective_config(cfg, c) != c for c in (head['config'], arm['config'])):
+                raise ValueError('Missing arm manifest')
         return 0, 0., 0
     cfg = load_profile(arm['profile'])
     if effective_config(cfg, arm['config']) != arm['config']:
@@ -197,6 +210,10 @@ def run_experiment(plan):
         manifest = folder/'plan.json'
         if manifest.exists() and json.loads(manifest.read_bytes()) != plan:
             raise ValueError('Experiment plan differs from existing plan')
+        if manifest.exists() and (folder/'provenance/source_manifest.json').exists():
+            record_resume(folder)
+        else:
+            capture_source(folder, config_dict=plan)
         cp.atomic(manifest, cp.canonical(plan))
         init = folder/'initialization'
         receipts = {k:_initialize(init/k, v) for k,v in plan['groups'].items()}

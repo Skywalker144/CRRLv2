@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from .env.schema import CONTRACT, Observation, match_protocol
-from .models import ApexActor
+from .models import ApexActor, registry
 from .models.apex_deploy import Apex18MActor
 from .models.export import AUX_KEYS, _actor_digest, export_actor
 from .models.primitives import BF16, COMPENSATED
@@ -17,9 +17,12 @@ from .training.checkpoint import atomic, canonical, digest
 LEGACY = 'crrlv2_research_policy_v1'
 PREVIOUS = 'crrlv2_research_policy_v2'
 RESEARCH = 'crrlv2_research_policy_v3'
+RECURRENT = 'crrlv2_research_policy_v4'
 
 
 def observation_from_manifest(doc):
+    if doc.get('profile') in registry.PROFILES and doc.get('format') != RECURRENT:
+        raise ValueError('Stateful profiles require a v4 manifest')
     keys = asdict(Observation())
     versions = Observation().versions
     if doc.get('format') == PREVIOUS:
@@ -27,12 +30,19 @@ def observation_from_manifest(doc):
             if key in doc:
                 raise ValueError('Unexpected observation metadata in v2 policy')
             keys.pop(key)
-    if doc.get('format') in (PREVIOUS, RESEARCH):
+    if doc.get('format') in (PREVIOUS, RESEARCH, RECURRENT):
         if not keys.keys() <= doc.keys():
             raise ValueError('Missing observation contract')
         obs = Observation(**{k:doc[k] for k in keys})
         if any(doc.get(k) != v for k, v in obs.versions.items()):
             raise ValueError('Incompatible observation contract')
+        if doc['format'] == RECURRENT:
+            name = doc.get('profile')
+            if (obs != registry.A1 or name not in registry.PROFILES or doc.get('architecture') != name
+                    or doc.get('layout_sha256') != registry.layout_digest(name)
+                    or doc.get('state_schema') != registry.state_schema(name)
+                    or doc.get('contract') != CONTRACT):
+                raise ValueError('Invalid v4 architecture, layout or observation')
         return obs
     if (keys.keys() | versions.keys()) & doc.keys():
         raise ValueError('Unexpected observation metadata in legacy policy')
@@ -43,7 +53,7 @@ def check_opponent(path, observation):
     path = Path(path)
     doc = json.loads(path.with_suffix('.json').read_bytes())
     match_protocol((observation, observation_from_manifest(doc)))
-    if doc.get('format') in (LEGACY, PREVIOUS, RESEARCH):
+    if doc.get('format') in (LEGACY, PREVIOUS, RESEARCH, RECURRENT):
         ResearchPolicy(path, doc, 'cpu')
     else:
         ApexActor.from_npz(path)
@@ -51,7 +61,7 @@ def check_opponent(path, observation):
 
 def public_digest(params):
     """Use the deployment archive's FP32 digest, excluding training-only heads."""
-    return _actor_digest({k: v for k, v in params.items() if k not in AUX_KEYS})
+    return _actor_digest({k: v for k, v in params.items() if k not in AUX_KEYS and not k.startswith(('aux_wm/','aux_belief_v2/'))})
 
 
 def publish(folder, actor, update):
@@ -60,9 +70,20 @@ def publish(folder, actor, update):
         export_actor(path, actor, update=update)
     else:
         buf = BytesIO()
-        np.savez(buf, **{k: v.detach().cpu().numpy() for k, v in actor.p.items() if k not in AUX_KEYS})
+        is_v4 = registry.recurrent(actor)
+        keys = registry.public_parameter_keys(actor)
+        if set(actor.p) != registry.training_parameter_keys(actor):
+            raise ValueError('Unexpected policy parameter layout')
+        params = {k:v.detach().cpu().numpy() for k,v in actor.p.items() if k in keys}
+        extra = {}
+        if is_v4:
+            if actor.observation != registry.A1 or not all(np.isfinite(v).all() for v in params.values()):
+                raise ValueError('Invalid v4 policy')
+            extra = dict(architecture=actor.cfg.name, layout_sha256=registry.layout_digest(actor),
+                         state_schema=registry.state_schema(actor))
+        np.savez(buf, **params)
         atomic(path, buf.getvalue())
-        atomic(path.with_suffix('.json'), canonical(dict(format=RESEARCH, update=update,
+        atomic(path.with_suffix('.json'), canonical(dict(format=RECURRENT if is_v4 else RESEARCH, update=update, **extra,
                profile=actor.cfg.name, contract=CONTRACT, npz_sha256=digest(path),
                **actor.observation.versions,
                **asdict(actor.observation))))
@@ -71,17 +92,19 @@ def publish(folder, actor, update):
 
 class ResearchPolicy:
     def __init__(self, path, doc, device, mode=COMPENSATED):
-        if doc.get('format') not in (LEGACY, PREVIOUS, RESEARCH) or mode not in (BF16, COMPENSATED):
+        if doc.get('format') not in (LEGACY, PREVIOUS, RESEARCH, RECURRENT) or mode not in (BF16, COMPENSATED):
             raise ValueError('Unsupported research format or precision')
         self.observation = observation_from_manifest(doc)
         profiles = ('apex_6m', 'apex_10m') if doc['format'] == LEGACY else ('apex_6m', 'apex_10m', CONTRACT['profile'])
+        if doc['format'] == RECURRENT:
+            profiles = registry.PROFILES
         if (doc.get('profile') not in profiles or type(doc.get('update')) is not int or doc['update'] < 0 or doc.get('contract') != CONTRACT
                 or doc.get('npz_sha256') != digest(path)):
             raise ValueError('Incompatible research policy or digest')
         self.manifest = doc
-        self.model = ApexActor(doc['profile'], mode=mode, **asdict(self.observation)).eval().requires_grad_(False)
+        self.model = registry.build(doc['profile'], mode=mode, **asdict(self.observation)).eval().requires_grad_(False)
         with np.load(path, allow_pickle=False) as weights:
-            if sorted(weights.files) != sorted(set(self.model.p)-AUX_KEYS):
+            if sorted(weights.files) != sorted(registry.public_parameter_keys(self.model)):
                 raise ValueError('Research snapshot contains unexpected tensors')
             for k in weights.files:
                 x = weights[k]
@@ -93,15 +116,53 @@ class ResearchPolicy:
 
     @torch.inference_mode()
     def forward_batch(self, packed, oracle):
+        if registry.recurrent(self.model):
+            raise ValueError('Stateful inference requires explicit registry.step and record_action')
         if not self.observation.use_oracle:
             oracle = np.empty((len(packed), 0), np.int32)
         out = self.model(*(torch.from_numpy(x.view(np.int32)).to(self.device) for x in (packed, oracle)))
         return out.act.cpu().numpy(), out.tile.cpu().numpy()
 
 
+def a1_snapshot(path, template):
+    """Strict same-layout import, including v3 snapshots without a layout field."""
+    path = Path(path)
+    doc = json.loads(path.with_suffix('.json').read_bytes())
+    name = registry.profile_name(template)
+    expected = RECURRENT if registry.recurrent(template) else RESEARCH
+    if (template.observation != registry.A1 or doc.get('format') != expected
+            or doc.get('profile') != name or doc.get('architecture',name) != name
+            or observation_from_manifest(doc) != template.observation):
+        raise ValueError('Incompatible A1 policy profile or observation')
+    # v4 requires both fields. On older v3 files ResearchPolicy validates the
+    # complete public key set and each shape, dtype and value against the factory.
+    if (('layout_sha256' in doc and doc['layout_sha256'] != registry.layout_digest(template))
+            or ('state_schema' in doc and doc['state_schema'] != registry.state_schema(template))):
+        raise ValueError('Incompatible A1 policy layout')
+    return ResearchPolicy(path,doc,'cpu',mode=BF16)
+
+
+def exploiter_weights(path, template):
+    """Load public weights and reconstruct only the missing training-only fields."""
+    if template.observation == registry.A1:
+        loaded = a1_snapshot(path,template)
+        source,version = loaded.model,loaded.manifest['update']
+    else:
+        source = ApexActor.from_npz(path)
+        if source.cfg != template.cfg or template.observation.reaction_delay_ticks or template.observation.strict_human_obs:
+            raise ValueError('incompatible exploiter')
+        version = source.update
+    keys = registry.public_parameter_keys(template)
+    if set(template.p) != registry.training_parameter_keys(template):
+        raise ValueError('Unexpected learner parameter layout')
+    weights = {k:(source.p[k].detach().cpu().numpy() if k in keys else np.zeros(tuple(v.shape),np.float32))
+               for k,v in template.p.items()}
+    return weights,version
+
+
 def policy(path, device, mode=COMPENSATED):
     doc = json.loads(path.with_suffix('.json').read_bytes())
-    if doc.get('format') in (LEGACY, PREVIOUS, RESEARCH):
+    if doc.get('format') in (LEGACY, PREVIOUS, RESEARCH, RECURRENT):
         return ResearchPolicy(path, doc, device, mode)
     observation_from_manifest(doc)
     return Apex18MActor(path, device=device)

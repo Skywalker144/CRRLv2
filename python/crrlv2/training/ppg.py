@@ -22,7 +22,7 @@ def bce(z, y, weight):
     return weight*y*F.softplus(-z)+(1-y)*F.softplus(z)
 
 
-def ppg_loss(out, b, n, anchor):
+def ppg_loss(out, b, n, anchor, *, actor_value_distill=True, aux_mode='legacy'):
     opt, tile = legal_masks(b['packed'])
     valid = b['valid']
     free = valid & opt.any(-1)
@@ -30,16 +30,25 @@ def ppg_loss(out, b, n, anchor):
     sums, _ = ppg_kl_sums(anchor, lp, opt, tile, valid)
     kd = sums[0]/n[FREE].clamp_min(1.)+.5*sums[1]/n[LEGAL_CARDS].clamp_min(1.)
     val, bel = out.aux_val, out.aux_belief
-    long = mean(cross_entropy(val[..., :51], hl_targets(torch.where(valid, b['g'], 0.))),
-                valid, n[VALID])
+    if actor_value_distill:
+        long = mean(cross_entropy(val[..., :51], hl_targets(torch.where(valid, b['g'], 0.))),
+                    valid, n[VALID])
+    else:
+        long = kd.new_zeros(())
+    if aux_mode in ('spr_self','spr_both'):
+        z = z_loss(out, tile_weights(anchor[0], opt, tile), free, n[FREE])
+        return kd+long+.001*z, dict(kd=kd,long=long,z=z)
 
     def categorical(logits, key, mask, index):
         return mean(cross_entropy(logits, torch.where(mask, b[key], 0)), mask, n[index])
 
     wdl = categorical(val[..., 51:54], 'wdl', valid & b['wdl_valid'], WDL)
-    hand = mean(bce(bel[..., :256], torch.where(valid[..., None], b['opp_hand'], 0), 16.).mean(-1),
-                valid, n[VALID])
-    elixir = categorical(bel[..., 256:272], 'opp_elx', valid, VALID)
+    if aux_mode == 'legacy':
+        hand = mean(bce(bel[..., :256], torch.where(valid[..., None], b['opp_hand'], 0), 16.).mean(-1),
+                    valid, n[VALID])
+        elixir = categorical(bel[..., 256:272], 'opp_elx', valid, VALID)
+    else:
+        hand = elixir = kd.new_zeros(())
     delta = categorical(bel[..., 272:288], 'delta_hp', valid & b['delta_valid'], DELTA)
     sm = valid[..., None] & b['spatial_valid']
     truth = torch.where(sm[..., None, :, None], b['spatial'].unflatten(-1, (2, 4)), 0)

@@ -1,5 +1,6 @@
 """Four logical shards. Time t belongs to bank t%2, successor t+2."""
 from dataclasses import dataclass
+from .sequences import SequenceRollout
 
 import torch
 
@@ -22,11 +23,24 @@ class RolloutConfig:
     command_delay_ticks: int = 20
     reaction_delay_ticks: int = 0
     strict_human_obs: bool = False
+    seq_len: int = 16
+    value_micro: int = 0
+    prepack: bool = False
+    frozen_graph_rows: int = 0
+    critic_ghost_horizon: int = 60
 
     def __post_init__(self):
         Observation(self.command_delay_ticks, bool(self.oracle_mode), not self.strict_human_obs,
                     not self.strict_human_obs, self.reaction_delay_ticks, self.strict_human_obs)
-        if self.envs_per_chip <= 0 or self.envs_per_chip % 4 or self.ticks <= 0 or self.ticks % 2:
+        if type(self.critic_ghost_horizon) is not int or not 0 <= self.critic_ghost_horizon <= 120:
+            raise ValueError('critic_ghost_horizon must be an integer in [0, 120]')
+        if self.critic_ghost_horizon != 60 and not self.strict_human_obs:
+            raise ValueError('Custom Critic Ghost requires a separate Strict Human-S0 Actor packet')
+        if self.value_micro < 0 or self.frozen_graph_rows < 0:
+            raise ValueError('Expected nonnegative rollout batch sizes')
+        if (self.prepack or self.frozen_graph_rows) and not self.strict_human_obs:
+            raise ValueError('Prepacking and frozen graphs require Strict Human-S0')
+        if self.seq_len < 1 or self.envs_per_chip <= 0 or self.envs_per_chip % 4 or self.ticks <= 0 or self.ticks % 2:
             raise ValueError('Paired play requires E%4=0 and an even T')
         if self.oracle_mode not in (0, 1, 3) or not 0 <= self.drop_rate <= 1 or self.workers < 1:
             raise ValueError('Invalid packing or worker settings')
@@ -63,6 +77,21 @@ class RolloutBatch:
     tail_packed: torch.Tensor     # [4,2,2E,3712]
     tail_v: torch.Tensor          # [4,2,E]
     tail_vs: torch.Tensor
+    sequences: SequenceRollout | None = None
+
+    def __post_init__(self):
+        # Legacy consumers iterate vars(batch) as a tensor-only payload. Use
+        # the class default for absent metadata, retaining dataclasses.replace.
+        if self.sequences is None:
+            del self.sequences
+
+    @property
+    def reset_before(self):
+        return None if self.sequences is None else self.sequences.reset_before
+
+    @property
+    def prev_actions(self):
+        return None if self.sequences is None else self.sequences.prev_actions
 
     @property
     def actions(self):
@@ -103,6 +132,7 @@ class RolloutBuffer:
     """Owns a single rollout. Only learner seats retain the expensive Oracle planes."""
     def __init__(self, cfg, device):
         e, l, t = cfg.envs_per_chip, cfg.learners, cfg.ticks
+        self.sequences = None
 
         def alloc(*shape, dtype=torch.int32):
             return torch.empty((4, t, *shape), device=device, dtype=dtype)
@@ -136,4 +166,4 @@ class RolloutBuffer:
                             both_actions=self.both_actions, old_logp=self.old_logp, **fields,
                             valid=valid, transition_mask=valid & ~fields['dones'], free=free,
                             v=self.v, vs=self.vs, tail_packed=self.tail_packed,
-                            tail_v=self.tail_v, tail_vs=self.tail_vs)
+                            tail_v=self.tail_v, tail_vs=self.tail_vs, sequences=self.sequences)

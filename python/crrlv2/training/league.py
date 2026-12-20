@@ -75,13 +75,15 @@ class League:
 
     def __init__(self, seed: int, envs_per_chip: int = 128, *,
                  deck_pool: str = "core80", history_every: int = 50,
-                 sharp_frac: float = 0.0, adaptive_decks: bool = False,
+                 sharp_frac: float = 0.0, adaptive_decks: bool = False, adaptive_min_pairs: int = 200,
                  max_pending_pairs_per_slot: int = 8, max_pair_age_updates: int = 64,
                  exploiter_mode: bool = False, deck="xbow", exclude7=None, exclude8=None):
         if envs_per_chip < 4 or envs_per_chip % 4 or history_every < 1 or seed < 0:
             raise ValueError("paired play requires E%4=0, positive history_every")
         if not 0.0 <= float(sharp_frac) <= 1.0:
             raise ValueError("sharp_frac must lie in [0, 1]")
+        if adaptive_min_pairs < 0:
+            raise ValueError("Invalid adaptive_min_pairs")
         if min(max_pending_pairs_per_slot, max_pair_age_updates) < 1:
             raise ValueError("Invalid pending pair limits")
         self.max_pending_pairs_per_slot = max_pending_pairs_per_slot
@@ -93,6 +95,7 @@ class League:
         self.history_every = int(history_every)
         self.sharp_frac = float(sharp_frac)
         self.adaptive_decks = bool(adaptive_decks)
+        self.adaptive_min_pairs = adaptive_min_pairs
         self.exploiter_mode = bool(exploiter_mode)
         self.lock = RLock()
         self.rng = np.random.default_rng(np.random.SeedSequence([self.seed, 0x4352]))
@@ -160,6 +163,14 @@ class League:
         idx = min(range(1, len(ordered) - 1), key=lambda j:
             (ver[ordered[j + 1]] - ver[ordered[j - 1]]) / max(update - ver[ordered[j]], 1))
         return ordered[idx]
+
+    def register_exploiter(self, path, template):
+        from ..publication import exploiter_weights
+        weights,version = exploiter_weights(path,template)
+        oid = self.register(weights,version,kind='exploiter')
+        if oid < 0:
+            raise RuntimeError('All exploiter slots are in use')
+        return oid
 
     def register(self, actor: dict[str, np.ndarray], update: int = 0, *,
                  kind: str = "history", milestone: bool | None = None) -> int:
@@ -294,7 +305,7 @@ class League:
             pool = self.decks
 
         # Adaptive 50% weak-archetype + SFL learnability matchup sampling once enough PFSP pairs exist
-        if self.adaptive_decks and self._counts["pfsp_pairs"] >= 200 and float(self.rng.random()) < 0.50:
+        if self.adaptive_decks and self._counts["pfsp_pairs"] >= self.adaptive_min_pairs and float(self.rng.random()) < 0.50:
             arch_n = self._arch_stat[:, :, 0].sum(axis=1)
             arch_p = self._arch_stat[:, :, 1].sum(axis=1)
             wr_a = (arch_p + 4.0) / (arch_n + 8.0)

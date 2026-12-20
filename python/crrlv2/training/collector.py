@@ -1,5 +1,6 @@
 """Synchronous policy snapshots with two interleaved asynchronous native banks."""
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass
@@ -15,7 +16,9 @@ from ..env.schema import check_oracles, match_protocol
 from ..env.reaction import Reaction, legal_intents, stale_rejections
 from ..models.apex import ApexActor
 from ..models.critic import DualLaneCritic
-from ..models.primitives import expand
+from ..models import registry
+from ..models.recurrent_state import gather_rows, reset_rows, scatter_rows
+from .sequences import SequenceRollout
 from .rng import action_keys, drop_bits, first_sides, sample, sharpen
 from .rollout import RolloutBatch, RolloutBuffer, RolloutConfig
 
@@ -56,11 +59,27 @@ class _Bank:
             self.active = collector.league.active[index]
             self.staged = collector.league.next[index]
         self.reaction = Reaction() if collector.cfg.reaction_delay_ticks else None
-        self.eligible = self.public = None
+        self.eligible = self.public = self.prepared = None
+        self.public_ready = False
         self.current = env.pack_v4(**self.options())
         self.pending = self.spare = None
         self.decision = np.zeros((4, collector.e), np.int32)
         self._columns()
+        self.learner_state = registry.initial_state(collector.actor, 4*collector.l)
+        self.frozen_states = {}
+        self.reset_before = (torch.ones(4*collector.l, device=collector.device, dtype=torch.bool)
+                             if self.learner_state is not None else None)
+
+    def _reset_states(self, done):
+        c = self.owner
+        if self.learner_state is None and not self.frozen_states:
+            return
+        mask = torch.from_numpy(done).to(c.device).view(4,c.e)
+        self.reset_before = torch.cat((mask,mask[:,:c.e//2]),1).flatten()
+        if done.any():
+            self.learner_state = reset_rows(self.learner_state,self.reset_before)
+            for name,state in self.frozen_states.items():
+                self.frozen_states[name] = reset_rows(state,mask[:,c.e//2:].flatten())
 
     def _install(self, i):
         c = self.owner
@@ -102,10 +121,25 @@ class _Bank:
         return dict(layout=2, n_chip=4, oracle_mode=c.cfg.oracle_mode if mode is None else mode,
                     first_side=c.sides, drop=drop, include_privileged=True)
 
+    def pack_public(self):
+        return self.env.pack_v4(layout=2, n_chip=4, first_side=self.owner.sides,
+                                oracle_mode=0, include_privileged=False, strict_human_obs=True,
+                                out=self.public)
+
+    def _prepare(self):
+        # Do not touch Reaction, terminal metadata or league state here.
+        # The submitting thread has already fenced its current packet.
+        current = self.env.wait_step_v4()
+        return current, self.pack_public()
+
     def drain(self, buffer):
         if self.pending is None:
             return
-        new = self.env.wait_step_v4()
+        if self.prepared is None:
+            new = self.env.wait_step_v4()
+        else:
+            new, self.public = self.prepared.result()
+            self.public_ready, self.prepared = True, None
         t, self.pending = self.pending, None
         m, host = new.meta, buffer.host
         p = self.owner.sides.astype(bool)
@@ -120,6 +154,7 @@ class _Bank:
         # accepted bits separately for audit, PPO always keeps the sampled act.
         acc = acc | stale
         done = m['done'].astype(bool)
+        self._reset_states(done)
         sign = np.where(p, -1., 1.)
         host['dones'][:, t] = done.reshape(4, -1)
         host['rewards'][:, t] = (sign*np.where(done, m['winner'], 0)).reshape(4, -1)
@@ -158,9 +193,7 @@ class _Bank:
 
 def _cache_expanded(model):
     """Only private, immutable snapshots may reuse expanded Z2 weights."""
-    if model.training or any(p.requires_grad for p in model.parameters()):
-        raise ValueError('Expected a frozen policy snapshot')
-    model._rollout_weights = {k: expand(k, v) for k, v in model.p.items()}
+    model._rollout_weights = registry.expand_frozen_weights(model)
 
 
 class Collector:
@@ -201,9 +234,16 @@ class Collector:
                 env = self._stack.enter_context(CrSimVecEnvV2(
                     4*self.e, tables_handle=tables, seed=cfg.seed+i, num_threads=cfg.workers,
                     decision_ticks=5, command_delay_ticks=cfg.command_delay_ticks, auto_reset=False,
-                    ghost_horizon=60, ghost_idle_mode=1,
+                    ghost_horizon=cfg.critic_ghost_horizon, ghost_idle_mode=1,
+                    enable_ability_ghost=cfg.critic_ghost_horizon >= 30,
                     enable_god_ghost=False, include_privileged=True))
                 self.banks.append(_Bank(self, i, env))
+            # Registered last, so the executor drains before the banks close.
+            self.packer = self._stack.enter_context(ThreadPoolExecutor(1)) if cfg.prepack else None
+            self.frozen_graph = None
+            if cfg.frozen_graph_rows:
+                from .graphs import FrozenGraph
+                self.frozen_graph = FrozenGraph(cfg.frozen_graph_rows)
         except BaseException:
             self.close()
             raise
@@ -219,7 +259,8 @@ class Collector:
         active = {oid for b in self.banks for oid, _ in b.groups}
         for oid in self.cache.keys()-active:
             del self.cache[oid]
-        alive = policy(u[:, :self.l].flatten(0, 1), oracle[:, :self.l].flatten(0, 1))
+        alive, bank.learner_state = registry.step(policy, u[:, :self.l].flatten(0, 1),
+                                                  oracle[:, :self.l].flatten(0, 1),bank.learner_state)
         frozen_u = u[:, self.l:].flatten(0, 1)
         frozen_o = oracle[:, self.l:].flatten(0, 1)
         act = alive.act.new_empty(len(frozen_u), 7)
@@ -234,7 +275,20 @@ class Collector:
                     frozen.p.load_state_dict({k: torch.from_numpy(v.copy()) for k, v in weights.items()})
                     self.cache[oid] = frozen
                 _cache_expanded(self.cache[oid])
-            out = self.cache[oid](frozen_u[rows], frozen_o[rows])
+            model = self.cache[oid]
+            if registry.recurrent(model):
+                name = model.cfg.name
+                if name not in bank.frozen_states:
+                    bank.frozen_states[name] = registry.initial_state(model,len(frozen_u))
+                state = bank.frozen_states[name]
+                sub = gather_rows(state,rows)
+                if self.frozen_graph is not None and len(rows)<=self.frozen_graph.rows:
+                    out, sub = self.frozen_graph.step(model,frozen_u[rows],sub)
+                else:
+                    out, sub = registry.step(model,frozen_u[rows],frozen_o[rows],sub)
+                bank.frozen_states[name] = scatter_rows(state,rows,sub)
+            else:
+                out = model(frozen_u[rows], frozen_o[rows])
             a, h = sharpen(out.act, out.tile, .5 if sharp else self.temperatures.get(oid, 1.))
             act.index_copy_(0, rows, a)
             tile.index_copy_(0, rows, h)
@@ -277,8 +331,9 @@ class Collector:
             if self.cfg.strict_human_obs:
                 # Separate read at the same tick. Never replace the Critic's
                 # privileged selection with a filtered or delayed Actor view.
-                bank.public = bank.env.pack_v4(layout=2, n_chip=4, first_side=self.sides,
-                    oracle_mode=0, include_privileged=False, strict_human_obs=True, out=bank.public)
+                if not bank.public_ready:
+                    bank.public = bank.pack_public()
+                bank.public_ready = False
                 if bank.public.fault.any():
                     raise RuntimeError('Strict observation fault')
                 words = bank.public.packed
@@ -291,10 +346,24 @@ class Collector:
         buffer.packed[:, t].copy_(u)
         if self.cfg.oracle_mode:
             buffer.oracle[:, t].copy_(dense[:, :l])
+        if bank.learner_state is not None:
+            buffer.sequences.save(t,bank.learner_state,bank.reset_before)
         act, tile = self._policy(policy, bank, u, dense)
         actions, lp = sample(act, tile, self._upload(keys).reshape(-1, 3, 2))
         self._check_finite(act, tile, lp)
         logical = actions.view(4, 2, e, 2)
+        if bank.learner_state is not None:
+            bank.learner_state = registry.record_action(bank.learner_state,u[:,:l].flatten(0,1),
+                                                        logical.flatten(1,2)[:,:l].flatten(0,1))
+        if bank.frozen_states:
+            fu = u[:,l:].flatten(0,1)
+            fa = logical.flatten(1,2)[:,l:].flatten(0,1)
+            for (oid,_), rows in bank.groups.items():
+                model = self.cache[oid]
+                if registry.recurrent(model):
+                    state = bank.frozen_states[model.cfg.name]
+                    sub = registry.record_action(gather_rows(state,rows),fu[rows],fa[rows])
+                    bank.frozen_states[model.cfg.name] = scatter_rows(state,rows,sub)
         buffer.both_actions[:, t].copy_(logical.flatten(1, 2))
         buffer.old_logp[:, t].copy_(lp.view(4, 2*e, 2)[:, :l])
         # After bucket checks this is the only per-step device-to-host transfer. It fences input reuse.
@@ -306,6 +375,8 @@ class Collector:
                                           rows=self.physical).reshape(-1, 2)
         bank.env.step_async_v4(*wire, **bank.options(offset=1), out=bank.spare)
         bank.pending = t
+        if self.packer is not None:
+            bank.prepared = self.packer.submit(bank._prepare)
 
     def _check_finite(self, *arrays):
         for x in arrays:
@@ -314,6 +385,16 @@ class Collector:
     def _values(self, critic, words, v, vs):
         for t in range(words.size(1)):
             pairs = words[:, t].reshape(4, 2, self.e, -1).transpose(1, 2).reshape(-1, 2, 3712)
+            if 0 < self.cfg.value_micro < len(pairs):
+                long, short = [], []
+                for part in pairs.split(self.cfg.value_micro):
+                    out = critic(part)
+                    long.append(out.value)
+                    short.append(out.short_value)
+                    self._check_finite(out.long_51, out.short_51, out.wdl)
+                v[:,t].copy_(torch.cat(long).view(4,-1))
+                vs[:,t].copy_(torch.cat(short).view(4,-1))
+                continue
             out = critic(pairs)
             v[:, t].copy_(out.value.reshape(4, -1))
             vs[:, t].copy_(out.short_value.reshape(4, -1))
@@ -331,6 +412,8 @@ class Collector:
         policy, critic = (deepcopy(m).eval().requires_grad_(False) for m in (self.actor, self.critic))
         _cache_expanded(policy)
         buf = RolloutBuffer(self.cfg, self.device)
+        if registry.recurrent(policy):
+            buf.sequences = SequenceRollout(self.cfg,self.device)
         self.caps = Counter()
         self.leaks = 0
         self.bad = torch.zeros((), dtype=torch.long, device=self.device)
@@ -369,6 +452,8 @@ class Collector:
                             buckets=dict(self.caps), verified_caps=sorted(self.verified_caps),
                             leak_seats=self.leaks,
                             leak_rate=self.leaks/max(1, int(batch.learner_valid.sum())), **counts)
+        if batch.sequences is not None:
+            self.metrics['state_reset_rows'] = int(batch.sequences.reset_before[:,:2].sum())
         self._poisoned = False
         return batch
 
@@ -382,6 +467,7 @@ class Collector:
         self._poisoned = True
         self._stack.close()
         self.cache.clear()
+        self.frozen_graph = None
 
     def __enter__(self):
         return self

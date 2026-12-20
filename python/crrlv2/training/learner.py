@@ -7,7 +7,8 @@ from contextlib import nullcontext
 import numpy as np
 import torch
 
-from . import ppo, ppg
+from . import ppo, ppg, sequences
+from ..models import world_model as wm
 from .schedules import training_schedule
 from ..models.primitives import precision, BF16
 
@@ -113,12 +114,23 @@ class Transaction:
     def __init__(self, learner, phase):
         self.owner, self.phase = learner, phase
         self.opt = learner.optimizers[phase]
+        self.reference = None
+        if phase != 'critic' and learner.magnet == 'rnad':
+            self.reference = [w.detach().clone() for w in learner.ema.parameters()]
+        self.spr = None
+        if phase != 'critic' and learner.spr_ema is not None:
+            self.spr = {k:v.clone() for k,v in learner.spr_ema.items()}
         self.saved = (self.opt.vector(), self.opt.m.clone(), self.opt.v.clone(), self.opt.t)
         self.rng = learner.rng, learner.critic_rng, random_state()
 
     def reject(self, nonfinite):
         p, self.opt.m, self.opt.v, self.opt.t = self.saved
         self.opt.set_vector(p)
+        if self.reference is not None:
+            torch._foreach_copy_(list(self.owner.ema.parameters()), self.reference)
+        if self.spr is not None:
+            for k,v in self.spr.items():
+                self.owner.spr_ema[k].copy_(v)
         self.opt.model.zero_grad(set_to_none=True)
         self.owner.rng, self.owner.critic_rng, state = self.rng
         restore_random(state)
@@ -151,15 +163,19 @@ def _macro(data, q, phase):
         keys = ('valid', 'short_valid', 'wdl_valid', 'is_replay')
     else:
         keys = ('packed', 'actions', 'valid')
-        if phase == 'ppg':
+        if phase == 'ppg' and 'wdl_valid' in data:
             keys += ('wdl_valid', 'delta_valid', 'spatial_valid')
     idx = torch.as_tensor(q, device=data['valid'].device)
-    b = {k: data[k].index_select(1, idx) for k in keys}
-    return ppo.critic_counts(b) if phase == 'critic' else ppo.actor_counts(b, phase == 'ppg')
+    b = {k:(data[k][...,:177] if k=='packed' and 'sequences' in data else data[k]).index_select(1,idx)
+         for k in keys}
+    return ppo.critic_counts(b) if phase == 'critic' else ppo.actor_counts(b, phase == 'ppg' and 'wdl_valid' in b)
 
 
 def microbatches(data, q, size):
     """Gather only the ticks needed for a chunk, preserving tick/shard/seat order."""
+    if 'sequences' in data:
+        yield from sequences.microbatches(data,q,size)
+        return
     c, _, e = data['valid'].shape
     width = max(1, size//(c*e))
     for i in range(0, len(q), width):
@@ -176,9 +192,38 @@ def microbatches(data, q, size):
 class Learner:
     def __init__(self, actor, critic, *, seed=642, macro_ticks=16, total_frames=6_000_000_000,
                  lr_scale=1., critic_epochs=1, ppg_every=None, actor_micro=384,
-                 critic_micro=512, magnet='none', alpha=.01, decay=.99, compile=False):
+                 critic_micro=512, magnet='none', alpha=.01, decay=.99, compile=False,
+                 cuda_graphs=False, fast_embedding=False, refresh_updates=50,
+                 aux_mode='legacy', aux_phase='ppg', actor_value_distill=True,
+                 spr_ema_decay=.99, spr_weight=.25, pub_spatial_weight=.20,
+                 pub_hp_weight=.10, belief_v2_weight=1.,
+                 seq_len=16, warmup_updates=150, schedule_frames=0, prior_decay_start=60_000_000,
+                 prior_decay_end=3_000_000_000, tile_decay_start=100_000_000, tile_decay_end=2_500_000_000,
+                 use_action_prior=True, leak_weight=.06, gate_entropy_beta=0., opt_entropy_beta=0.):
+        self.schedule_options = dict(warmup_updates=warmup_updates, schedule_frames=schedule_frames,
+                                     prior_decay_start=prior_decay_start, prior_decay_end=prior_decay_end,
+                                     tile_decay_start=tile_decay_start, tile_decay_end=tile_decay_end,
+                                     use_action_prior=use_action_prior)
+        self.aux_mode, self.aux_phase = aux_mode, aux_phase
+        self.aux_weights = dict(spr_weight=spr_weight, pub_spatial_weight=pub_spatial_weight,
+                                pub_hp_weight=pub_hp_weight, belief_v2_weight=belief_v2_weight)
+        self.spr_decay, self.spr_ema = spr_ema_decay, None
+        if aux_mode != 'legacy' or getattr(actor,'aux_mode','legacy') != 'legacy':
+            wm.install(actor,aux_mode,seed)
+        if aux_mode in wm.SPR:
+            self.spr_ema = {k:actor.p[k].detach().clone() for k in wm.TEACHER}
+        self.loss_options = dict(actor_value_distill=actor_value_distill,use_action_prior=use_action_prior, leak_weight=leak_weight,
+                                 gate_entropy_beta=gate_entropy_beta, opt_entropy_beta=opt_entropy_beta)
         self.actor, self.critic = actor, critic
+        self.seq_len = min(seq_len,macro_ticks)
         self.compile = compile
+        actor.fast_embedding = critic.fast_embedding = fast_embedding
+        self.graphs = None
+        if cuda_graphs:
+            from .graphs import ActorGraphs
+            if compile or not getattr(actor, 'stateful', False) or not next(actor.parameters()).is_cuda:
+                raise ValueError('CUDA graphs require an eager stateful CUDA Actor')
+            self.graphs = ActorGraphs(actor)
         # Keep parameter ownership, snapshot copies, RNG and optimizer transactions eager.
         self.train_actor = torch.compile(actor, dynamic=False, fullgraph=True) if compile else actor
         self.train_critic = torch.compile(critic, dynamic=False, fullgraph=True) if compile else critic
@@ -192,13 +237,29 @@ class Learner:
         self.rng, self.critic_rng = seed, seed_for(seed, 20)
         self.frames = self.update_index = 0
         self.rollbacks = dict(ppo=0, ppg=0, critic=0, nonfinite=0)
-        if magnet not in ('none', 'emagnet_fwd'):
-            raise ValueError(magnet)
+        if magnet not in ('none', 'emagnet_fwd', 'rnad') or type(refresh_updates) is not int or refresh_updates < 1:
+            raise ValueError('Invalid magnet or refresh period')
+        self.magnet, self.refresh_updates = magnet, refresh_updates
         self.ema = None if magnet == 'none' else deepcopy(actor).eval().requires_grad_(False)
         self.alpha, self.decay = alpha, decay
 
+    @torch.no_grad()
+    def _refresh_reference(self):
+        # Called after all transactions, using the completed update count. Keep
+        # storage addresses stable for already captured forward KL graphs.
+        if self.magnet != 'rnad' or not self.update_index or self.update_index % self.refresh_updates:
+            return False
+        torch._foreach_copy_(list(self.ema.parameters()),list(self.actor.parameters()))
+        return True
+
+    @torch.no_grad()
+    def _spr_commit(self):
+        if self.spr_ema is not None:
+            for k,v in self.spr_ema.items():
+                v.lerp_(self.actor.p[k],1-self.spr_decay)
+
     def schedule(self):
-        sch = training_schedule(self.update_index, self.frames, self.total_frames)
+        sch = training_schedule(self.update_index, self.frames, self.total_frames, **self.schedule_options)
         sch['lr'] *= self.lr_scale
         if self.ppg_every:
             sch['ppg_every'] = self.ppg_every
@@ -212,11 +273,26 @@ class Learner:
                      ppg_opt=self.actor_ppg_opt.state_dict(False), rng=self.rng, critic_rng=self.critic_rng,
                      frames=self.frames, update=self.update_index, rollbacks=dict(self.rollbacks),
                      schedule=self.schedule())
+        if self.spr_ema is not None:
+            state['spr_ema'] = {k:v.cpu().numpy().copy() for k,v in self.spr_ema.items()}
         if self.ema is not None:
             state['ema'] = host_params(self.ema)
+        if self.magnet == 'rnad':
+            # On CPU host_params may alias a live frozen reference.
+            state['ema'] = {k:v.copy() for k,v in state['ema'].items()}
+            state['rnad_refresh_updates'] = self.refresh_updates
         return state
 
     def load_state_dict(self, state):
+        expected = self.refresh_updates if self.magnet == 'rnad' else None
+        if state.get('rnad_refresh_updates') != expected:
+            raise ValueError('Magnet reference schedule mismatch')
+        if self.magnet == 'rnad':
+            anchor = state.get('ema',{})
+            if (set(anchor) != set(self.ema.p) or any(
+                    v.dtype != np.float32 or v.shape != self.ema.p[k].shape or not np.isfinite(v).all()
+                    for k,v in anchor.items())):
+                raise ValueError('Invalid periodic reference')
         self.actor_ppo_opt.load_state_dict(state['actor'])
         self.actor_ppg_opt.load_state_dict(state['ppg_opt'])
         self.critic_opt.load_state_dict(state['critic'])
@@ -225,21 +301,43 @@ class Learner:
         self.rollbacks = dict(state['rollbacks'])
         if self.ema is not None:
             load_params(self.ema, state['ema'])
+        if self.spr_ema is not None:
+            source = state['spr_ema']
+            if set(source) != set(self.spr_ema):
+                raise ValueError('SPR target keys changed')
+            for k,v in self.spr_ema.items():
+                a = source[k]
+                if a.dtype != np.float32 or a.shape != v.shape or not np.isfinite(a).all():
+                    raise ValueError('Invalid SPR target')
+                v.copy_(torch.from_numpy(a))
         if state['schedule'] != self.schedule():
             raise ValueError('schedule mismatch')
 
     @torch.no_grad()
+    def _evaluate(self, model, b):
+        def evaluate(batch):
+            out = sequences.forward(model,batch,False)
+            masks = ppo.legal_masks(batch['packed'])
+            return ppo.logps(out,*masks), masks
+        if self.graphs is not None and model is self.actor:
+            return self.graphs.evaluate(b,evaluate)
+        return evaluate(b)
+
+    @torch.no_grad()
     def _logp(self, model, b):
-        out = model(b['packed'], b['oracle'], auxiliary=False)
-        return ppo.logps(out, *ppo.legal_masks(b['packed']))
+        lp,_ = self._evaluate(model,b)
+        # A frozen anchor must outlive every replay, including final KL.
+        if self.graphs is not None and model is self.actor:
+            return tuple(t.clone() for t in lp)
+        return lp
 
     @torch.no_grad()
     def _score(self, data, q):
         n = _macro(data, q, 'ppo')
         result = 0.
         for b in microbatches(data, q, self.micro['ppo']):
-            lp = self._logp(self.actor, b)
-            _, k3 = ppo.policy_stats(lp, b, ppo.legal_masks(b['packed'])[0], n)
+            lp, masks = self._evaluate(self.actor,b)
+            _, k3 = ppo.policy_stats(lp,b,masks[0],n)
             result = result+torch.where(finite((*lp, b['old_logp'])), k3, torch.nan)
         return result.cpu().numpy()
 
@@ -247,35 +345,69 @@ class Learner:
         with precision(BF16) if self.compile else nullcontext():
             return self._accumulate(phase, data, q, sch, anchors)
 
+    def _backward(self, phase, b, n, beta_prior, beta_tile, anchor):
+        if phase == 'critic':
+            out = self.train_critic(b['u'])
+            loss, terms = ppo.critic_loss(out, b, n)
+            tensors = [out.long_51, out.short_51, out.wdl]
+        else:
+            out = sequences.forward(self.train_actor,b,True)
+            tensors = [out.act, out.tile, out.aux_val, out.zloss_act, out.zloss_tile]
+            if phase == 'ppo':
+                ema = self._logp(self.ema, b) if self.ema is not None else None
+                loss, terms = ppo.ppo_loss(out, b, n, beta_prior, beta_tile,
+                                           ema=ema, alpha=self.alpha, **self.loss_options)
+                tensors.extend((b['old_logp'], b['adv']))
+            else:
+                loss, terms = ppg.ppg_loss(out, b, n, anchor, aux_mode=self.aux_mode,
+                                           actor_value_distill=self.loss_options['actor_value_distill'])
+                tensors.extend((out.aux_belief, out.aux_spatial, *anchor))
+            if self.aux_mode != 'legacy' and self.aux_phase == phase:
+                from .auxiliary import loss as auxiliary_loss
+                base = 10 if phase=='ppg' and 'wdl_valid' in b else 7
+                extra, info = auxiliary_loss(self.actor,out,b,n[base:],self.aux_weights)
+                # PPO is deliberately lighter. The surrogate and its ratio are untouched.
+                loss = loss + extra*(.1 if phase=='ppo' else 1.)
+                terms.update(info,aux_loss=extra)
+        ok = finite(tensors)
+        loss.backward()
+        return ok, {k:x.detach() for k,x in dict(terms,loss=loss).items()}
+
     def _accumulate(self, phase, data, q, sch, anchors):
         opt = self.optimizers[phase]
         n = _macro(data, q, phase)
+        if self.aux_mode != 'legacy' and phase == self.aux_phase:
+            from . import auxiliary
+            if self.spr_ema is not None and 'wm_z' not in data:
+                auxiliary.teacher_targets(self.spr_ema,data)
+            idx = torch.as_tensor(q,device=n.device)
+            n = torch.cat((n,auxiliary.extra_counts(data,idx)))
         opt.model.zero_grad(set_to_none=True)
         if not bool(n[ppo.VALID if phase == "ppg" else 0]):
             return dict(good=True, signal=False)
         stats = {}
         ok = torch.ones((), dtype=torch.bool, device=n.device)
+        graph = self.graphs if phase != 'critic' else None
+        if graph is not None and not graph.begin():
+            graph = None
+        rates = (sch['beta_prior'], sch['beta_tile']) if phase == 'ppo' else (0., 0.)
+        if graph is not None:
+            betas = n.new_tensor(rates)
+            def captured(batch):
+                anchor = (batch['ref_act'],batch['ref_tile']) if phase=='ppg' else None
+                prior,tile = batch['betas'].unbind() if phase=='ppo' else (0.,0.)
+                return self._backward(phase,batch,batch['counts'],prior,tile,anchor)
         for i, b in enumerate(microbatches(data, q, self.micro[phase])):
-            if phase == 'critic':
-                out = self.train_critic(b['u'])
-                loss, terms = ppo.critic_loss(out, b, n)
-                tensors = [out.long_51, out.short_51, out.wdl]
-            else:
-                out = self.train_actor(b['packed'], b['oracle'], auxiliary=True)
-                tensors = [out.act, out.tile, out.aux_val, out.zloss_act, out.zloss_tile]
-                if phase == 'ppo':
-                    ema = self._logp(self.ema, b) if self.ema is not None else None
-                    loss, terms = ppo.ppo_loss(out, b, n, sch['beta_prior'], sch['beta_tile'],
-                                               ema=ema, alpha=self.alpha)
-                    tensors.extend((b['old_logp'], b['adv']))
-                else:
-                    loss, terms = ppg.ppg_loss(out, b, n, anchors[i])
-                    tensors.extend((out.aux_belief, out.aux_spatial, *anchors[i]))
-            ok &= finite(tensors)
-            loss.backward()
-            for k, x in dict(terms, loss=loss).items():
-                stats[k] = stats.get(k, 0.)+x.detach()
-            del out, loss, terms, tensors
+            anchor = anchors[i] if anchors is not None else None
+            result = None
+            if graph is not None:
+                result = graph.backward(phase,b,n,betas,anchor,i==0,captured)
+            if result is None:
+                result = self._backward(phase,b,n,*rates,anchor)
+            good, values = result
+            ok &= good
+            for k,x in values.items():
+                stats[k] = stats.get(k, 0.)+x
         norm, good = opt.step(sch['lr']*(2 if phase == 'critic' else 1))
         opt.model.zero_grad(set_to_none=True)
         signal = n[ppo.VALID if phase == 'ppg' else 0] > 0
@@ -311,9 +443,10 @@ class Learner:
                     metrics['ppo_rejected_k3'] = k3.tolist()
                 tx.reject(not np.isfinite(k3).all())
                 break
+            self._spr_commit()
             result['k3'] = k3.tolist()
             self.rng = seed_for(self.rng, 11)
-            if self.ema is not None:
+            if self.magnet == 'emagnet_fwd':
                 with torch.no_grad():
                     torch._foreach_lerp_(list(self.ema.parameters()), list(self.actor.parameters()), 1-self.decay)
             records.append(result)
@@ -331,8 +464,8 @@ class Learner:
         total = count = 0.
         for q, reference in zip(groups, anchors):
             for b, anchor in zip(microbatches(data, q, self.micro['ppg']), reference):
-                lp = self._logp(self.actor, b)
-                sums, n = ppg.ppg_kl_sums(anchor, lp, *ppo.legal_masks(b['packed']), b['valid'])
+                lp, masks = self._evaluate(self.actor,b)
+                sums, n = ppg.ppg_kl_sums(anchor,lp,*masks,b['valid'])
                 total = total+torch.where(finite((*lp, *anchor)), sums.double(), torch.nan)
                 count = count+n
         return (total/count.clamp_min(1.)).cpu().numpy()
@@ -348,6 +481,7 @@ class Learner:
                 tx.reject(True)
                 return
             if result['signal']:
+                self._spr_commit()
                 self.rng = seed_for(self.rng, 12)
                 records.append(result)
         kl = self._post_kl(data, groups, anchors)
@@ -395,25 +529,49 @@ class Learner:
         actor['adv'], moments = normalize_advantages(actor['adv'], free)
         metrics['adv_moments'] = moments.tolist()
         rng = np.random.default_rng(seed_for(self.rng, 10))
-        groups = [rng.permutation(g) for g in rng.permutation(np.arange(t).reshape(-1, self.K))]
-        probe = self._score(actor, groups[0][:1])
+        # Separate target dictionaries once per update. In particular PPO's graph
+        # signature is constant across PPG boundaries and never stages PPG labels.
+        policy_data = auxiliary_data = actor
+        if self.aux_mode != 'legacy':
+            keys = ('packed','oracle','actions','old_logp','valid','adv','g','sequences')
+            policy_data = {k:actor[k] for k in keys if k in actor}
+            if self.aux_phase=='ppo':
+                for k,v in actor.items():
+                    if k.startswith(('wm_','bv_')) or k=='visible_hp_delta':
+                        policy_data[k] = v
+                auxiliary_data = {k:v for k,v in actor.items() if k not in policy_data or k in keys}
+        if 'sequences' in actor:
+            if min(t//2,actor['sequences'].length) != min(t//2,self.seq_len):
+                raise ValueError('Collector and learner sequence lengths differ')
+            groups = sequences.groups(t,self.K,self.seq_len,rng)
+            probe = self._score(policy_data, groups[0])
+        else:
+            groups = [rng.permutation(g) for g in rng.permutation(np.arange(t).reshape(-1, self.K))]
+            probe = self._score(actor, groups[0][:1])
         metrics['mb0_k3'] = probe.tolist() if np.isfinite(probe).all() else None
         if metrics['mb0_k3'] is None:
             self.rollbacks['ppo'] += 1
             self.rollbacks['nonfinite'] += 1
         else:
-            self._ppo(actor, groups, sch, metrics)
+            self._ppo(policy_data, groups, sch, metrics)
         torch.cuda.synchronize()
         first = perf_counter()
         if self.need_aux() and metrics['actor_steps']:
-            self._ppg(actor, groups, sch, metrics)
+            self._ppg(auxiliary_data, groups, sch, metrics)
         torch.cuda.synchronize()
         second = perf_counter()
         self._critic(critic, sch, metrics)
         torch.cuda.synchronize()
+        if self.aux_mode != 'legacy':
+            metrics.update(aux_mode=self.aux_mode,aux_phase=self.aux_phase,
+                           PrivStateAux=self.aux_mode in wm.BELIEF,
+                           OppActionCond=self.aux_mode=='spr_both',
+                           ActorValueDistill=self.loss_options['actor_value_distill'])
         metrics.update(ppo_s=first-start, ppg_s=second-first if metrics['ppg_attempted'] else 0.,
                        critic_s=perf_counter()-second)
         self.update_index += 1
+        if self.magnet == 'rnad':
+            metrics['rnad_refreshed'] = self._refresh_reference()
         self.frames += int(actor['valid'].sum())
         metrics.update(update=self.update_index, frames=self.frames,
                        rollback={k: v-before[k] for k, v in self.rollbacks.items()})

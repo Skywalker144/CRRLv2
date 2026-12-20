@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import math
 
 from .env.decks import POOLS, CLASSIC6
-from .models import ApexConfig
+from .models.registry import A1, PROFILES, profile_name
 from .env.schema import Observation
 from .training.rollout import RolloutConfig
 
@@ -55,13 +55,72 @@ class TrainConfig:
     reaction_delay_ticks: int = 0
     strict_human_obs: bool = False
 
+    warmup_updates: int = 150
+    schedule_frames: int = 0
+    prior_decay_start: int = 60_000_000
+    prior_decay_end: int = 3_000_000_000
+    tile_decay_start: int = 100_000_000
+    tile_decay_end: int = 2_500_000_000
+    use_action_prior: bool = True
+    leak_weight: float = .06
+    gate_entropy_beta: float = 0.
+    opt_entropy_beta: float = 0.
+    sharp_start_frames: int = 800_000_000
+    adaptive_start_frames: int = 800_000_000
+    adaptive_min_pairs: int = 200
+    seq_len: int = 16
+    aux_mode: str = 'legacy'
+    aux_phase: str = 'ppg'
+    actor_value_distill: bool = True
+    spr_ema_decay: float = .99
+    spr_weight: float = .25
+    pub_spatial_weight: float = .20
+    pub_hp_weight: float = .10
+    belief_v2_weight: float = 1.
+    fast_data: bool = False
+    cuda_graphs: bool = False
+    fast_embedding: bool = False
+    value_micro: int = 0
+    prepack: bool = False
+    frozen_graph_rows: int = 0
+    refresh_updates: int = 50
+    replay_mix_frac: float = .05
+    gae_lambda_policy: float = .99
+    gae_lambda_value: float = .99
+    critic_ghost_horizon: int = 60
+
     @property
     def observation(self):
         return Observation(self.command_delay_ticks, self.use_oracle, self.use_phys_ghost,
                            self.use_observer_ledger, self.reaction_delay_ticks, self.strict_human_obs)
 
     def __post_init__(self):
-        ApexConfig(self.profile)
+        profile_name(self.profile)
+        for field, upper in (('replay_mix_frac', .5), ('gae_lambda_policy', 1.), ('gae_lambda_value', 1.)):
+            x = getattr(self, field)
+            if type(x) not in (int, float) or not 0 <= x <= upper:
+                raise ValueError(f'{field} must be in [0, {upper}]')
+        from .models.world_model import MODES
+        if (self.aux_mode not in MODES or self.aux_phase not in ('ppo','ppg')
+                or not 0 <= self.spr_ema_decay < 1
+                or any(not 0 <= x < math.inf for x in (self.spr_weight,self.pub_spatial_weight,
+                                                        self.pub_hp_weight,self.belief_v2_weight))):
+            raise ValueError('Invalid auxiliary configuration')
+        if self.aux_mode != 'legacy' and self.profile not in PROFILES:
+            raise ValueError('Wave 3 heads require a recurrent A1 profile')
+        if self.aux_mode == 'legacy' and self.aux_phase != 'ppg':
+            raise ValueError('Legacy auxiliary heads belong to PPG')
+        if self.cuda_graphs and (self.profile not in PROFILES or self.compile):
+            raise ValueError('CUDA graph training requires an eager A1 research profile')
+        if self.seq_len < 1:
+            raise ValueError('Expected positive seq_len')
+        if self.profile in PROFILES:
+            if self.observation != A1:
+                raise ValueError('Research profiles require A1')
+            if min(self.seq_len, self.ticks//2) > self.macro_ticks:
+                raise ValueError('A bank chunk cannot exceed the macro tick budget')
+            if self.seq_len < self.macro_ticks and self.macro_ticks % self.seq_len:
+                raise ValueError('seq_len must divide macro_ticks when smaller')
         if self.observation != Observation() and self.export_every:
             raise ValueError('Deployment export requires the default observation contract')
         self.rollout()
@@ -80,9 +139,17 @@ class TrainConfig:
                 or min(self.ppg_every, self.export_every, self.max_pure_actors, self.export_milestone_every) < 0 or self.lr_scale not in (1., .5, .25)
                 or not 0 <= self.sharp_frac <= 1):
             raise ValueError('invalid schedule or geometry')
-        if self.export_every and ApexConfig(self.profile).name != 'apex_18m_7way':
+        if (min(self.warmup_updates, self.schedule_frames, self.sharp_start_frames,
+                self.adaptive_start_frames, self.adaptive_min_pairs) < 0
+                or not 0 <= self.prior_decay_start < self.prior_decay_end
+                or not 0 <= self.tile_decay_start < self.tile_decay_end
+                or any(not 0 <= x < math.inf for x in
+                       (self.leak_weight, self.gate_entropy_beta, self.opt_entropy_beta))):
+            raise ValueError('invalid decay, league or regularization settings')
+        if self.export_every and profile_name(self.profile) != 'apex_18m_7way':
             raise ValueError('deployment export requires apex_18m')
-        if (self.mode not in ('none', 'emagnet_fwd') or not 0 <= self.decay < 1
+        if (self.mode not in ('none', 'emagnet_fwd', 'rnad') or not 0 <= self.decay < 1
+                or type(self.refresh_updates) is not int or self.refresh_updates < 1
                 or not math.isfinite(self.alpha) or self.alpha < 0):
             raise ValueError('invalid magnet settings')
 
@@ -90,10 +157,24 @@ class TrainConfig:
         return RolloutConfig(self.envs_per_chip, self.ticks, self.workers, self.seed, self.pool,
                              self.deck, self.exclude7, self.exclude8, oracle_mode=3 if self.use_oracle else 0,
                              command_delay_ticks=self.command_delay_ticks,
-                             reaction_delay_ticks=self.reaction_delay_ticks, strict_human_obs=self.strict_human_obs)
+                             reaction_delay_ticks=self.reaction_delay_ticks, strict_human_obs=self.strict_human_obs,
+                             seq_len=min(self.seq_len,self.macro_ticks),value_micro=self.value_micro,
+                             prepack=self.prepack, frozen_graph_rows=self.frozen_graph_rows,
+                             critic_ghost_horizon=self.critic_ghost_horizon)
 
     def learner(self):
-        return dict(seed=self.seed, macro_ticks=self.macro_ticks, total_frames=self.total_frames,
+        return dict(seed=self.seed, macro_ticks=self.macro_ticks, seq_len=min(self.seq_len,self.macro_ticks), total_frames=self.total_frames,
                     lr_scale=self.lr_scale, critic_epochs=self.critic_epochs, ppg_every=self.ppg_every,
                     actor_micro=self.actor_micro, critic_micro=self.critic_micro,
-                    magnet=self.mode, alpha=self.alpha, decay=self.decay, compile=self.compile)
+                    warmup_updates=self.warmup_updates, schedule_frames=self.schedule_frames,
+                    prior_decay_start=self.prior_decay_start, prior_decay_end=self.prior_decay_end,
+                    tile_decay_start=self.tile_decay_start, tile_decay_end=self.tile_decay_end,
+                    use_action_prior=self.use_action_prior, leak_weight=self.leak_weight,
+                    gate_entropy_beta=self.gate_entropy_beta, opt_entropy_beta=self.opt_entropy_beta,
+                    magnet=self.mode, alpha=self.alpha, decay=self.decay, compile=self.compile,
+                    refresh_updates=self.refresh_updates,
+                    aux_mode=self.aux_mode, aux_phase=self.aux_phase, actor_value_distill=self.actor_value_distill,
+                    spr_ema_decay=self.spr_ema_decay, spr_weight=self.spr_weight,
+                    pub_spatial_weight=self.pub_spatial_weight, pub_hp_weight=self.pub_hp_weight,
+                    belief_v2_weight=self.belief_v2_weight,
+                    cuda_graphs=self.cuda_graphs, fast_embedding=self.fast_embedding)

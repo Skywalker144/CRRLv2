@@ -1,4 +1,4 @@
-"""Pure zero-sum GAE (lambda=0.99, zero PBRS), light 5% TerminalReplay and PPG aux targets."""
+"""Pure zero-sum GAE, Critic-only terminal replay and PPG auxiliary targets."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -56,8 +56,10 @@ class Returns:
     gs: np.ndarray
 
 
-def compute_returns(rollout) -> Returns:
+def compute_returns(rollout, *, lam_policy=LAMBDA_POLICY, lam_value=LAMBDA_VALUE) -> Returns:
     """100% pure zero-sum terminal +-1 returns (no tower-HP PBRS bias)."""
+    if not (0 <= lam_policy <= 1 and 0 <= lam_value <= 1):
+        raise ValueError('GAE lambdas must be in [0, 1]')
     r = rollout
     p = np.asarray(r["first_side"], np.int32)
     sign = 1 - 2 * p
@@ -76,9 +78,9 @@ def compute_returns(rollout) -> Returns:
     rs = r["short_rewards"] if "short_rewards" in r else short_reward(r["prev_hp"], r["curr_hp"], r["prev_crowns"],
                       r["curr_crowns"], r["wasted"], sign)
     v, vs = np.asarray(r["v"], np.float64), np.asarray(r["vs"], np.float64)
-    adv = gae(winner, v, r["tail_v"], done, valid, gamma=GAMMA, lam=LAMBDA_POLICY)
-    av = gae(winner, v, r["tail_v"], done, valid, gamma=GAMMA, lam=LAMBDA_VALUE)
-    avs = gae(rs, vs, r["tail_vs"], done, valid, gamma=SHORT_GAMMA, lam=LAMBDA_VALUE)
+    adv = gae(winner, v, r["tail_v"], done, valid, gamma=GAMMA, lam=lam_policy)
+    av = gae(winner, v, r["tail_v"], done, valid, gamma=GAMMA, lam=lam_value)
+    avs = gae(rs, vs, r["tail_vs"], done, valid, gamma=SHORT_GAMMA, lam=lam_value)
     g = np.where(valid, np.clip(v + av, -1.0, 1.0), 0.0)
     gs = np.where(valid, np.clip(vs + avs, -1.5, 1.5), 0.0)
     return Returns(valid, winner, adv, g, gs)
@@ -89,9 +91,20 @@ def _learners(array, signed=False):
     return np.concatenate((array, -second if signed else second), axis=2)
 
 
+# Prefix contains token headers, tick, HP and positions. The remaining
+# words supply only private belief and occupied-cell labels.
+_LABEL_WORDS = (*range(240), 384+32*100+15,
+                *(384+32*i+11 for i in range(88,92)),
+                *(384+32*i+j for i in range(46,88) for j in range(8)))
+
+
 def _feature(packed, start, end, column):
     off = 384 + column // 2
-    w = packed[..., off + 32 * start:off + 32 * end:32]
+    if packed.shape[-1] == len(_LABEL_WORDS):
+        first = _LABEL_WORDS.index(off + 32 * start)
+        w = packed[..., first:first+end-start]
+    else:
+        w = packed[..., off + 32 * start:off + 32 * end:32]
     bits = w & np.uint32(0xffff0000) if column & 1 else w << np.uint32(16)
     return bits.view(np.float32)
 
@@ -111,7 +124,10 @@ def belief_labels(packed, valid):
 
 def _occupied_cells(packed):
     heads = packed[..., 46:88]
-    dynamic = packed[..., 384 + 46 * 32:384 + 88 * 32].reshape(*heads.shape, 32)
+    if packed.shape[-1] == len(_LABEL_WORDS):
+        dynamic = packed[..., -42*8:].reshape(*heads.shape,8)
+    else:
+        dynamic = packed[..., 384 + 46 * 32:384 + 88 * 32].reshape(*heads.shape, 32)
     hits = np.nonzero(heads & 65536)
     coord = packed[..., 198:240][hits]
     x, y = (coord & 65535).astype(np.int32), (coord >> 16).astype(np.int32)
@@ -150,11 +166,12 @@ def _future_valid(r, valid, steps):
     return mask
 
 
-def auxiliary_labels(rollout, valid):
+def auxiliary_labels(rollout, valid, *, legacy=True):
     c, t, e = valid.shape
     rows = e + e // 2
     u = rollout["packed"][:, :, :rows]
-    hand, elx = belief_labels(u, _learners(valid))
+    if legacy:
+        hand, elx = belief_labels(u, _learners(valid))
     delta_valid = _learners(_future_valid(rollout, valid, 20))
     delta = np.zeros_like(delta_valid, dtype=np.int32)
     if t > 40:
@@ -177,18 +194,23 @@ def auxiliary_labels(rollout, valid):
                     spatial[chip, pos, row, cell, 4 * h + channel] = 1
                 else:
                     spatial[chip, pos[ok], row[ok], cell[ok], 4 * h + channel[ok]] = 1
-    return dict(opp_hand=hand, opp_elx=elx, delta_hp=delta, delta_valid=delta_valid,
-                spatial=spatial, spatial_valid=spatial_valid)
+    result = dict(delta_hp=delta, delta_valid=delta_valid, spatial=spatial, spatial_valid=spatial_valid)
+    return dict(opp_hand=hand,opp_elx=elx,**result) if legacy else result
 
 
-def host_rollout(batch):
+def host_rollout(batch, *, compact=False, need_aux=True):
     """One host copy of packets for labels and reservoir sampling. Actor stays on device."""
     def host(x):
         return x.detach().cpu().numpy()
     side = host(batch.first_side)
     outcome = host(batch.rewards).astype(np.int32)*(1-2*side.astype(np.int32))
     # Labels, reservoir and both value targets follow the current state.
-    return dict(packed=host(batch.critic_packed).view(np.uint32), first_side=side, winner=outcome,
+    words = batch.critic_packed
+    if compact and need_aux:
+        index = torch.tensor(_LABEL_WORDS,device=words.device)
+        words = words[:,:,:batch.oracle.size(2)].index_select(-1,index)
+    u = host(words).view(np.uint32) if not compact or need_aux else None
+    return dict(packed=u, first_side=side, winner=outcome,
                 stale_rejected=host(batch.stale_rejected),
                 done=host(batch.dones), fault=host(batch.faults), accepted=host(batch.accepted),
                 short_rewards=host(batch.short_rewards), episode_id=host(batch.episode_id),
@@ -196,28 +218,48 @@ def host_rollout(batch):
                 tail_v=host(batch.tail_v), tail_vs=host(batch.tail_vs))
 
 
-def prepare_targets(batch, replay: TerminalReplay, *, seed, critic_k=8, need_aux=True):
-    r = host_rollout(batch)
+def prepare_targets(batch, replay: TerminalReplay, *, seed, critic_k=8, need_aux=True, fast_data=False,
+                    aux_mode='legacy', aux_phase='ppg', spr_ema=None, replay_mix_frac=.05,
+                    gae_lambda_policy=LAMBDA_POLICY, gae_lambda_value=LAMBDA_VALUE):
+    private = need_aux and aux_mode not in ('spr_self','spr_both')
+    r = host_rollout(batch,compact=fast_data,need_aux=private)
     u = r["packed"]
     c, t, e = r["done"].shape
     rows = e + e//2
-    returns = compute_returns(r)
+    returns = compute_returns(r, lam_policy=gae_lambda_policy, lam_value=gae_lambda_value)
     valid = returns.valid
     wdl_valid = valid & r["done"]
     actor = dict(packed=batch.packed[:, :, :rows], oracle=batch.oracle, actions=batch.actions,
                  old_logp=batch.old_logp, valid=batch.learner_valid,
                  adv=_learners(returns.adv, True).astype(np.float32),
                  g=_learners(returns.g, True).astype(np.float32))
-    if need_aux:
+    if private:
         actor.update(wdl=1 + _learners(returns.winner, True), wdl_valid=_learners(wdl_valid),
-                     **auxiliary_labels(r, valid))
+                     **auxiliary_labels(r, valid,legacy=aux_mode=='legacy'))
+    if aux_mode != 'legacy' and (need_aux or aux_phase=='ppo'):
+        from . import auxiliary
+        actor.update(auxiliary.labels(batch,aux_mode))
+        if 'wm_valid' in actor and spr_ema is not None:
+            auxiliary.teacher_targets(spr_ema,actor)
     # Keep replay patches entirely separate from the GPU actor ring.
-    pair = u.reshape(c, t, 2, e, STRIDE_U32).swapaxes(2, 3)
+    if fast_data:
+        pair = batch.critic_packed.view(c,t,2,e,STRIDE_U32).transpose(2,3)
+        def fetch(index):
+            idx = tuple(torch.as_tensor(a, device=pair.device) for a in index)
+            return pair[idx].cpu().numpy().view(np.uint32)
+    else:
+        pair = u.reshape(c, t, 2, e, STRIDE_U32).swapaxes(2, 3)
     critic = dict(u=pair, y=returns.g.astype(np.float32), gs=returns.gs.astype(np.float32),
                   wdl=1+returns.winner, valid=valid, short_valid=valid.copy(),
                   wdl_valid=wdl_valid.copy(), is_replay=np.zeros_like(valid))
-    inserted = replay.observe(r, returns, pair)
-    mix_replay(critic, replay, seed, critic_k)
+    inserted = replay.observe(r, returns, fetch if fast_data else pair)
+    patch = mix_replay(critic, replay, seed, critic_k, write_u=not fast_data, max_frac=replay_mix_frac)
+    if fast_data and patch is not None:
+        # On-policy data may alias the Actor ring. Never let replay mutate it.
+        slots, draws, packets = patch
+        idx = tuple(torch.as_tensor(a,device=pair.device) for a in slots)
+        critic["u"] = pair.clone(memory_format=torch.contiguous_format)
+        critic["u"][idx] = torch.from_numpy(packets[draws].view(np.int32)).to(pair.device)
     device = batch.packed.device
     for group in (actor, critic):
         for k, v in group.items():
@@ -225,6 +267,8 @@ def prepare_targets(batch, replay: TerminalReplay, *, seed, critic_k=8, need_aux
                 if v.dtype == np.uint32:
                     v = v.view(np.int32)
                 group[k] = torch.from_numpy(v).to(device, non_blocking=True)
+    if batch.sequences is not None:
+        actor['sequences'] = batch.sequences
     candidates = int(_learners(valid).sum())
     metrics = dict(
         valid_seats=candidates, valid_transitions=int(valid.sum()),
@@ -236,4 +280,7 @@ def prepare_targets(batch, replay: TerminalReplay, *, seed, critic_k=8, need_aux
         replay_inserted=inserted, replay_size=len(replay),
         replay_samples=int(critic["is_replay"].sum()),
     )
+    if aux_mode != 'legacy':
+        metrics.update(aux_mode=aux_mode,PrivStateAux=aux_mode in ('belief_v2','hybrid'),
+                       OppActionCond=aux_mode=='spr_both')
     return actor, critic, metrics

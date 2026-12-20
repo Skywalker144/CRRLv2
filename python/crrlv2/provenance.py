@@ -1,6 +1,6 @@
 """Run identities bind initialization, effective settings, learner and native ABI."""
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, fields
 import fcntl
 import hashlib
 import json
@@ -20,6 +20,18 @@ from .training.rng import RNG_VERSION
 def effective_config(cfg, saved=None):
     # Preserve the exact historical wire dictionary and run_id across resume.
     current = asdict(cfg)
+    if saved is not None:
+        extensions = {'replay_mix_frac','gae_lambda_policy','gae_lambda_value','critic_ghost_horizon',
+                      'refresh_updates','aux_mode','aux_phase','actor_value_distill','spr_ema_decay','spr_weight',
+                      'pub_spatial_weight','pub_hp_weight','belief_v2_weight',
+                      'value_micro', 'prepack', 'frozen_graph_rows',
+                      'fast_data', 'cuda_graphs', 'fast_embedding', 'seq_len', 'warmup_updates', 'schedule_frames', 'prior_decay_start', 'prior_decay_end',
+                      'tile_decay_start', 'tile_decay_end', 'use_action_prior', 'leak_weight',
+                      'gate_entropy_beta', 'opt_entropy_beta', 'sharp_start_frames',
+                      'adaptive_start_frames', 'adaptive_min_pairs'}
+        for f in fields(cfg):
+            if f.name in extensions and f.name not in saved and current[f.name] == f.default:
+                del current[f.name]
     if saved is not None and not (cfg.reaction_delay_ticks or cfg.strict_human_obs):
         prior = {k:v for k,v in current.items() if k not in ('reaction_delay_ticks', 'strict_human_obs')}
         if prior == saved:
@@ -35,6 +47,10 @@ def fingerprints(cfg=None):
     with Engine() as tables:
         engine = tables.hashes_v4()
     versions = {} if cfg is None or cfg.observation == Observation() else cfg.observation.versions
+    if cfg is not None:
+        from .models.registry import PROFILES, layout_digest
+        if cfg.profile in PROFILES:
+            versions = dict(versions, policy_layout=layout_digest(cfg.profile))
     return dict(**versions, engine=engine, contract=CONTRACT, inventory=ASSET_SHA256,
                 classic=digest(ASSET.with_name('classic6.json')), rng=RNG_VERSION,
                 torch=str(torch.__version__), algorithm='crrlv2-phase4-audit-v1')

@@ -1,5 +1,6 @@
 """Upstream per-episode reservoirs, persisted only after clean terminals."""
 from dataclasses import dataclass, field
+from fractions import Fraction
 
 import numpy as np
 
@@ -90,6 +91,19 @@ class TerminalReplay:
         last = np.full((len(start), min(k, int(age.max()) + 1)), -1, np.int64)
         np.maximum.at(last, (seg[rep], take[rep]), ix[rep])
         ends = stop - 1
+        # Device-backed rollouts materialize only the final reservoir choices.
+        # Preserve the CPU sampling order, including open games spanning updates.
+        if callable(paired):
+            chosen = last[last >= 0]
+            src = np.unravel_index(pos[chosen], valid.shape)
+            sampled = paired(src)
+            lookup = np.full(len(pos), -1, np.int64)
+            lookup[chosen] = np.arange(len(chosen))
+            def packet(q):
+                return sampled[lookup[q]]
+        else:
+            def packet(q):
+                return paired[np.unravel_index(pos[q], valid.shape)]
         chip, time_i, row = np.unravel_index(pos[ends], valid.shape)
         order = np.lexsort((row, chip, time_i))
         finished = order[done[ends[order]]]
@@ -109,8 +123,8 @@ class TerminalReplay:
             src = np.unravel_index(pos[q], returns.winner.shape)
             self._data["decision_index"][rows] = r["decision_index"][src]
             packets = self._data["u"]
-            for dst, idx in zip(rows, zip(*src)):
-                packets[dst] = paired[idx]
+            for dst, take_i in zip(rows, q):
+                packets[dst] = packet(take_i)
             for i in np.flatnonzero(~fresh):
                 sample = games[grp[i]].saved[cols[i]]
                 self._data["decision_index"][dest[i]] = sample["decision_index"]
@@ -135,10 +149,10 @@ class TerminalReplay:
                     idx = np.unravel_index(pos[q], valid.shape)
                     di = r["decision_index"][idx]
                     if j == len(game.saved):
-                        game.saved.append(dict(decision_index=di, u=paired[idx].copy()))
+                        game.saved.append(dict(decision_index=di, u=packet(q).copy()))
                     else:
                         game.saved[j]["decision_index"] = di
-                        game.saved[j]["u"][:] = paired[idx]
+                        game.saved[j]["u"][:] = packet(q)
             self._pending[slots[i]] = game
         return committed
 
@@ -164,14 +178,19 @@ class TerminalReplay:
 
 
 def mix_replay(online, replay: TerminalReplay, seed, critic_k, *, write_u=True, max_frac=0.05):
-    """Mix up to 5% terminal replay into Critic batches (ramped over first 4096 samples)."""
+    """Mix terminal replay into Critic batches (ramped over first 4096 samples)."""
     c, t, e = online["valid"].shape
-    if not len(replay) or max_frac <= 0:
+    if not 0 <= max_frac <= .5:
+        raise ValueError('Replay fraction must be in [0, 0.5]')
+    if not len(replay) or not max_frac:
         return None
     rng = np.random.default_rng(seed)
     chosen = []
-    scale = int(round(1.0 / max_frac))
-    numerator, denominator = min(len(replay), 4096), scale * 4096
+    # Preserve the exact 1/20 carry and RNG draws at the default, including
+    # the reservoir ramp. Reciprocal rounding would map e.g. .4 to .5.
+    frac = Fraction(str(max_frac))
+    numerator = frac.numerator * min(len(replay), 4096)
+    denominator = frac.denominator * 4096
     carry = denominator // 2
     for i in range(t):
         ix = np.flatnonzero(online["valid"][:, i])
