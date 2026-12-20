@@ -28,15 +28,17 @@ class PolicyOutput:
 
 
 class ApexActor(nn.Module):
+    fast_embedding = False
+
     def __init__(self, cfg=ApexConfig(), *, seed=0, mode=BF16, command_delay_ticks=20,
                  use_oracle=True, use_phys_ghost=True, use_observer_ledger=True,
-                 reaction_delay_ticks=0, strict_human_obs=False):
+                 reaction_delay_ticks=0, strict_human_obs=False, use_action_prior=True):
         super().__init__()
         self.cfg = ApexConfig(cfg) if isinstance(cfg, str) else cfg
         self.mode = mode
         self.observation = Observation(command_delay_ticks, use_oracle, use_phys_ghost, use_observer_ledger,
                                        reaction_delay_ticks, strict_human_obs)
-        weights = _actor_parameters(self.cfg, np.random.default_rng(seed))
+        weights = _actor_parameters(self.cfg, np.random.default_rng(seed), use_action_prior=use_action_prior)
         self.p = nn.ParameterDict({k: nn.Parameter(torch.from_numpy(v)) for k, v in weights.items()})
         tab = torch.from_numpy(load_static_table(WEIGHTS/"static_tab_v4.npy", CONTRACT["static_tab_sha256"]))
         self.register_buffer('static', tab.clamp(-4, 4).bfloat16().float())
@@ -61,7 +63,9 @@ class ApexActor(nn.Module):
         dyn = u[:, 384:3200].view(torch.bfloat16).reshape(-1, 88, 64).float()
         loc = torch.arange(88, device=h.device)
         idx = torch.where((loc >= 1) & (loc <= 4) & (ids == 124), 229 + (dyn[..., 16] > 0).long(), ids)
-        x = torch.cat((dyn, self.static[idx], self.p["0_input/ids"][ids]), -1)
+        table = self.p["0_input/ids"]
+        embedded = F.embedding(ids,table) if self.fast_embedding and torch.is_grad_enabled() else table[ids]
+        x = torch.cat((dyn, self.static[idx], embedded), -1)
         now = _xy(u[:, 192:240], valid[:, 40:])
         future = _xy(u[:, 240:288], valid[:, 40:] & (dyn[:, 40:, 41] != 0))
         edge = ((h[:, 40:] >> 24) & 255) - 1
@@ -106,7 +110,7 @@ class ApexActor(nn.Module):
             out = self._policy(u, o, mode, aux, return_features)
             return restore(out, u, flip, tie) if exact_z2 else out
 
-    def _policy(self, u_t, o_t, mode, auxiliary, return_features):
+    def _policy(self, u_t, o_t, mode, auxiliary, return_features, echo_delta=None):
         cfg = self.cfg
         p = getattr(self, '_rollout_weights', None)
         if p is None:
@@ -125,6 +129,8 @@ class ApexActor(nn.Module):
         B, C = len(x), cfg.grid_c
         dv, rv, ev = live[:, :24], live[:, 24:40], live[:, 40:]
         dec = (lin(x[:, :24], "0_input/dec_in") + p["0_input/dec_slots"]) * dv[..., None]
+        if echo_delta is not None:
+            dec = dec + echo_delta[0][:, None] * dv[..., None]
         rec = lin(x[:, 24:40], "0_input/rec_in") * rv[..., None]
         ent = lin(x[:, 40:], "0_input/ent_in") * ev[..., None]
         board = lin(self.geo, "2_grid/geo_in_half")
@@ -171,6 +177,22 @@ class ApexActor(nn.Module):
         rec = (rec + 0.5 * lin(ar[:, 14:], "2_grid/aux_rec_get")) * rv[..., None]
         l, r = norm.reshape(B, 4, 4, 3, 3, 2, C // 2).mean((2, 4)).unbind(3)
         coarse = lin(torch.cat((0.5 * (l + r), (l - r).abs()), -1).reshape(B, 12, C), "2_grid/coarse_proj")
+        dec = self._planner(p, lin, mode, dec, ent, rec, coarse, dv, ev, rv,
+                            features if return_features else None)
+        # 7-way action + conditional 32x18 tile heads
+        ct = cfg.c_tile
+        fine = lin(norm, "2_grid/up_half").reshape(B, 16, 9, 2, 2, ct)
+        fine = fine.permute(0, 1, 4, 2, 3, 5).reshape(B, 32, 18, ct)
+        dw = conv(fine.permute(0, 3, 1, 2), p["4_heads/fine_sym_dw"], mode, groups=ct)
+        fine = rms(fine + 0.5 * F.silu(dw.permute(0, 2, 3, 1)))
+        if echo_delta is not None:
+            fine = fine + echo_delta[1]
+        return self._heads(p, lin, mm, dec, ent, rec, coarse, dyn, dv, even, spell, mask, avail,
+                           cf, norm, fine, auxiliary, features if return_features else None)
+
+    def _planner(self, p, lin, mode, dec, ent, rec, coarse, dv, ev, rv, features):
+        cfg = self.cfg
+        return_features = features is not None
         kv = lin(torch.cat((ent, coarse, rec), 1), "3_plan/mem_kv").chunk(2, -1)
         valid = torch.cat((ev, torch.ones_like(ev[:, :12]), rv), 1)
         for i in range(cfg.plan_layers):
@@ -185,12 +207,13 @@ class ApexActor(nn.Module):
                 features[f"plan{i}"] = dec
         dec = rms(dec, p["3_plan/final_n"])
 
-        # 7-way action + conditional 32x18 tile heads
-        ct = cfg.c_tile
-        fine = lin(norm, "2_grid/up_half").reshape(B, 16, 9, 2, 2, ct)
-        fine = fine.permute(0, 1, 4, 2, 3, 5).reshape(B, 32, 18, ct)
-        dw = conv(fine.permute(0, 3, 1, 2), p["4_heads/fine_sym_dw"], mode, groups=ct)
-        fine = rms(fine + 0.5 * F.silu(dw.permute(0, 2, 3, 1)))
+        return dec
+
+    def _heads(self, p, lin, mm, dec, ent, rec, coarse, dyn, dv, even, spell, mask, avail,
+               cf, norm, fine, auxiliary, features, review=None):
+        cfg = self.cfg
+        B, C, ct = len(dec), cfg.grid_c, cfg.c_tile
+        return_features = features is not None
         f4 = torch.where(even[..., None, None, None], even_pool_2d(fine)[:, None], fine[:, None]).flatten(2, 3)
         proj = phys = opt_cf = 0.
         if cf is not None:
@@ -206,6 +229,8 @@ class ApexActor(nn.Module):
         home = torch.cat((home, home.flip(1)), 1)[None, ..., None]
         home = torch.where(even[..., None], even_pool_2d(home).reshape(1, 1, 576), home.reshape(1, 1, 576))
         tile_raw = mm(u, local[..., None]).squeeze(-1) * (ct ** -0.5) + home + phys
+        if review is not None:
+            tile_raw, card_residual = review(tile_raw,u)
         tile, ztile = centered_soft_cap(tile_raw, mask, cfg.cap_tile, zloss_quad=False,
                                         zloss_thresh=6.5, penalty=auxiliary)
 
@@ -245,6 +270,8 @@ class ApexActor(nn.Module):
             + opt_cf
             + mm(tval_gated, p["4_heads/opt_tval_proj"].reshape(-1, cfg.d_plan))
         )
+        if review is not None:
+            cards = cards+card_residual
         c_all = torch.cat((cards, dec[:, 9:11]), 1)
 
         can_act = avail.any(1)

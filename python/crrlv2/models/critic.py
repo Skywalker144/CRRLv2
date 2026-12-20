@@ -49,6 +49,8 @@ def _lane_order(x, xy, ok, valid, tokens, ids):
 
 
 class DualLaneCritic(nn.Module):
+    fast_embedding = False
+
     def __init__(self, *, seed=0, mode=BF16):
         super().__init__()
         self.mode = mode
@@ -105,7 +107,9 @@ class DualLaneCritic(nn.Module):
         a = torch.stack((z, v, 1-v*v, b, scale), -1)
         other = torch.stack((-z, -v, 1-v*v, -b, scale), -1)
         tok, ids, vm, xy, ok = self._decode(packed, torch.stack((a, other), 1).flatten(0, 1))
-        x = lin(torch.cat((tok, p['0_input/ids'][ids]), -1), '0_input/tok_in')
+        table = p['0_input/ids']
+        embedded = F.embedding(ids,table) if self.fast_embedding and torch.is_grad_enabled() else table[ids]
+        x = lin(torch.cat((tok, embedded), -1), '0_input/tok_in')
         x = (x + p['0_input/role_emb'][self.roles])*vm[..., None]
         x, sx, y, ok, vm = _lane_order(x, xy, ok, vm, tok, ids)
         m = ok & (sx.abs() <= 9.01) & (y >= -.01) & (y <= 32.01)
