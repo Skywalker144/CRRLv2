@@ -10,13 +10,18 @@ from .primitives import attention, rms
 
 PROFILE = 'anci_10m_full'
 MEM_PROFILE = 'anci_10m_mem'
-PROFILES = (PROFILE, MEM_PROFILE)
+V2 = 'anci_v2_10m'
+PROFILES = (PROFILE, MEM_PROFILE, V2)
+TAU, BOUND = .25, 1.5
 K, WIDTH, HEADS = 12, 96, 4
 EVOLVE, REVIEWS = 2, 2
 ZERO = ('anci/tile', 'anci/card')
 
 
-def layout():
+def layout(name=PROFILE):
+    if name == V2:
+        return dict(layout(), boundary='smoothstep-13', tau=TAU, bound=BOUND,
+                    card_pool='legal-softmax-gated', history='slot-interaction-v1')
     return dict(candidates=K, width=WIDTH, heads=HEADS, evolution_steps=EVOLVE,
                 reviews=REVIEWS, geometry='public-relative-7-v1', proposal='pre-cap-v1',
                 orientation='canonical-history-tie-average-v1')
@@ -44,13 +49,23 @@ def shapes(cfg):
     return tree
 
 
-def candidates(proposal, legal, even):
+def candidates(proposal, legal, even, *, smooth=False):
     """Only indices are discrete. Gather the original scores for differentiable pooling."""
-    index = proposal.detach().masked_fill(~legal,-1.e9).topk(K,dim=-1).indices
+    ranks = proposal.detach().masked_fill(~legal,-1.e9).topk(K+int(smooth),dim=-1).indices
+    index = ranks[...,:K]
     valid = legal.gather(2,index)
     offset = .5*even[...,None].float()
     xy = torch.stack((index%18-8.5-offset,index//18+.5-offset),-1)
-    return index,valid,xy.masked_fill(~valid[...,None],0.)
+    result = index,valid,xy.masked_fill(~valid[...,None],0.)
+    if not smooth:
+        return result
+    # Gather from the live scores so gradients include the cutoff. At a
+    # 12/13 exchange both the residual and its margin derivative vanish.
+    cutoff = ranks[...,K:]
+    margin = proposal.gather(-1,index)-proposal.gather(-1,cutoff)
+    x = (margin/TAU).clamp(0.,1.)
+    gate = torch.where(legal.gather(-1,cutoff),x.square()*(3-2*x),1.)
+    return (*result,gate.masked_fill(~valid,0.))
 
 
 def relative_geometry(xy, now, valid):
@@ -83,9 +98,9 @@ def entity_bank(ent, read, summary, valid, lin, mode):
     return torch.cat((rms(current),rms(x)),-1)
 
 
-def review(proposal, local, legal, dec, even, spell, bank, now, valid, lin, mode, enabled, residual_stats=None):
+def review(proposal, local, legal, dec, even, spell, bank, now, valid, lin, mode, enabled, residual_stats=None, *, smooth=False):
     """Four independent sets of K queries. Invalid padding carries no value or gradient."""
-    index,live,xy = candidates(proposal,legal,even)
+    index,live,xy,*gates = candidates(proposal,legal,even,smooth=smooth)
     picked = local.gather(2,index[...,None].expand(-1,-1,-1,local.size(-1)))
     picked = picked.masked_fill(~live[...,None],0.)
     flags = torch.stack((spell,even),-1).to(picked.dtype)[:,:,None].expand(-1,-1,K,-1)
@@ -100,15 +115,26 @@ def review(proposal, local, legal, dec, even, spell, bank, now, valid, lin, mode
         q = _feed_forward(q+.5*lin(ctx,prefix+'out'),prefix,lin)
     q = rms(q).unflatten(1,(4,K)).masked_fill(~live[...,None],0.)
     delta = lin(q,'anci/tile').squeeze(-1).masked_fill(~live,0.)
-    logits = (proposal.gather(2,index)+delta).masked_fill(~live,-1.e9)
-    weight = logits.softmax(-1).masked_fill(~live,0.)
+    if smooth:
+        gate, = gates
+        delta = gate*BOUND*torch.tanh(delta/BOUND)
+        logits = proposal.scatter_add(2,index,delta).masked_fill(~legal,-1.e9)
+        weight = logits.softmax(-1).gather(2,index)*gate
+    else:
+        logits = (proposal.gather(2,index)+delta).masked_fill(~live,-1.e9)
+        weight = logits.softmax(-1).masked_fill(~live,0.)
     card = lin((weight[...,None]*q).sum(2),'anci/card')
     # Mixed normal/proposal rows are used only for paired offline interventions.
-    if isinstance(enabled,torch.Tensor):
+    if isinstance(enabled,torch.Tensor) and enabled.dtype == torch.bool:
         off = ~enabled.reshape(-1,1,1)
         card = card.masked_fill(off,0.)
         delta = delta.masked_fill(off,0.)
+    elif isinstance(enabled,torch.Tensor) or enabled is not True:
+        factor = enabled.reshape(-1,1,1) if isinstance(enabled,torch.Tensor) else float(enabled)
+        delta,card = delta*factor,card*factor
     if residual_stats is not None:
+        residual_stats['candidates'] = index.masked_fill(~live,-1)
+        residual_stats['tile_sq'] = delta.float().square().sum()
         # Offline instrumentation only. Norms are mirror invariant.
         residual_stats['norms'] = torch.stack((delta.float().flatten(1).norm(dim=1),
                                                card.float().flatten(1).norm(dim=1)),1)

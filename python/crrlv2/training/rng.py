@@ -27,12 +27,13 @@ def _derive(seed, *fields):
     return x
 
 
-def first_sides(e):
+def first_sides(e, self_play=None):
     """Physical player occupying the logical first seat, chip-major."""
     if e <= 0 or e % 2:
         raise ValueError("E must be positive and even")
     j = np.arange(e)
-    return np.tile(np.where(j < e // 2, 0, (j - e // 2) & 1).astype(np.uint8), 4)
+    s = e//2 if self_play is None else self_play
+    return np.tile(np.where(j < s, 0, (j - s) & 1).astype(np.uint8), 4)
 
 
 def card_caps(e):
@@ -41,17 +42,17 @@ def card_caps(e):
     return tuple(sorted({max(1, 8 * e // d) for d in (16, 8, 4, 2, 1)}))
 
 
-def _base(seed, bank, e, purpose):
+def _base(seed, bank, e, purpose, self_play=None):
     # [chip, logical side, row]. The random field itself uses physical side.
-    side = first_sides(e).reshape(4, 1, e) ^ np.arange(2, dtype=_U)[None, :, None]
+    side = first_sides(e,self_play).reshape(4, 1, e) ^ np.arange(2, dtype=_U)[None, :, None]
     return _derive(seed, purpose, bank, np.arange(4)[:, None, None],
                    np.arange(e)[None, None, :], side)
 
 
-def action_keys(seed, bank, episode, decision):
+def action_keys(seed, bank, episode, decision, self_play=None):
     """[C,2E,3,2] uint32. Each head consumes a distinct Threefry key."""
     e = episode.shape[-1]
-    x = _mix(_base(seed, bank, e, _ACTION) ^ np.asarray(episode[:, None], _U))
+    x = _mix(_base(seed, bank, e, _ACTION,self_play) ^ np.asarray(episode[:, None], _U))
     x = _mix(x ^ np.asarray(decision[:, None], _U))
     x = _mix(x[..., None] ^ np.arange(3, dtype=_U)).reshape(4, 2 * e, 3)
     return np.stack((x >> _U(32), x), axis=-1).astype(np.uint32)
@@ -61,16 +62,16 @@ def _unit(words):
     return (words >> _U(11)).astype(np.float64) * (2.0 ** -53)
 
 
-def drop_bits(seed, bank, e, clock, rate):
+def drop_bits(seed, bank, e, clock, rate, self_play=None):
     """The next observation's episode is unknown until step returns.
 
     Its persisted monotone clock is known in advance, even for auto-resets.
     """
     if clock < 0 or not 0 <= rate <= 1:
         raise ValueError("invalid clock or drop rate")
-    logical = _unit(_mix(_base(seed, bank, e, _DROP) ^ _U(clock))) < rate
-    logical[:, 1, e // 2:] = False
-    p = first_sides(e)
+    logical = _unit(_mix(_base(seed, bank, e, _DROP,self_play) ^ _U(clock))) < rate
+    logical[:, 1, (e//2 if self_play is None else self_play):] = False
+    p = first_sides(e,self_play)
     mask = logical.swapaxes(1, 2).reshape(-1, 2)
     return np.where(p[:, None], mask[:, ::-1], mask).astype(np.uint8)
 

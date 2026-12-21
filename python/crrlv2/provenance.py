@@ -21,7 +21,9 @@ def effective_config(cfg, saved=None):
     # Preserve the exact historical wire dictionary and run_id across resume.
     current = asdict(cfg)
     if saved is not None:
-        extensions = {'replay_mix_frac','gae_lambda_policy','gae_lambda_value','critic_ghost_horizon',
+        extensions = {'anci_lr_mult','anci_diagnostics','matchup_curriculum','matchup_uniform_frac',
+                      'matchup_max_share','br_mode','br_target_frac','br_history_frac','br_self_frac',
+                      'opponent_manifest','exploiter_frac','replay_mix_frac','gae_lambda_policy','gae_lambda_value','critic_ghost_horizon',
                       'refresh_updates','aux_mode','aux_phase','actor_value_distill','spr_ema_decay','spr_weight',
                       'pub_spatial_weight','pub_hp_weight','belief_v2_weight',
                       'value_micro', 'prepack', 'frozen_graph_rows',

@@ -62,11 +62,10 @@ def microbatches(data, ticks, size):
             yield b
 
 
-def forward(model, b, auxiliary):
+def forward(model, b, auxiliary, **opts):
     if 'state' not in b:
         return model(b['packed'],b['oracle'],auxiliary=auxiliary)
     shape = b['reset_before'].shape
-    opts = {}
     if auxiliary and ('wm_valid' in b or 'bv_cycle' in b):
         opts['return_features'] = True
     out,_ = model(b['packed'].unflatten(0,shape), b['oracle'].unflatten(0,shape), state=b['state'],

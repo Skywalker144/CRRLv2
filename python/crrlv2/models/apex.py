@@ -210,7 +210,7 @@ class ApexActor(nn.Module):
         return dec
 
     def _heads(self, p, lin, mm, dec, ent, rec, coarse, dyn, dv, even, spell, mask, avail,
-               cf, norm, fine, auxiliary, features, review=None):
+               cf, norm, fine, auxiliary, features, review=None, history=None):
         cfg = self.cfg
         B, C, ct = len(dec), cfg.grid_c, cfg.c_tile
         return_features = features is not None
@@ -308,6 +308,8 @@ class ApexActor(nn.Module):
         h7 = rms(tok7 + F.silu(lin(torch.cat((tok7, tok7 - mean7), -1), "4_heads/act_compare")))
         act_raw = lin(h7, "4_heads/act_out").squeeze(-1)
         act_raw = torch.cat((act_raw[:, :1] + p["4_heads/wait_bias"][0], act_raw[:, 1:]), 1)
+        if history is not None:
+            act_raw = act_raw+history(tok7)
         act, zact = centered_soft_cap(act_raw, mask7, cfg.cap_act, zloss_quad=False,
                                       zloss_thresh=6., penalty=auxiliary)
 

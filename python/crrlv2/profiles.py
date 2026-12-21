@@ -14,13 +14,14 @@ SECTIONS = {
     'rollout': ('envs_per_chip ticks workers pool deck exclude7 exclude8 command_delay_ticks '
                 'use_oracle use_phys_ghost use_observer_ledger reaction_delay_ticks strict_human_obs '
                 'value_micro prepack frozen_graph_rows critic_ghost_horizon'),
-    'learner': ('macro_ticks seq_len actor_micro critic_micro critic_epochs ppg_every total_frames lr_scale '
+    'learner': ('macro_ticks seq_len actor_micro critic_micro critic_epochs ppg_every total_frames lr_scale anci_lr_mult anci_diagnostics '
                 'replay_mix_frac gae_lambda_policy gae_lambda_value '
                 'warmup_updates schedule_frames prior_decay_start prior_decay_end tile_decay_start '
                 'aux_mode aux_phase actor_value_distill spr_ema_decay spr_weight '
                 'pub_spatial_weight pub_hp_weight belief_v2_weight '
                 'tile_decay_end use_action_prior leak_weight gate_entropy_beta opt_entropy_beta'),
-    'league': ('snapshot_every sharp_frac adaptive_decks max_pending_pairs_per_slot max_pair_age_updates '
+    'league': ('matchup_curriculum matchup_uniform_frac matchup_max_share br_mode br_target_frac '
+               'br_history_frac br_self_frac opponent_manifest exploiter_frac snapshot_every sharp_frac adaptive_decks max_pending_pairs_per_slot max_pair_age_updates '
                'sharp_start_frames adaptive_start_frames adaptive_min_pairs'),
     'magnet': 'mode alpha decay refresh_updates',
 }
@@ -34,6 +35,10 @@ def load_profile(path):
         if key in sections['learner']:
             value, = shlex.split(sections['learner'][key])
             sections['learner'][key] = value
+    for key in ('matchup_curriculum','opponent_manifest'):
+        value = sections['league'].get(key,'')
+        if value.startswith(("'",'"')):
+            sections['league'][key], = shlex.split(value)
     if 'mode' in sections['magnet']:
         value, = shlex.split(sections['magnet']['mode'])
         sections['magnet']['mode'] = value

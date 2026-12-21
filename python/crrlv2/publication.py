@@ -1,5 +1,6 @@
 """Public policy snapshots for evaluation, separate from resumable learner state."""
 from dataclasses import asdict
+from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
@@ -91,15 +92,25 @@ def publish(folder, actor, update):
 
 
 class ResearchPolicy:
-    def __init__(self, path, doc, device, mode=COMPENSATED):
+    def __init__(self, path, doc, device, mode=COMPENSATED, *, expected_sha=None):
         if doc.get('format') not in (LEGACY, PREVIOUS, RESEARCH, RECURRENT) or mode not in (BF16, COMPENSATED):
             raise ValueError('Unsupported research format or precision')
         self.observation = observation_from_manifest(doc)
         profiles = ('apex_6m', 'apex_10m') if doc['format'] == LEGACY else ('apex_6m', 'apex_10m', CONTRACT['profile'])
         if doc['format'] == RECURRENT:
             profiles = registry.PROFILES
+        if expected_sha is not None:
+            # Read once. A concurrent publisher replacing the NPZ cannot
+            # change what is decoded between digest validation and admission.
+            payload = Path(path).read_bytes()
+            actual = sha256(payload).hexdigest()
+            if actual != expected_sha:
+                raise ValueError('Opponent manifest digest mismatch')
+            path = BytesIO(payload)
+        else:
+            actual = digest(path)
         if (doc.get('profile') not in profiles or type(doc.get('update')) is not int or doc['update'] < 0 or doc.get('contract') != CONTRACT
-                or doc.get('npz_sha256') != digest(path)):
+                or doc.get('npz_sha256') != actual):
             raise ValueError('Incompatible research policy or digest')
         self.manifest = doc
         self.model = registry.build(doc['profile'], mode=mode, **asdict(self.observation)).eval().requires_grad_(False)
@@ -124,13 +135,13 @@ class ResearchPolicy:
         return out.act.cpu().numpy(), out.tile.cpu().numpy()
 
 
-def a1_snapshot(path, template):
+def a1_snapshot(path, template, *, expected_sha=None):
     """Strict same-layout import, including v3 snapshots without a layout field."""
     path = Path(path)
     doc = json.loads(path.with_suffix('.json').read_bytes())
     name = registry.profile_name(template)
     expected = RECURRENT if registry.recurrent(template) else RESEARCH
-    if (template.observation != registry.A1 or doc.get('format') != expected
+    if (not isinstance(doc,dict) or template.observation != registry.A1 or doc.get('format') != expected
             or doc.get('profile') != name or doc.get('architecture',name) != name
             or observation_from_manifest(doc) != template.observation):
         raise ValueError('Incompatible A1 policy profile or observation')
@@ -139,15 +150,17 @@ def a1_snapshot(path, template):
     if (('layout_sha256' in doc and doc['layout_sha256'] != registry.layout_digest(template))
             or ('state_schema' in doc and doc['state_schema'] != registry.state_schema(template))):
         raise ValueError('Incompatible A1 policy layout')
-    return ResearchPolicy(path,doc,'cpu',mode=BF16)
+    return ResearchPolicy(path,doc,'cpu',mode=BF16,expected_sha=expected_sha)
 
 
-def exploiter_weights(path, template):
+def exploiter_weights(path, template, *, expected_sha=None):
     """Load public weights and reconstruct only the missing training-only fields."""
     if template.observation == registry.A1:
-        loaded = a1_snapshot(path,template)
+        loaded = a1_snapshot(path,template,expected_sha=expected_sha)
         source,version = loaded.model,loaded.manifest['update']
     else:
+        if expected_sha is not None:
+            raise ValueError('External manifests require A1')
         source = ApexActor.from_npz(path)
         if source.cfg != template.cfg or template.observation.reaction_delay_ticks or template.observation.strict_human_obs:
             raise ValueError('incompatible exploiter')

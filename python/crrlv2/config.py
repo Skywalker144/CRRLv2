@@ -88,6 +88,17 @@ class TrainConfig:
     gae_lambda_policy: float = .99
     gae_lambda_value: float = .99
     critic_ghost_horizon: int = 60
+    anci_lr_mult: float = 1.
+    anci_diagnostics: bool = False
+    matchup_curriculum: str = 'legacy'
+    matchup_uniform_frac: float = .40
+    matchup_max_share: float = .15
+    br_mode: bool = False
+    br_target_frac: float = .70
+    br_history_frac: float = .20
+    br_self_frac: float = .10
+    opponent_manifest: str = ''
+    exploiter_frac: float = .15
 
     @property
     def observation(self):
@@ -96,6 +107,24 @@ class TrainConfig:
 
     def __post_init__(self):
         profile_name(self.profile)
+        if (self.matchup_curriculum not in ('legacy','direct')
+                or type(self.br_mode) is not bool or type(self.anci_diagnostics) is not bool
+                or not isinstance(self.opponent_manifest,str)):
+            raise ValueError('Invalid Stage 3 configuration')
+        for key, lower, upper in [('anci_lr_mult',.05,2.),('matchup_max_share',1/15,1.),
+                                  ('matchup_uniform_frac',0.,1.),('exploiter_frac',0.,.5),
+                                  ('br_target_frac',0.,1.),('br_history_frac',0.,1.),('br_self_frac',0.,1.)]:
+            value = getattr(self,key)
+            if type(value) not in (int,float) or not lower <= value <= upper:
+                raise ValueError(f'Invalid {key}')
+        if not math.isclose(self.br_self_frac+self.br_history_frac+self.br_target_frac,1.,abs_tol=1e-9):
+            raise ValueError('BR fractions must sum to one')
+        if (self.br_mode or self.opponent_manifest) and self.observation != A1:
+            raise ValueError('BR and opponent manifests require A1')
+        if (self.anci_lr_mult!=1. or self.anci_diagnostics) and not self.profile.startswith('anci_'):
+            raise ValueError('ANCI options require an ANCI profile')
+        if self.br_mode and self.br_target_frac <= 0:
+            raise ValueError('BR requires a positive primary target fraction')
         for field, upper in (('replay_mix_frac', .5), ('gae_lambda_policy', 1.), ('gae_lambda_value', 1.)):
             x = getattr(self, field)
             if type(x) not in (int, float) or not 0 <= x <= upper:
@@ -136,7 +165,7 @@ class TrainConfig:
                 or min(self.actor_micro, self.critic_micro, self.total_frames, self.snapshot_every,
                        self.checkpoint_every, self.critic_epochs, self.max_pending_pairs_per_slot,
                        self.max_pair_age_updates) < 1
-                or min(self.ppg_every, self.export_every, self.max_pure_actors, self.export_milestone_every) < 0 or self.lr_scale not in (1., .5, .25)
+                or min(self.ppg_every, self.export_every, self.max_pure_actors, self.export_milestone_every) < 0 or self.lr_scale not in (1., .75, .5, .25)
                 or not 0 <= self.sharp_frac <= 1):
             raise ValueError('invalid schedule or geometry')
         if (min(self.warmup_updates, self.schedule_frames, self.sharp_start_frames,
@@ -160,10 +189,12 @@ class TrainConfig:
                              reaction_delay_ticks=self.reaction_delay_ticks, strict_human_obs=self.strict_human_obs,
                              seq_len=min(self.seq_len,self.macro_ticks),value_micro=self.value_micro,
                              prepack=self.prepack, frozen_graph_rows=self.frozen_graph_rows,
-                             critic_ghost_horizon=self.critic_ghost_horizon)
+                             critic_ghost_horizon=self.critic_ghost_horizon,
+                             self_play_frac=self.br_self_frac if self.br_mode else .5)
 
     def learner(self):
         return dict(seed=self.seed, macro_ticks=self.macro_ticks, seq_len=min(self.seq_len,self.macro_ticks), total_frames=self.total_frames,
+                    anci_lr_mult=self.anci_lr_mult, anci_diagnostics=self.anci_diagnostics,
                     lr_scale=self.lr_scale, critic_epochs=self.critic_epochs, ppg_every=self.ppg_every,
                     actor_micro=self.actor_micro, critic_micro=self.critic_micro,
                     warmup_updates=self.warmup_updates, schedule_frames=self.schedule_frames,

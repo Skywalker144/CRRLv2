@@ -29,14 +29,14 @@ def rotate_intents(packed, actions):
     return torch.stack((slot,torch.where(card,cell,0),even),-1)
 
 
-def belief_labels(u, other=None):
+def belief_labels(u, other=None, *, rows=None):
     """Own privileged packet plus opposite deck metadata. Missing cycle positions are -1."""
     # In a rollout exchange nine scalar fields, never a slice of the packet ring.
     source = u if other is None else other
     ids = torch.stack([(_f(source,23,j)*256).round().long() for j in range(2,10)],-1)
     metadata = source[...,23]
     if other is None:
-        l = 3*u.size(2)//4
+        l = 3*u.size(2)//4 if rows is None else rows
         u,ids,metadata = u[:,:,:l],opposite(ids,l),opposite(metadata,l)
     good = (metadata&65536!=0) & ((ids>=1)&(ids<=124)).all(-1)
     deck = u.new_zeros((*ids.shape[:-1],124),dtype=torch.uint8)
@@ -65,8 +65,8 @@ def belief_labels(u, other=None):
                 bv_elixir=torch.where(elx_valid,elx,-1).to(torch.int8))
 
 
-def _learners(x):
-    return torch.cat((x,x[...,:x.size(2)//2]),2)
+def _learners(x, rows):
+    return torch.cat((x,x[...,:rows-x.size(2)]),2)
 
 
 def _future(x,h):
@@ -78,8 +78,8 @@ def _future(x,h):
 
 def _paths(batch, u):
     valid = batch.learner_valid & ((u[...,0]&65536)!=0)
-    links = _learners(batch.transition_mask & ~batch.dones)
-    eid,idx = map(_learners,(batch.episode_id,batch.decision_index))
+    links = _learners(batch.transition_mask & ~batch.dones,u.size(2))
+    eid,idx = (_learners(v,u.size(2)) for v in (batch.episode_id,batch.decision_index))
     tick = u[...,177]
     # Count broken edges in [k,k+h). tick==0 is a legitimate delayed opening.
     edge = (valid & links & _future(valid,1) & (_future(eid,1)==eid)
@@ -189,7 +189,7 @@ def teacher_targets(teacher, actor):
 def labels(batch,mode):
     out = public_targets(batch,mode=='spr_both') if mode in wm.SPR else {}
     if mode in wm.BELIEF:
-        out.update(belief_labels(batch.critic_packed))
+        out.update(belief_labels(batch.critic_packed,rows=batch.actions.size(2)))
     return out
 
 

@@ -410,7 +410,7 @@ def _play(actor,packets,state,rng,active,*,features=False,**options):
 
 
 @torch.inference_mode()
-def _games(actor,openings,workers,steps,stride,belief,*,duel_every=0,part='all',selected=PROBES,
+def _games(actor,openings,workers,steps,stride,belief,*,duel_every=0,part='all',selected=PROBES,multiplier=0.,
            oracle_peers=None):
     """Replay one physical table per opening, or two identical seats-swapped matchups."""
     games = [v for v in openings for _ in range(2 if duel_every else 1)]
@@ -437,7 +437,9 @@ def _games(actor,openings,workers,steps,stride,belief,*,duel_every=0,part='all',
     # The paired proposal ablation disables only the residuals. Both seats
     # maintain their own intact recurrent states and action histories.
     ablate = part=='anci_residual'
-    options = dict(anci_residual=~rows) if ablate else {}
+    options = {}
+    if ablate:
+        options['anci_residual'] = ~rows if multiplier == 0 else torch.where(rows,multiplier,1.)
     reference = stamp = None
     start = perf_counter()
     with Engine() as tables, CrSimVecEnvV2(
@@ -597,7 +599,7 @@ def _markdown(report):
 
 
 def run_probes(path,work_dir,*,pool='both',seed=7301,openings=12,steps=1200,stride=8,
-               workers=8,device='cuda',duel_every=0,duel_part='all',probes=None,oracle_peers=()):
+               workers=8,device='cuda',duel_every=0,duel_part='all',probes=None,oracle_peers=(),anci_sweep=False):
     selected = PROBES if probes is None else tuple(probes)
     if not selected or set(selected)-set(PROBES):
         raise ValueError('Unknown or empty probe selection')
@@ -644,6 +646,17 @@ def run_probes(path,work_dir,*,pool='both',seed=7301,openings=12,steps=1200,stri
         if 'anci_residual' in data:
             data['anci_residual']['duel'] = _games(actor,games,workers,steps,stride,False,
                                                     duel_every=1,part='anci_residual')
+            if anci_sweep:
+                # Full vs scaled policy, with identical seeds and both physical assignments.
+                sweep = {}
+                for scale in (0.,.25,.5,1.):
+                    duel = data['anci_residual']['duel'] if scale == 0 else _games(
+                        actor,games,workers,steps,stride,False,duel_every=1,part='anci_residual',
+                        multiplier=scale)
+                    sweep[str(scale)] = dict(games=duel['games'],full_score=duel['full_score'],
+                                             scaled_win_rate=duel['proposal_win_rate'],
+                                             full_verdicts=duel['full_verdicts'])
+                data['anci_residual']['sweep'] = sweep
         if duel_every and 'memory_zeroing' in selected:
             data['duel'] = _games(actor,games,workers,steps,stride,False,
                                   duel_every=duel_every,part=duel_part)
@@ -660,6 +673,7 @@ def run_probes(path,work_dir,*,pool='both',seed=7301,openings=12,steps=1200,stri
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('policy',type=Path)
+    p.add_argument('--anci-sweep',action='store_true',help='Pair full ANCI against 0, .25, .5 and 1 residual strength')
     p.add_argument('--probes',nargs='+',choices=PROBES)
     p.add_argument('--oracle-peer',dest='oracle_peers',action='append',default=[],metavar='NAME=POLICY.npz',
                    help='Score another A1 model on identical observations and action history. Repeatable.')

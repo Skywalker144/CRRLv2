@@ -63,6 +63,9 @@ def research_shapes(name):
         p['gru/grid'] = (128,c)
     if name in anci.PROFILES:
         p.update(anci.shapes(cfg))
+    if name == anci.V2:
+        p.update({'history/current': (d,64), 'history/context': (d,64),
+                  'history/intent': (ECHO_DIM,64), 'history/out': (64,1)})
     if name in associative_memory.PROFILES:
         p.update(associative_memory.shapes(cfg))
     return p
@@ -133,7 +136,7 @@ class RecurrentActor(ApexActor):
                 continue
             if key.startswith('mem/'):
                 w = associative_memory.initialize(key,shape,rng)
-            elif key in anci.ZERO or key.startswith('echo/') or key in ('gru/planner','gru/grid') or key.endswith('/bias'):
+            elif key == 'history/out' or key in anci.ZERO or key.startswith('echo/') or key in ('gru/planner','gru/grid') or key.endswith('/bias'):
                 w = torch.zeros(shape)
             else:
                 scale = .5/math.sqrt(math.prod(shape[:-1]))
@@ -164,8 +167,9 @@ class RecurrentActor(ApexActor):
         features = torch.cat((p['0_input/ids'][ids.long()]*(slot>0)[:,None],onehot,flags), -1)
         features = features*submitted[:,None]
         at = spatial.splat_weights(xy[:,None], card[:,None]).view(-1,32,18,1)
-        return (projection(features,p['echo/decision'],mode),
-                at*projection(features,p['echo/tile'],mode)[:,None,None])
+        delta = (projection(features,p['echo/decision'],mode),
+                 at*projection(features,p['echo/tile'],mode)[:,None,None])
+        return (*delta,features,submitted) if self.cfg.name == anci.V2 else delta
 
     def _native(self, u, o, state, reset, ties, delta, p, mode, auxiliary, return_features,
                 anci_residual, residual_stats, projection):
@@ -240,10 +244,19 @@ class RecurrentActor(ApexActor):
 
             def review(proposal,local):
                 return anci.review(proposal,local,mask,dec,even,spell,bank,now[0],valid,
-                                   lin,mode,anci_residual,residual_stats)
+                                   lin,mode,anci_residual,residual_stats,smooth=cfg.name == anci.V2)
 
+        history = None
+        if cfg.name == anci.V2:
+            # EMPTY has no interaction. WAIT is a genuine submitted intent.
+            intent = lin(delta[2],'history/intent')
+            context = lin(rms(dec[:,0]),'history/context')
+            def history(tokens):
+                current = lin(rms(tokens),'history/current')
+                hidden = F.silu(current+context[:,None])*intent[:,None]
+                return lin(hidden,'history/out').squeeze(-1)*delta[3][:,None]
         out = self._heads(p,lin,mm,dec,ent,rec,coarse,dyn,dv,even,spell,mask,avail,None,
-                          norm,fine,auxiliary,None,review)
+                          norm,fine,auxiliary,None,review,history)
         if return_features:
             out.features = dict(decision=dec, board=norm)
             if review is not None:
@@ -292,7 +305,7 @@ class RecurrentActor(ApexActor):
             if p is None:
                 p = ({key:self.expand_weight(key,w) for key,w in self.p.items()}
                      if self.native else self.p)
-            cpu_sequence = self.associative and k > 1 and u.device.type == 'cpu'
+            cpu_sequence = (self.associative or self.cfg.name == anci.V2) and k > 1 and u.device.type == 'cpu'
             projection = partial(_cpu_projection,b) if cpu_sequence else project
             delta = self._echo(aligned.flatten(0,1),p,mode,projection)
             o = oracle.flatten(0,1)

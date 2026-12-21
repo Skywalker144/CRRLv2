@@ -46,7 +46,7 @@ def opening(rollout):
     """Behavior telemetry: play_by_mana, play_by_cost, spell_share_mixed, unit tile spread."""
     accepted = rollout["accepted"]
     joint = (rollout["fault"] == 0) & accepted[..., 0] & accepted[..., 1]
-    valid = np.concatenate((joint, joint[..., :joint.shape[-1] // 2]), axis=-1)
+    valid = np.concatenate((joint, joint[..., :rollout['action_info'].shape[2]-joint.shape[-1]]), axis=-1)
     info = rollout["action_info"]
     flags, mana = info[..., 0], info[..., 1]
     actions = np.asarray(rollout["actions"])

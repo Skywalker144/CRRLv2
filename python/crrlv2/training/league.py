@@ -1,17 +1,21 @@
-"""Stage 2 clean league: paired swapped-side openings, 40+8 tiered PFSP pool,
-gently sharpened frozen opponents, mixed900 deck ecosystem & adaptive matchup curriculum."""
+"""Paired swapped-side openings, 40+8 tiered PFSP, rolling BR and matchup curricula."""
 from __future__ import annotations
 
 from collections import Counter, deque
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
+from itertools import combinations
+import json
 import math
+from pathlib import Path
+import re
 from threading import RLock
 from typing import NamedTuple
 
 import numpy as np
 
+from .rollout import self_play_rows
 from ..env._spec import DeckSpecV2
 from ..env.decks import CLASSIC6, fixed, STANDARD, classic_core_80, deck_manifest, load_decks, mutate_one
 
@@ -69,14 +73,41 @@ def _group_by_arch(decks) -> tuple[tuple, ...]:
     return tuple(tuple(g) for g in groups)
 
 
+def matchup_probabilities(stats, pairs, uniform, cap):
+    """Use the worse of the two learner seats. Every draw trains both sides."""
+    n = len(pairs)
+    if cap*n < 1.-1e-12:
+        raise ValueError("Infeasible matchup cap for this deck pool")
+    i,j = np.asarray(pairs).T
+    wr = (stats[...,1]+2.)/(stats[...,0]+4.)
+    # A 15-point deficit saturates priority. The small floor keeps learning
+    # from other matchups even if every measured seat scores above 50%.
+    priority = .015 + np.clip(.5 - np.minimum(wr[i,j],wr[j,i]),0.,.15)
+    floor = uniform/n
+    p = np.full(n, floor)
+    active = np.ones(n, bool)
+    while active.any():
+        mass = 1. - p[~active].sum() - active.sum()*floor
+        p[active] = floor + mass*priority[active]/priority[active].sum()
+        over = active & (p > cap)
+        if not over.any():
+            break
+        p[over] = cap
+        active[over] = False
+    return p
+
+
 class League:
-    """50% pure self-play + 50% tiered PFSP pool (history + milestones + exploiters),
-    optional gently sharpened frozen opponents, and adaptive deck/matchup curriculum."""
+    """Paired self-play and frozen opponents. BR uses the latest admission
+    as primary and draws history only from other admitted targets."""
 
     def __init__(self, seed: int, envs_per_chip: int = 128, *,
                  deck_pool: str = "core80", history_every: int = 50,
                  sharp_frac: float = 0.0, adaptive_decks: bool = False, adaptive_min_pairs: int = 200,
                  max_pending_pairs_per_slot: int = 8, max_pair_age_updates: int = 64,
+                 matchup_curriculum="legacy", matchup_uniform_frac=.40, matchup_max_share=.15,
+                 br_mode=False, br_target_frac=.70, br_history_frac=.20, br_self_frac=.10,
+                 opponent_manifest="", exploiter_frac=.15,
                  exploiter_mode: bool = False, deck="xbow", exclude7=None, exclude8=None):
         if envs_per_chip < 4 or envs_per_chip % 4 or history_every < 1 or seed < 0:
             raise ValueError("paired play requires E%4=0, positive history_every")
@@ -96,7 +127,19 @@ class League:
         self.sharp_frac = float(sharp_frac)
         self.adaptive_decks = bool(adaptive_decks)
         self.adaptive_min_pairs = adaptive_min_pairs
-        self.exploiter_mode = bool(exploiter_mode)
+        self.br_mode = br_mode
+        self.self_play = self_play_rows(envs_per_chip,br_self_frac if br_mode else .5)
+        if br_mode and (not math.isclose(br_target_frac+br_history_frac+br_self_frac,1.,abs_tol=1e-9)
+                        or min(br_history_frac,br_self_frac)<0 or br_target_frac<=0 or self.self_play>=envs_per_chip):
+            raise ValueError("Invalid BR allocation")
+        self.primary_probability = br_target_frac/(br_target_frac+br_history_frac) if br_mode else None
+        self.opponent_manifest = opponent_manifest
+        self.admissions = []
+        self.exploiter_frac = exploiter_frac
+        self.exploiter_mode = bool(exploiter_mode or br_mode)
+        self.matchup_curriculum = matchup_curriculum
+        self.matchup_uniform_frac = matchup_uniform_frac
+        self.matchup_max_share = matchup_max_share
         self.lock = RLock()
         self.rng = np.random.default_rng(np.random.SeedSequence([self.seed, 0x4352]))
         self._core = classic_core_80()
@@ -122,6 +165,11 @@ class League:
             self.decks = self._full
         else:
             raise ValueError(f"unknown deck_pool {deck_pool!r}")
+        self.matchups = ()
+        if matchup_curriculum == "direct" and deck_pool == "classic6":
+            self.matchups = tuple(combinations([int(d.archetype_id) for d in self.decks],2))
+            if matchup_max_share * len(self.matchups) < 1.-1.e-12:
+                raise ValueError("Matchup cap infeasible after deck exclusions")
         self._core_by_arch = _group_by_arch(self.decks if classic else self._core)
         self._full_by_arch = _group_by_arch(self._full) if self._full is not None else self._core_by_arch
         self.update = self.frames = 0
@@ -136,6 +184,8 @@ class League:
         self._clear_transient()
 
     def _clear_transient(self):
+        self._retired = {}  # active/staged legs only, never part of a new-games checkpoint
+        self._distribution = None
         self.active: list[list[MatchSpec]] = [[], []]
         self.next: list[list[MatchSpec]] = [[], []]
         self.fifo = [[deque() for _ in range(self.n)] for _ in range(2)]
@@ -147,7 +197,7 @@ class League:
         return {oid for bank in self._in_use for chip in bank for oid, n in chip.items() if n}
 
     def weights(self, oid: int):
-        return self.snapshots[int(oid)]["actor"].copy()
+        return (self.snapshots[oid] if oid in self.snapshots else self._retired[oid])["actor"].copy()
 
     def _wr(self, oid: int) -> tuple[float, float]:
         n1, p1 = self._stat.get(oid, (0.0, 0.0))
@@ -164,6 +214,50 @@ class League:
             (ver[ordered[j + 1]] - ver[ordered[j - 1]]) / max(update - ver[ordered[j]], 1))
         return ordered[idx]
 
+    def ingest_manifest(self, template):
+        """Publish the entire validated suffix as one change at an update boundary."""
+        if not self.opponent_manifest:
+            return []
+        path = Path(self.opponent_manifest)
+        if not path.exists():
+            return []
+        entries = json.loads(path.read_bytes())
+        with self.lock:
+            start = len(self.admissions)
+            if not isinstance(entries,list) or entries[:start] != self.admissions:
+                raise ValueError('Opponent manifest is append-only')
+            if len(entries)==start:
+                return []
+            from ..models import registry
+            from ..publication import exploiter_weights
+            seen = {r['id'] for r in self.admissions}
+            # Frozen arrays are immutable. Stage metadata and eviction decisions
+            # in isolation, including when all eight opponents are pinned.
+            stage = copy(self)
+            stage.pool = self.pool.copy()
+            stage.snapshots = {k:v.copy() for k,v in self.snapshots.items()}
+            stage._stat, stage._sharp_stat = self._stat.copy(), self._sharp_stat.copy()
+            stage._retired = self._retired.copy()
+            for r in entries[start:]:
+                keys = ('id','path','sha256','profile','layout_sha256','parent_sha256','admitted_note')
+                if (not isinstance(r,dict) or any(not isinstance(r.get(k),str) for k in keys)
+                        or not r['id'].strip() or r['id'] in seen or not r['path']
+                        or any(not re.fullmatch('[0-9a-f]{64}',r[k]) for k in ('sha256','parent_sha256'))
+                        or r['profile'] != registry.profile_name(template)
+                        or r['layout_sha256'] != registry.layout_digest(template)):
+                    raise ValueError('Invalid opponent ID, digest, profile or layout')
+                seen.add(r['id'])
+                weights,version = exploiter_weights(path.parent/r['path'],template,expected_sha=r['sha256'])
+                oid = stage.register(weights,version,kind='exploiter',parent=r['parent_sha256'])
+                stage.snapshots[oid].update(admission=r['id'],parent_sha256=r['parent_sha256'])
+            self.snapshots, self.pool, self.next_oid = stage.snapshots, stage.pool, stage.next_oid
+            self._stat, self._sharp_stat, self._retired = stage._stat, stage._sharp_stat, stage._retired
+            self.admissions = entries
+            # Staged MatchSpecs still pin their own policies. Only new draws
+            # are eligible to see the replacement stratum.
+            self._shards.clear()
+            return [r['id'] for r in entries[start:]]
+
     def register_exploiter(self, path, template):
         from ..publication import exploiter_weights
         weights,version = exploiter_weights(path,template)
@@ -173,7 +267,7 @@ class League:
         return oid
 
     def register(self, actor: dict[str, np.ndarray], update: int = 0, *,
-                 kind: str = "history", milestone: bool | None = None) -> int:
+                 kind: str = "history", milestone: bool | None = None, parent=None) -> int:
         if kind not in ("history", "exploiter"):
             raise ValueError(f"unknown snapshot kind {kind!r}")
         if milestone is None:
@@ -183,6 +277,12 @@ class League:
             for oid in self.pool:
                 snap = self.snapshots[oid]
                 if snap["sha256"] == digest:
+                    if self.opponent_manifest or self.br_mode:
+                        if kind != snap["kind"]:
+                            continue
+                        if kind == "exploiter":
+                            self.pool.remove(oid)
+                            self.pool.append(oid)
                     if kind == "exploiter":
                         snap["kind"] = "exploiter"
                     if milestone:
@@ -193,10 +293,16 @@ class League:
                 ex_ids = [i for i in self.pool if self.snapshots[i].get("kind") == "exploiter"]
                 if len(ex_ids) >= EXPLOITER_LIMIT:
                     free_ex = [i for i in ex_ids if i not in pins]
+                    if self.opponent_manifest or self.br_mode:
+                        # Prefer replacing a sibling of the incoming policy,
+                        # otherwise replace the most consistently beaten one.
+                        free_ex = [i for i in ex_ids if parent and self.snapshots[i].get("parent_sha256")==parent] or ex_ids
                     if not free_ex:
                         return -1
                     # Evict the already-conquered exploiter (highest learner win rate)
                     old = max(free_ex, key=lambda i: (self._wr(i)[0], -self.snapshots[i]["version"]))
+                    if old in pins:
+                        self._retired[old] = self.snapshots[old]
                     self.pool.remove(old)
                     del self.snapshots[old]
                     self._stat.pop(old, None)
@@ -243,16 +349,31 @@ class League:
         return int(self.rng.choice(ids, p=self.probabilities(ids)))
 
     def _pick_opponent(self, bank: int, chip: int) -> tuple[int, bool]:
+        if self.br_mode:
+            if not self.pool:
+                raise ValueError("BR requires an injected target")
+            if len(self.pool)==1 or self.rng.random() < self.primary_probability:
+                return self.pool[-1],False
+            return int(self.rng.choice(self.pool[:-1])),False
+        external = bool(self.opponent_manifest) and any(self.snapshots[i]["kind"]=="exploiter" for i in self.pool)
         key = (bank, chip)
+        if external:
+            # Draw the stratum per opening. Batch the identity within each
+            # stratum to avoid dozens of tiny frozen forwards per tick.
+            use_ex = self.rng.random() < 2*self.exploiter_frac
+            key = (bank,chip,use_ex)
         old, old_sharp, rem = self._shards.get(key, (None, False, 0))
         live = self._in_use[bank][chip]
-        if old is not None and old in self.snapshots and (rem > 0 or len(live) > 1):
+        if old is not None and old in self.snapshots and (rem > 0 or (not external and len(live) > 1)):
             self._shards[key] = (old, old_sharp, max(rem - 1, 0))
             return old, old_sharp
         if not self.pool:
             raise RuntimeError("register initial policy before starting")
         hard_ex = [i for i in self.pool if self.snapshots[i].get("kind") == "exploiter" and self._wr(i)[0] < 0.65]
-        if hard_ex and not self.exploiter_mode and float(self.rng.random()) < 0.25:
+        if external:
+            ids = [i for i in self.pool if (self.snapshots[i]["kind"]=="exploiter")==use_ex]
+            oid = self._pick_from(ids or self.pool)
+        elif hard_ex and not self.exploiter_mode and float(self.rng.random()) < 0.25:
             oid = self._pick_from(hard_ex)
         else:
             oid = self._pick_from(self.pool)
@@ -304,6 +425,15 @@ class League:
             groups = self._core_by_arch if self.deck_pool == "core80" else self._full_by_arch
             pool = self.decks
 
+        if self.matchups and self.adaptive_decks and self._counts["pfsp_pairs"] >= self.adaptive_min_pairs:
+            if self._distribution is None:
+                self._distribution = matchup_probabilities(self._arch_stat,self.matchups,
+                                                           self.matchup_uniform_frac,self.matchup_max_share)
+            i,j = self.matchups[self.rng.choice(len(self.matchups),p=self._distribution)]
+            if self.rng.integers(2):
+                i,j = j,i
+            return groups[i][0],groups[j][0]
+
         # Adaptive 50% weak-archetype + SFL learnability matchup sampling once enough PFSP pairs exist
         if self.adaptive_decks and self._counts["pfsp_pairs"] >= self.adaptive_min_pairs and float(self.rng.random()) < 0.50:
             arch_n = self._arch_stat[:, :, 0].sum(axis=1)
@@ -353,7 +483,7 @@ class League:
         if len(opposite) >= self.max_pending_pairs_per_slot:
             self._discard_queued(bank, row ^ 1)
         chip, j = divmod(row, self.envs_per_chip)
-        sp = j < self.envs_per_chip // 2
+        sp = j < self.self_play
         if sp:
             oid, sharp = -1, False
         else:
@@ -404,6 +534,8 @@ class League:
             live[s.oid] -= 1
             if live[s.oid] == 0:
                 del live[s.oid]
+                if s.oid in self._retired and s.oid not in self._pins():
+                    del self._retired[s.oid]
 
     def _invalidate(self, pair_id):
         if self._pairs.pop(pair_id, None) is not None:
@@ -450,6 +582,7 @@ class League:
         self._arch_stat[s.arch_a, s.arch_b] = 0.995 * self._arch_stat[s.arch_a, s.arch_b] + (1.0, s0)
         self._arch_stat[s.arch_b, s.arch_a] = 0.995 * self._arch_stat[s.arch_b, s.arch_a] + (1.0, s1)
         self._counts["pfsp_pairs"] += 1
+        self._distribution = None
 
     def advance(self, bank: int, env, done, winner, fault, accepted):
         done, winner, fault, accepted = map(np.asarray, (done, winner, fault, accepted))
@@ -483,6 +616,9 @@ class League:
             if not self.exploiter_mode and actor is not None and update % self.history_every == 0:
                 self.register(actor, update, kind="history")
 
+    def summary(self):
+        return self.metrics()
+
     def metrics(self) -> dict:
         with self.lock:
             tot = sum((v for v in self._stat.values()), np.zeros(2, np.float64))
@@ -514,11 +650,18 @@ class League:
                 sharp_pairs=int(stot[0]),
                 sharp_score=None if stot[0] < 1.0 else float(stot[1] / stot[0]),
                 arch_gap=arch_gap,
+                # Effective pair mass after the same .995 decay as arch_gap.
+                deck_wr={name:float(ap[i]/an[i]) if an[i] else None for i,name in enumerate(CLASSIC6)}
+                        if self.deck_pool=="classic6" else None,
+                deck_pairs={name:float(an[i]) for i,name in enumerate(CLASSIC6)}
+                           if self.deck_pool=="classic6" else None,
+                **(dict(admitted_ids=[r['id'] for r in self.admissions]) if self.opponent_manifest else {}),
             )
 
     def state_dict(self) -> dict:
         with self.lock:
             return dict(
+                **(dict(admissions=deepcopy(self.admissions)) if self.opponent_manifest else {}),
                 schema=2, deck_pool=self.deck_pool, seed=self.seed,
                 envs_per_chip=self.envs_per_chip, history_every=self.history_every,
                 sharp_frac=self.sharp_frac, adaptive_decks=self.adaptive_decks,
@@ -545,6 +688,7 @@ class League:
             self.update, self.frames = int(state["update"]), int(state["frames"])
             self.next_pair_id, self.next_oid = int(state["next_pair_id"]), int(state["next_oid"])
             self.pool = list(state["pool"])
+            self.admissions = deepcopy(state.get('admissions',[]))
             snaps = {}
             for k, v in state["snapshots"].items():
                 ik = int(k)

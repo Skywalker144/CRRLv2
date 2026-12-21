@@ -7,6 +7,11 @@ import torch
 from ..env.schema import Observation
 
 
+def self_play_rows(envs, fraction):
+    """Nearest even row count. Each local pair always has one ownership mode."""
+    return 2 * round(envs * fraction / 2)
+
+
 @dataclass(frozen=True)
 class RolloutConfig:
     envs_per_chip: int = 128
@@ -28,6 +33,7 @@ class RolloutConfig:
     prepack: bool = False
     frozen_graph_rows: int = 0
     critic_ghost_horizon: int = 60
+    self_play_frac: float = .5
 
     def __post_init__(self):
         Observation(self.command_delay_ticks, bool(self.oracle_mode), not self.strict_human_obs,
@@ -36,6 +42,8 @@ class RolloutConfig:
             raise ValueError('critic_ghost_horizon must be an integer in [0, 120]')
         if self.critic_ghost_horizon != 60 and not self.strict_human_obs:
             raise ValueError('Custom Critic Ghost requires a separate Strict Human-S0 Actor packet')
+        if not 0 <= self.self_play_frac < 1 or self.self_play >= self.envs_per_chip:
+            raise ValueError('Need a frozen pair in each shard')
         if self.value_micro < 0 or self.frozen_graph_rows < 0:
             raise ValueError('Expected nonnegative rollout batch sizes')
         if (self.prepack or self.frozen_graph_rows) and not self.strict_human_obs:
@@ -46,13 +54,17 @@ class RolloutConfig:
             raise ValueError('Invalid packing or worker settings')
 
     @property
+    def self_play(self):
+        return self_play_rows(self.envs_per_chip,self.self_play_frac)
+
+    @property
     def learners(self):
-        return 3*self.envs_per_chip//2
+        return self.envs_per_chip+self.self_play
 
 
 @dataclass
 class RolloutBatch:
-    # Logical seat order = E first, E/2 self-play second, E/2 frozen second.
+    # Logical seat order = E first, S self-play second, E-S frozen second.
     packed: torch.Tensor          # [4,T,2E,3712] signed storage of U32 words
     critic_packed: torch.Tensor   # current privileged pair, aliases packed in legacy runs
     stale_rejected: torch.Tensor  # [4,T,E,2] logical seats, accepted remains native
@@ -103,7 +115,7 @@ class RolloutBatch:
 
     @property
     def learner_valid(self):
-        return torch.cat((self.valid, self.valid[..., :self.valid.size(2)//2]), -1)
+        return torch.cat((self.valid, self.valid[..., :self.oracle.size(2)-self.valid.size(2)]), -1)
 
     @property
     def action_info(self):
@@ -161,7 +173,7 @@ class RolloutBuffer:
         valid = (fields['accepted'] | fields['stale_rejected']).all(-1) & (fields['faults'] == 0)
         fields['rewards'].masked_fill_(~valid, 0)
         can_act = (self.packed[:, :, :self.oracle.size(2), 176] & 63) != 0
-        free = can_act & torch.cat((valid, valid[..., :valid.size(2)//2]), -1)
+        free = can_act & torch.cat((valid, valid[..., :self.oracle.size(2)-valid.size(2)]), -1)
         return RolloutBatch(packed=self.packed, critic_packed=self.critic_packed, oracle=self.oracle,
                             both_actions=self.both_actions, old_logp=self.old_logp, **fields,
                             valid=valid, transition_mask=valid & ~fields['dones'], free=free,

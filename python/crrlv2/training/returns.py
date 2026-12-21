@@ -86,8 +86,9 @@ def compute_returns(rollout, *, lam_policy=LAMBDA_POLICY, lam_value=LAMBDA_VALUE
     return Returns(valid, winner, adv, g, gs)
 
 
-def _learners(array, signed=False):
-    second = array[:, :, :array.shape[2] // 2]
+def _learners(array, signed=False, rows=None):
+    e = array.shape[2]
+    second = array[:, :, :(e//2 if rows is None else rows-e)]
     return np.concatenate((array, -second if signed else second), axis=2)
 
 
@@ -166,13 +167,13 @@ def _future_valid(r, valid, steps):
     return mask
 
 
-def auxiliary_labels(rollout, valid, *, legacy=True):
+def auxiliary_labels(rollout, valid, *, legacy=True, rows=None):
     c, t, e = valid.shape
-    rows = e + e // 2
+    rows = e + e // 2 if rows is None else rows
     u = rollout["packed"][:, :, :rows]
     if legacy:
-        hand, elx = belief_labels(u, _learners(valid))
-    delta_valid = _learners(_future_valid(rollout, valid, 20))
+        hand, elx = belief_labels(u, _learners(valid,rows=rows))
+    delta_valid = _learners(_future_valid(rollout, valid, 20),rows=rows)
     delta = np.zeros_like(delta_valid, dtype=np.int32)
     if t > 40:
         hp = u[..., 179:185].astype(np.int32)
@@ -183,7 +184,7 @@ def auxiliary_labels(rollout, valid, *, legacy=True):
     spatial = np.zeros((c, t, rows, 144, 8), np.uint8)
     spatial_valid = np.zeros((c, t, rows, 2), bool)
     for h, steps in enumerate((4, 8)):
-        spatial_valid[..., h] = _learners(_future_valid(rollout, valid, steps))
+        spatial_valid[..., h] = _learners(_future_valid(rollout, valid, steps),rows=rows)
     for chip in np.flatnonzero(spatial_valid.any(axis=(1, 2, 3))):
         for start in range(8, t, 16):
             (time_i, row), cell, channel = _occupied_cells(u[chip, start:start + 16])
@@ -225,17 +226,17 @@ def prepare_targets(batch, replay: TerminalReplay, *, seed, critic_k=8, need_aux
     r = host_rollout(batch,compact=fast_data,need_aux=private)
     u = r["packed"]
     c, t, e = r["done"].shape
-    rows = e + e//2
+    rows = batch.actions.size(2)
     returns = compute_returns(r, lam_policy=gae_lambda_policy, lam_value=gae_lambda_value)
     valid = returns.valid
     wdl_valid = valid & r["done"]
     actor = dict(packed=batch.packed[:, :, :rows], oracle=batch.oracle, actions=batch.actions,
                  old_logp=batch.old_logp, valid=batch.learner_valid,
-                 adv=_learners(returns.adv, True).astype(np.float32),
-                 g=_learners(returns.g, True).astype(np.float32))
+                 adv=_learners(returns.adv, True, rows).astype(np.float32),
+                 g=_learners(returns.g, True, rows).astype(np.float32))
     if private:
-        actor.update(wdl=1 + _learners(returns.winner, True), wdl_valid=_learners(wdl_valid),
-                     **auxiliary_labels(r, valid,legacy=aux_mode=='legacy'))
+        actor.update(wdl=1 + _learners(returns.winner, True, rows), wdl_valid=_learners(wdl_valid,rows=rows),
+                     **auxiliary_labels(r, valid,rows=rows,legacy=aux_mode=='legacy'))
     if aux_mode != 'legacy' and (need_aux or aux_phase=='ppo'):
         from . import auxiliary
         actor.update(auxiliary.labels(batch,aux_mode))
@@ -269,7 +270,7 @@ def prepare_targets(batch, replay: TerminalReplay, *, seed, critic_k=8, need_aux
                 group[k] = torch.from_numpy(v).to(device, non_blocking=True)
     if batch.sequences is not None:
         actor['sequences'] = batch.sequences
-    candidates = int(_learners(valid).sum())
+    candidates = int(_learners(valid,rows=rows).sum())
     metrics = dict(
         valid_seats=candidates, valid_transitions=int(valid.sum()),
         terminal_transitions=int(wdl_valid.sum()), engine_steps=int(valid.size),

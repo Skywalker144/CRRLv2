@@ -40,8 +40,18 @@ def load_params(model, tree):
 
 class AdamW:
     """Dense FP32 AdamW, including zero gradients on inactive AUX heads as in JAX."""
-    def __init__(self, model):
+    def __init__(self, model, anci_lr_mult=1.):
         self.model = model
+        self.anci_lr_mult = anci_lr_mult
+        self.anci_slices = []
+        if anci_lr_mult != 1.:
+            offset = 0
+            for name,p in model.named_parameters():
+                if name in ('p.anci/tile','p.anci/card'):
+                    self.anci_slices.append(slice(offset,offset+p.numel()))
+                offset += p.numel()
+            if len(self.anci_slices)!=2:
+                raise ValueError("ANCI multiplier requires both output projections")
         self.m = torch.zeros_like(self.vector())
         self.v = torch.zeros_like(self.m)
         self.t = 0
@@ -93,7 +103,10 @@ class AdamW:
         bc2 = 1.-np.float32(.99)**np.float32(self.t)
         direction = (self.m/float(bc1))/((self.v/float(bc2)).sqrt()+1.e-7)
         p = self.vector()
-        p.sub_(direction.add_(p, alpha=1.e-4), alpha=float(lr))
+        direction.add_(p, alpha=1.e-4)
+        for span in self.anci_slices:
+            direction[span].mul_(self.anci_lr_mult)
+        p.sub_(direction, alpha=float(lr))
         self.set_vector(p)
         return norm, finite((norm, p, self.m, self.v))
 
@@ -191,7 +204,7 @@ def microbatches(data, q, size):
 
 class Learner:
     def __init__(self, actor, critic, *, seed=642, macro_ticks=16, total_frames=6_000_000_000,
-                 lr_scale=1., critic_epochs=1, ppg_every=None, actor_micro=384,
+                 lr_scale=1., anci_lr_mult=1., anci_diagnostics=False, critic_epochs=1, ppg_every=None, actor_micro=384,
                  critic_micro=512, magnet='none', alpha=.01, decay=.99, compile=False,
                  cuda_graphs=False, fast_embedding=False, refresh_updates=50,
                  aux_mode='legacy', aux_phase='ppg', actor_value_distill=True,
@@ -230,8 +243,9 @@ class Learner:
         self.K, self.total_frames, self.lr_scale = macro_ticks, total_frames, lr_scale
         self.epochs, self.ppg_every = critic_epochs, ppg_every
         self.micro = dict(ppo=actor_micro, ppg=actor_micro, critic=critic_micro)
-        self.actor_ppo_opt = AdamW(actor)
-        self.actor_ppg_opt = AdamW(actor)
+        self.anci_diagnostics = anci_diagnostics
+        self.actor_ppo_opt = AdamW(actor,anci_lr_mult)
+        self.actor_ppg_opt = AdamW(actor,anci_lr_mult)
         self.critic_opt = AdamW(critic)
         self.optimizers = dict(ppo=self.actor_ppo_opt, ppg=self.actor_ppg_opt, critic=self.critic_opt)
         self.rng, self.critic_rng = seed, seed_for(seed, 20)
@@ -421,11 +435,24 @@ class Learner:
         result.update(good=bool(result['good']), signal=bool(result['signal']))
         return result
 
+    @torch.no_grad()
+    def _anci_sample(self, data, q):
+        # One matched microbatch per candidate, outside capture and autograd.
+        b = next(microbatches(data,q,self.micro['ppo']))
+        stats = {}
+        sequences.forward(self.actor,b,False,residual_stats=stats)
+        return stats
+
     def _ppo(self, data, groups, sch, metrics):
         records = []
+        metrics['k3_pre'],metrics['k3_post'] = [],[]
+        if self.anci_diagnostics:
+            metrics['anci_candidates'] = []
         peak = np.zeros(3)
         for q in groups:
             tx = Transaction(self, 'ppo')
+            if self.anci_diagnostics:
+                before = self._anci_sample(data,q)['candidates']
             result = self._grad('ppo', data, q, sch)
             if not result['good']:
                 tx.reject(True)
@@ -435,7 +462,20 @@ class Learner:
                 continue
             k3 = np.asarray(result['k3'])
             if np.isfinite(k3).all() and np.all(k3 <= ppo.KL_LIMITS):
-                k3 = np.maximum(k3, self._score(data, q))
+                post = self._score(data,q)
+            else:
+                post = None
+            metrics['k3_pre'].append(k3.tolist() if np.isfinite(k3).all() else None)
+            metrics['k3_post'].append(post.tolist() if post is not None and np.isfinite(post).all() else None)
+            if post is not None:
+                k3 = np.maximum(k3,post)
+            if self.anci_diagnostics and np.isfinite(k3).all():
+                after = self._anci_sample(data,q)
+                kept = (before[...,None]==after['candidates'][...,None,:]).any(-1)
+                count = (before>=0).sum().clamp_min(1)
+                metrics['anci_candidates'].append(dict(
+                    turnover=float(((before>=0)&~kept).sum()/count),
+                    tile_rms=float((after['tile_sq']/count).sqrt())))
             if np.isfinite(k3).all():
                 peak = np.maximum(peak, k3)
             if not np.isfinite(k3).all() or np.any(k3 > ppo.KL_LIMITS):

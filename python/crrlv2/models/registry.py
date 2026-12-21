@@ -95,7 +95,7 @@ def layout_digest(model):
     if name in associative_memory.PROFILES:
         spec['associative_memory'] = associative_memory.layout()
     if name in anci.PROFILES:
-        spec['anci'] = anci.layout()
+        spec['anci'] = anci.layout(name)
     return sha256(json.dumps(spec, sort_keys=True, separators=(',',':')).encode()).hexdigest()
 
 

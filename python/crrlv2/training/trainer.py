@@ -9,8 +9,8 @@ import signal
 import shutil
 from uuid import uuid4
 from tempfile import TemporaryDirectory
-from zipfile import BadZipFile
 from time import perf_counter
+from zipfile import BadZipFile
 
 import numpy as np
 import torch
@@ -267,18 +267,29 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
     league = League(cfg.seed, cfg.envs_per_chip, deck_pool=cfg.pool, deck=cfg.deck,
                     history_every=cfg.snapshot_every, exclude7=cfg.exclude7, exclude8=cfg.exclude8,
                     max_pending_pairs_per_slot=cfg.max_pending_pairs_per_slot,
-                    max_pair_age_updates=cfg.max_pair_age_updates, adaptive_min_pairs=cfg.adaptive_min_pairs)
+                    max_pair_age_updates=cfg.max_pair_age_updates, adaptive_min_pairs=cfg.adaptive_min_pairs,
+                    matchup_curriculum=cfg.matchup_curriculum, matchup_uniform_frac=cfg.matchup_uniform_frac,
+                    matchup_max_share=cfg.matchup_max_share, br_mode=cfg.br_mode,
+                    br_target_frac=cfg.br_target_frac, br_history_frac=cfg.br_history_frac,
+                    br_self_frac=cfg.br_self_frac, opponent_manifest=cfg.opponent_manifest,
+                    exploiter_frac=cfg.exploiter_frac)
     clocks = (0, 0)
     health = Health(folder)
+    admissions_pending = False
     if resume:
         clocks, index = _restore(root, learner, league, replay, config, hashes)
         health.rows = reconcile(folder, learner.update_index, cp.read_metrics(root, index),
                                 run_id=doc['run_id'])
         _export(folder, cfg, actor, learner.update_index, recover=True)
+        admissions_pending = bool(league.ingest_manifest(actor))
     else:
-        league.register(host_params(actor), 0)
+        if not cfg.br_mode:
+            league.register(host_params(actor), 0)
         for path in exploiters:
             league.register_exploiter(path,actor)
+        league.ingest_manifest(actor)
+        if cfg.br_mode and not league.pool:
+            raise ValueError('BR mode needs --inject-exploiter or an admitted manifest target')
         # The private staging directory is never considered a committed generation.
         stage = folder/'.checkpoints.u0'
         if stage.exists():
@@ -332,6 +343,13 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
             learned = perf_counter()
             u = learner.update_index
             league.commit(host_params(actor) if u % cfg.snapshot_every == 0 else None, u, learner.frames)
+            if cfg.opponent_manifest:
+                try:
+                    admitted = league.ingest_manifest(actor)
+                    admissions_pending |= bool(admitted)
+                except (ValueError, KeyError, OSError, BadZipFile) as exc:
+                    # A partially published file cannot mutate the live pool.
+                    print(json.dumps(dict(event='manifest_rejected', update=u, reason=str(exc))),flush=True)
             alloc, reserve = torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()
             row = dict(update=u, frames=learner.frames, run_id=doc['run_id'], backend='cuda',
                        profile=cfg.profile, wall_s=learned-start, rollout_s=collected-start,
@@ -352,7 +370,8 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
             evaluate = bool(cfg.eval_every and u % cfg.eval_every == 0)
             snapshot = u % cfg.snapshot_every == 0
             export = cfg.export_every and u % cfg.export_every == 0
-            if final or evaluate or snapshot or export or u % cfg.checkpoint_every == 0:
+            if admissions_pending or final or evaluate or snapshot or export or u % cfg.checkpoint_every == 0:
+                admissions_pending = False
                 _telemetry(row, start, learned)
                 row['checkpoint'] = _save(root, learner, league, replay, collector, config, hashes,
                                           health.prepare(row))

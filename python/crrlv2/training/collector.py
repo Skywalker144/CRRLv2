@@ -75,17 +75,17 @@ class _Bank:
         if self.learner_state is None and not self.frozen_states:
             return
         mask = torch.from_numpy(done).to(c.device).view(4,c.e)
-        self.reset_before = torch.cat((mask,mask[:,:c.e//2]),1).flatten()
+        self.reset_before = torch.cat((mask,mask[:,:c.l-c.e]),1).flatten()
         if done.any():
             self.learner_state = reset_rows(self.learner_state,self.reset_before)
             for name,state in self.frozen_states.items():
-                self.frozen_states[name] = reset_rows(state,mask[:,c.e//2:].flatten())
+                self.frozen_states[name] = reset_rows(state,mask[:,c.l-c.e:].flatten())
 
     def _install(self, i):
         c = self.owner
         if not self.fifo[i]:
             chip, j = divmod(i, c.e)
-            sp = j < c.e//2
+            sp = j < c.sp
             pair = c.next_pair
             c.next_pair += 1
             oid = -1 if sp else c.pick_opponent(self.index, chip, j//2, pair)
@@ -106,9 +106,9 @@ class _Bank:
         self.episodes = np.array([x.episode_id if self.owner.league else 2*x.pair+x.leg for x in self.active], np.int64).reshape(4, -1)
         self.ids = np.array([x.oid for x in self.active], np.int64).reshape(4, -1)
         self.groups = {}
-        ids = self.ids[:, self.owner.e//2:].ravel()
+        ids = self.ids[:, self.owner.sp:].ravel()
         sharp = np.array([getattr(x, 'sharp', False) for x in self.active]).reshape(4, -1)
-        sharp = sharp[:, self.owner.e//2:].ravel()
+        sharp = sharp[:, self.owner.sp:].ravel()
         for oid in np.unique(ids):
             for flag in np.unique(sharp[ids == oid]):
                 rows = np.flatnonzero((ids == oid) & (sharp == flag))
@@ -117,7 +117,7 @@ class _Bank:
     def options(self, offset=0, mode=None):
         c = self.owner
         drop = drop_bits(c.cfg.seed, self.index, c.e, self.clock+offset,
-                         0. if c.cfg.evaluation else c.cfg.drop_rate)
+                         0. if c.cfg.evaluation else c.cfg.drop_rate,c.sp)
         return dict(layout=2, n_chip=4, oracle_mode=c.cfg.oracle_mode if mode is None else mode,
                     first_side=c.sides, drop=drop, include_privileged=True)
 
@@ -165,7 +165,7 @@ class _Bank:
         clean = (host['faults'][:, t].ravel() == 0) & (acc == 1).all(1)
         blue, red = m['blue_wasted_elixir'], m['red_wasted_elixir']
         # Self-play contributes both seats, PFSP only the learner's physical seat.
-        sp = np.arange(len(p)) % self.owner.e < self.owner.e//2
+        sp = np.arange(len(p)) % self.owner.e < self.owner.sp
         self.owner.leaks += (np.count_nonzero(clean & ~p & (blue > 0)) +
                              np.count_nonzero(clean & (sp | p) & (red > 0)))
         short = .65*np.clip(delta/1500., -1., 1.)+.25*(crowns[:, 0]-crowns[:, 1])+.008*wasted
@@ -212,7 +212,10 @@ class Collector:
         if opponents:
             match_protocol([actor.observation, *(m.observation for m in opponents.values())])
         self.e, self.l = cfg.envs_per_chip, cfg.learners
-        self.sides = first_sides(self.e)
+        self.sp = cfg.self_play
+        if league is not None and league.self_play != self.sp:
+            raise ValueError('League and rollout disagree on self-play rows')
+        self.sides = first_sides(self.e,self.sp)
         indices = np.arange(8*self.e).reshape(4, 2, self.e).transpose(0, 2, 1).reshape(-1, 2)
         self.physical = np.where(self.sides[:, None], indices[:, ::-1], indices).ravel()
         self.flip = torch.from_numpy(self.sides.reshape(4, 1, self.e, 1).astype(bool)).to(self.device)
@@ -308,7 +311,7 @@ class Collector:
         host['pair_id'][:, t] = bank.episodes//2
         host['opponent_slots'][:, t] = bank.ids
         host['first_side'][:, t] = self.sides.reshape(4, e)
-        keys = action_keys(self.cfg.seed, bank.index, bank.episodes, bank.decision)
+        keys = action_keys(self.cfg.seed, bank.index, bank.episodes, bank.decision,self.sp)
         u = self._upload(batch.packed).view(4, 2*e, -1)
         if not self.cfg.oracle_mode:
             dense = u.new_empty((4, 2*e, 0))

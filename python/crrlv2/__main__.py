@@ -98,7 +98,7 @@ def main():
                 check_opponent(cfg.eval_opponent, cfg.observation)
             result = dict(config=asdict(cfg), actor_steps=cfg.ticks//cfg.macro_ticks,
                           critic_steps=2*cfg.ticks//cfg.macro_ticks*cfg.critic_epochs,
-                          learners=cfg.ticks*cfg.envs_per_chip*6)
+                          learners=cfg.ticks*cfg.rollout().learners*4)
         print(json.dumps(result, indent=2))
         return
     if command == 'web':
