@@ -600,3 +600,44 @@ Codex 对全部 2,700 轮日志、缓存对局与 u900 断点进行了只读审�
      - **`sky-5090`**：`S3-1` 零打断直冲 u3000，并在线挂载 `admissions.json` 等待 5080 BR Exploiter 热注入；
      - **`sky-5080`**：连跑 ① **`exp_s3_br_r1_10m`**（从 `S3-1@u750` 热启 200u、纯 Best-Response + `opt_entropy_beta=0.0015` 专打 `S3-1@u750`，筛验合格后原子热注入 5090 冠军联赛）→ ② **`exp_s3_anci_v2_optent_10m`**（严格单变量加 `opt_entropy_beta=0.0015` 跑 600u 对标 `S3-1@u600`）；
      - **`codex-max`（升级至 `gpt-6.3-astra max fast`）**：研发 **Wave 8 (`anci_loop_10m`)** —— 基于独立候选分支的 **Looped Counterfactual Thinking Core × 4 概率对手反制模态 × 软归一化 ANCI 池化 ($\epsilon=0.10$) × 按 update 统一采样的可变思考深度 `L ∈ {1..4}`**，并内置同冻结权重 **`L = 1, 2, 4, 6, 8` Test-Time Compute Scaling** 评测链路与完整 A1/Z2/CUDA-Graph 门禁测试。
+
+
+---
+
+## Wave 8 GPU 验收、`BR-R1` 破防实证与 `S3-1@u950` 停训复盘（2026-12-22 04:10）
+
+### 1. Wave 8（`anci_v2n_10m` + `anci_loop_10m`）RTX 5080 真机 GPU 验收全绿
+- **来源**：`codex-max`（`gpt-6.3-astra max fast`, 15m 41s 一次完成）落地，经双机 `source_sha256` 对齐后在 `sky-5080` 完成真机验收：
+  - `scripts/run.sh verify`：**`diff_bits = 0`**，CPU/CUDA `max_abs = [0.0, 0.0]`；
+  - `tests/test_wave8_anci_loop.py`：**47 / 47 passed**（36 CPU + 11 CUDA，含双分支续训逐位一致 `74cc2434...`、多深度 `L=1..8` Z2 精确对称、静态 4 圈 masked CUDA Graph 与动态展开零误差等价、同权重 `#L=k` Arena 缓存隔离）；
+  - `tests/test_wave7_stage3_coevolution.py` + 冻结 `test_human_protocol_gatekeeper.py`：**43 / 43 passed**，0 冻结文件改动，9/9 既有 layout 哈希与 `S3-1@u750` 96 步推理逐位不变。
+- **RTX 5080 满尺寸 2 轮基准（`anci_loop_10m`, `actor_micro=128`, 98,304 席/轮, 静态 4 圈 masked CUDA Graph）**：
+  - `u1`：`58.72s`（rollout `15.17s` / ppo `28.56s` / critic `14.94s`），`alloc 7.99 GiB / reserved 10.10 GiB`，`loops = 2`，0 回滚 / 0 故障；
+  - `u2`：`67.33s`，`alloc 8.12 GiB / reserved 11.04 GiB`（较 `13.5 GiB` 目标富裕 2.5 GiB，单轮吞吐与 `rs_10m_full` 的 `66.2s` 几乎持平！）。
+- **RTX 5090 满尺寸 2 轮基准（`anci_loop_10m`, `actor_micro=192`, 98,304 席/轮）与全量复核**：47 / 47 GPU 测试全过（138.2s）；`u1`：`34.91s / 11.95 GiB`，`u2`：`40.05s / 12.41 GiB`（0 回滚 / 0 故障）。
+
+### 2. Round-1 Rolling BR Exploiter (`exp_s3_br_r1_10m`) 独立筛验：成功击穿 `S3-1@u750`
+- 在 `sky-5080` 从 `S3-1@u750` 热启 200u（`2.95h`, 峰值 `12.28 GiB`, `opt_entropy_beta = 0.0015`, 纯 `mode = none` Best-Response，目标 70% `u750` / 20% `{u500, u650}` / 10% self）：
+  - 仅加通用 `opt_entropy_beta = 0.0015` 就在 200 轮内把坍缩的法术率从 **`1.13%` 救回 `5.06%`**（`h_opt` `0.195 → 0.336`）；
+  - **256 对 Classic6 筛验**（[stage3_br_r1_screen_c6/REPORT.md](file:///home/sky/RL/CRRLv2/data/stage3_br_r1_screen_c6/REPORT.md)）：**`BR_r1_u200` `291–221` 击败 `S3-1@u750`（`56.84%` WR, `+47.6 Elo`, 95% CI 完全不重叠）**；
+  - **64 对 Core80 零样本筛验**（[stage3_br_r1_screen_c80/REPORT.md](file:///home/sky/RL/CRRLv2/data/stage3_br_r1_screen_c80/REPORT.md)）：**`BR_r1_u200` `82–46` 碾压 `S3-1@u750`（`64.06%` WR, `+98.8 Elo`，全 8 类套牌通吃）**！
+
+### 3. `S3-1@u950` 里程碑实测与果断止损复盘（[stage3_u950_milestone/REPORT.md](file:///home/sky/RL/CRRLv2/data/stage3_u950_milestone/REPORT.md)，32 对双池）
+| 臂名 | Classic6 BT Elo (vs `A0_zero`) | Core80 BT Elo (vs `A0_zero`) | 关键说明 |
+|---|---|---|---|
+| **`S2_1_u900`** (`anci`, `sched=120M`, `tile=90M`) | **1119.8** (82.81%) | **1060.0** (73.44%) | Stage-2 冠军 |
+| **`S2_2_u900`** (`rs_spr`, `sched=120M`, `tile=90M`) | **1089.5** (**87.50%**) | **1074.5** (79.69%) | Stage-2 冠军 |
+| `S2_4_u900` (`rs_legacy`, `sched=120M`, `tile=90M`) | 1086.1 (82.81%) | 1069.7 (**82.81%**) | Legacy 对照 |
+| `S3_1_u750` (`anci_v2`, `sched=295M`, `tile=180M`) | 985.6 (87.50%) | 975.3 (64.06%) | `r_stale = 6.07% / 4.98%`（历史头有效！） |
+| `BR_r1_u200` (专打 `u750`) | 980.7 (75.00%) | 959.6 (56.25%) | 2.95h 击穿 `u750` |
+| **`S3_1_u950`** (`anci_v2`, `sched=295M`, `tile=180M`) | **940.2** (**−45.4 回撤**, 62.50%) | **980.0** (59.38%) | **落后 `S2_1_u900` −179.6 Elo！** |
+| `A0_zero` (`u300`) | 798.2 | 880.8 | 官方零点基线 |
+
+- **根因裁决与止损**：`S3-1` 的 `anci_v2` 历史头确实把 `r_stale` 压低至 `4.98%–6.07%`（全场最优），早期在 u650 亦领先 `S2-1@u600` +96.5 Elo；但其在 **u750→u950 发生 −45.4 Elo 实质性退化**（对 `A0_zero` 从 87.5% 跌至 62.5%，`xbow` 跌至 25.0%，累计 PPO 回滚在 u650→u982 暴增至 33 次）。归因完全闭合：① `opt_entropy_beta = 0.0` + 未归一化 `anci_v2` 卡牌池化（3.4× 法术衰减）使其长期锁死在 `0.77–1.44%` 戒法术态；② `schedule_frames = 295M` + `tile_decay_end = 180M` 使 u600–u1000 学习率僵在近峰值 `1.1e-4` 无法余弦退火、落点熵收敛过慢。
+- **决策**：于 **u1032** 优雅 `SIGTERM` 终止 `S3-1`（完整保留 `data/exp_s3_anci_v2_champ_10m/` 全部快照、日志与 provenance，省下 26+ 小时无效 5090 算力），先在 **900u 标准尺（`schedule_frames=120M, tile_decay_end=90M, opt_entropy_beta=0.0015, lr_scale=0.75`）** 跑赢 `S2-1/S2-2@u900` 再放量至 3,000u！
+
+### 4. Wave 8 双机 900u 严格对照冲冠启动（5090 `anci_loop_10m` vs 5080 `anci_v2n_10m`）
+两机使用**完全一致的 900u 修复配方**（`schedule_frames=120M, tile_decay_end=90M, opt_entropy_beta=0.0015, lr_scale=0.75, direct, SPR-Self, ValDistill=Yes, R-NaD, seed=642`），形成**严格单变量对照**：
+- **`sky-5090`**：`exp_w8_anci_loop_5090_10m`（`anci_loop_10m`, 11.57M, 900u, `think_loops_mode = curriculum`：`u1-100:2 → u101-300:{2,3} → u301+:{1,2,3,4}`）—— 主力突破臂；
+- **`sky-5080`**：`exp_w8_anci_v2n_900_10m`（`anci_v2n_10m`, 11.36M, 900u, 同参非循环对照臂，精确分离“软归一化池化 + 选牌熵”与“Looped Thinking Core × 4 对手反制模态”的净贡献）。
+- **事前预测**：① 两臂全程 `Mixed spells` 均稳居 **8–18%**、`h_opt` 稳居 **0.30–0.45**（彻底终结法术灭绝），`xbow/hog` 胜率较 `S3-1` 大幅抬升；② u900 双臂在 Classic6 与 Core80 均显著超越 `S2_1_u900` 与 `S2_2_u900`；③ 对冻结的 `exp_w8_anci_loop_5090_10m@u900` 权重做 **`#L=1, #L=2, #L=4, #L=6, #L=8` Test-Time Compute Scaling** 实测，验证深度递增是否带来超越同熵温度对照的真实 Elo 与 Spell Oracle 爬升。
