@@ -1,6 +1,21 @@
 import math
 
 
+def thinking_depth(seed, update, mode, maximum):
+    """One-based update clock. No optimizer, replay or environment RNG is consumed."""
+    if type(update) is not int or update < 1 or type(maximum) is not int or maximum < 1:
+        raise ValueError('Expected positive update and think_loops_max')
+    if mode == 'fixed':
+        return maximum
+    if mode != 'curriculum' or maximum < 4:
+        raise ValueError('Invalid thinking curriculum')
+    if update <= 100:
+        return 2
+    import numpy as np
+    rng = np.random.default_rng([seed,update,0x4C4F4F50])
+    return int(rng.integers(2,4) if update <= 300 else rng.integers(1,5))
+
+
 def training_schedule(update: int, frames: int, total_frames: int, *, warmup_updates=150,
                       schedule_frames=0, prior_decay_start=60_000_000, prior_decay_end=3_000_000_000,
                       tile_decay_start=100_000_000, tile_decay_end=2_500_000_000,

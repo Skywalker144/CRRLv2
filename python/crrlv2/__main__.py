@@ -31,7 +31,8 @@ def main():
     exp.add_argument('--dry-run', action='store_true')
     elo = commands.add_parser('autoelo', help='Evaluate published experiment histories')
     elo.add_argument('--work-dir', type=Path)
-    elo.add_argument('--run-dir', type=Path, action='append', help='Rate a training history, repeat for joint Elo')
+    elo.add_argument('--run-dir', type=Path, action='append',
+                     help='Repeat DIR[#L=N] or [NAME=]POLICY.npz[#L=N] for joint Elo (NPZ defaults to Core80)')
     elo.add_argument('--pool-envs', type=int)
     elo.add_argument('--workers', type=int)
     elo.add_argument('--config', type=Path)

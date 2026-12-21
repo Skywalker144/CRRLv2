@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from .env.schema import CONTRACT, Observation, match_protocol
-from .models import ApexActor, registry
+from .models import ApexActor, anci, registry
 from .models.apex_deploy import Apex18MActor
 from .models.export import AUX_KEYS, _actor_digest, export_actor
 from .models.primitives import BF16, COMPENSATED
@@ -19,6 +19,28 @@ LEGACY = 'crrlv2_research_policy_v1'
 PREVIOUS = 'crrlv2_research_policy_v2'
 RESEARCH = 'crrlv2_research_policy_v3'
 RECURRENT = 'crrlv2_research_policy_v4'
+
+
+def split_depth(spec):
+    """Strip a terminal #L=N before parsing aliases or evaluation temperatures."""
+    base,sep,depth = str(spec).rpartition('#L=')
+    if not sep:
+        return str(spec),None
+    if not base or '#L=' in base or not depth.isdecimal() or int(depth) < 1:
+        raise ValueError('Expected a positive depth suffix #L=N')
+    return base,int(depth)
+
+
+def depth_options(doc, override=None):
+    if doc['profile'] != anci.LOOP:
+        if override is not None or 'think_loops_eval' in doc:
+            raise ValueError('think_loops requires anci_loop_10m')
+        return {}
+    default = doc.get('think_loops_eval',4)
+    depth = default if override is None else override
+    if any(type(x) is not int or x < 1 for x in (default,depth)):
+        raise ValueError('Expected positive think_loops')
+    return dict(think_loops=depth)
 
 
 def observation_from_manifest(doc):
@@ -44,6 +66,7 @@ def observation_from_manifest(doc):
                     or doc.get('state_schema') != registry.state_schema(name)
                     or doc.get('contract') != CONTRACT):
                 raise ValueError('Invalid v4 architecture, layout or observation')
+            depth_options(doc)
         return obs
     if (keys.keys() | versions.keys()) & doc.keys():
         raise ValueError('Unexpected observation metadata in legacy policy')
@@ -82,6 +105,8 @@ def publish(folder, actor, update):
                 raise ValueError('Invalid v4 policy')
             extra = dict(architecture=actor.cfg.name, layout_sha256=registry.layout_digest(actor),
                          state_schema=registry.state_schema(actor))
+            if actor.cfg.name == anci.LOOP:
+                extra['think_loops_eval'] = actor.think_loops_eval
         np.savez(buf, **params)
         atomic(path, buf.getvalue())
         atomic(path.with_suffix('.json'), canonical(dict(format=RECURRENT if is_v4 else RESEARCH, update=update, **extra,
@@ -114,6 +139,8 @@ class ResearchPolicy:
             raise ValueError('Incompatible research policy or digest')
         self.manifest = doc
         self.model = registry.build(doc['profile'], mode=mode, **asdict(self.observation)).eval().requires_grad_(False)
+        if doc['profile'] == anci.LOOP:
+            self.model.think_loops_eval = depth_options(doc)['think_loops']
         with np.load(path, allow_pickle=False) as weights:
             if sorted(weights.files) != sorted(registry.public_parameter_keys(self.model)):
                 raise ValueError('Research snapshot contains unexpected tensors')
@@ -173,9 +200,20 @@ def exploiter_weights(path, template, *, expected_sha=None):
     return weights,version
 
 
-def policy(path, device, mode=COMPENSATED):
+def policy(path, device, mode=COMPENSATED, *, think_loops=None):
+    source,depth = split_depth(path)
+    if depth is not None:
+        if think_loops is not None:
+            raise ValueError('Specify think_loops only once')
+        think_loops = depth
+    path = Path(source)
     doc = json.loads(path.with_suffix('.json').read_bytes())
+    if think_loops is not None:
+        depth_options(doc,think_loops)
     if doc.get('format') in (LEGACY, PREVIOUS, RESEARCH, RECURRENT):
-        return ResearchPolicy(path, doc, device, mode)
+        result = ResearchPolicy(path, doc, device, mode)
+        if think_loops is not None:
+            result.model.think_loops_eval = think_loops
+        return result
     observation_from_manifest(doc)
     return Apex18MActor(path, device=device)

@@ -134,6 +134,8 @@ def _ensure_policies(folder, cfg, initial, doc, update, current):
         if _published(path, u, profile, expected, cfg.observation):
             continue
         actor = build(profile, **asdict(cfg.observation))
+        if hasattr(actor,'think_loops_eval'):
+            actor.think_loops_eval = cfg.think_loops_eval
         if cfg.aux_mode != 'legacy' and any(k.startswith(('aux_wm/','aux_belief_v2/')) for k in params):
             from .models.world_model import install
             install(actor,cfg.aux_mode,cfg.seed)

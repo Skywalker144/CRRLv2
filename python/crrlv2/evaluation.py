@@ -11,7 +11,7 @@ from .env.decks import sample_pair
 from .env.engine import vector
 from .env.schema import ACTOR, match_protocol
 from .env.reaction import Reaction, legal_intents, stale_rejections
-from .publication import policy
+from .publication import policy, split_depth
 from .models import registry
 from .models.recurrent_state import gather_rows, reset_rows, scatter_rows
 from .models.apex_deploy import _splitmix64, init_seat_rng, sample_logits, temperatures
@@ -179,14 +179,17 @@ def evaluate(entrants, *, pairs, seed, pool, deck, exclude7, exclude8, device):
     cache, actors, temps, policies = {}, [], [], []
     for entry in entrants:
         name, _, path = entry.partition('@')
+        path,depth = split_depth(path)
         path = Path(path or ACTOR).resolve()
         temps.append(temperatures(name))
-        if path not in cache:
-            cache[path] = policy(path, device)
-        actors.append(cache[path])
+        if (path,depth) not in cache:
+            cache[path,depth] = policy(path, device, think_loops=depth)
+        actors.append(cache[path,depth])
         meta = actors[-1].manifest
         policies.append(dict(name=entry, temps=temps[-1], npz_sha256=meta['npz_sha256'],
                              architecture=meta['profile'], layout_sha256=meta.get('layout_sha256')))
+        if hasattr(getattr(actors[-1],'model',None),'think_loops_eval'):
+            policies[-1]['think_loops'] = actors[-1].model.think_loops_eval
     records = []
     from .publication import observation_from_manifest
     protocol = match_protocol(observation_from_manifest(a.manifest) for a in actors)
@@ -330,9 +333,11 @@ def load_model(entry, precision, device='cuda'):
     if doc['npz_sha256'] != entry['sha256']:
         raise ValueError('Policy digest changed')
     if doc['format'] == ACTOR_FORMAT:
+        if 'think_loops' in entry:
+            raise ValueError('Unexpected depth on a non-loop policy')
         model = ApexActor.from_npz(path, mode=precision).eval().requires_grad_(False).to(device)
     else:
-        model = policy(path, device, mode=precision).model
+        model = policy(path, device, mode=precision,think_loops=entry.get('think_loops')).model
     from dataclasses import asdict
     if digest(meta) != entry['manifest'] or asdict(model.observation)!=entry['observation']:
         raise ValueError('Policy or observation contract changed during load')
@@ -482,6 +487,11 @@ class _RecurrentExecutor:
         return self.actions[:n]
 
 
+def recurrent_signature(model, precision, temps):
+    sig = model.cfg.name,model.observation,precision,tuple(temps)
+    return sig+(model.think_loops_eval,) if hasattr(model,'think_loops_eval') else sig
+
+
 class InferencePool:
     def __init__(self, entries, settings):
         self.entries = entries
@@ -517,7 +527,7 @@ class InferencePool:
                 if not self.graph_recurrent:
                     self.cache[name] = model
                     return model
-                sig = model.cfg.name,model.observation,self.precision,tuple(self.temps)
+                sig = recurrent_signature(model,self.precision,self.temps)
                 flat = _RecurrentExecutor.flatten(model)
                 if sig not in self.executors:
                     self.executors[sig] = _RecurrentExecutor(model,flat,self.temps)

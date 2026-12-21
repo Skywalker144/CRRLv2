@@ -22,6 +22,7 @@ def effective_config(cfg, saved=None):
     current = asdict(cfg)
     if saved is not None:
         extensions = {'anci_lr_mult','anci_diagnostics','matchup_curriculum','matchup_uniform_frac',
+                      'think_loops_mode','think_loops_max','think_loops_eval',
                       'matchup_max_share','br_mode','br_target_frac','br_history_frac','br_self_frac',
                       'opponent_manifest','exploiter_frac','replay_mix_frac','gae_lambda_policy','gae_lambda_value','critic_ghost_horizon',
                       'refresh_updates','aux_mode','aux_phase','actor_value_distill','spr_ema_decay','spr_weight',

@@ -6,8 +6,11 @@ from ..models.recurrent_state import ECHO_WIDTH, gather_rows
 
 
 class SequenceRollout:
-    def __init__(self, cfg, device):
+    def __init__(self, cfg, device, *, think_loops=None):
         self.length = cfg.seq_len
+        self.think_loops = think_loops
+        if think_loops is not None:
+            self.depth = torch.tensor(think_loops,device=device,dtype=torch.int32)
         shape = (4,cfg.ticks,cfg.learners)
         self.reset_before = torch.empty(shape, device=device, dtype=torch.bool)
         self.prev_actions = torch.empty((*shape,ECHO_WIDTH), device=device, dtype=torch.int32)
@@ -59,6 +62,8 @@ def microbatches(data, ticks, size):
             b['state'] = gather_rows(initial,slice(i,stop))
             b['prev_actions'] = sequences.prev_actions[index]
             b['reset_before'] = sequences.reset_before[index]
+            if getattr(sequences,'think_loops',None) is not None:
+                b['think_loops'] = sequences.depth
             yield b
 
 
@@ -66,6 +71,8 @@ def forward(model, b, auxiliary, **opts):
     if 'state' not in b:
         return model(b['packed'],b['oracle'],auxiliary=auxiliary)
     shape = b['reset_before'].shape
+    if 'think_loops' in b:
+        opts['think_loops'] = b['think_loops']
     if auxiliary and ('wm_valid' in b or 'bv_cycle' in b):
         opts['return_features'] = True
     out,_ = model(b['packed'].unflatten(0,shape), b['oracle'].unflatten(0,shape), state=b['state'],

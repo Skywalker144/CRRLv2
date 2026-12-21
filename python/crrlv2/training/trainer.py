@@ -323,7 +323,7 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
         while learner.frames < cfg.total_frames and (limit is None or learner.update_index < limit):
             start = perf_counter()
             _league_schedule(league, cfg, learner.frames)
-            batch = collector.collect()
+            batch = collector.collect(think_loops=learner.next_depth()) if learner.thinking else collector.collect()
             collected = perf_counter()
             actions = _actions(batch)
             actor_b, critic_b, targets = prepare_targets(

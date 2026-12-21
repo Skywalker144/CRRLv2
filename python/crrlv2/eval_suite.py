@@ -11,7 +11,7 @@ from . import autoelo
 from .env.schema import Observation, match_protocol
 from .models.registry import A1
 from .profiles import output_dir
-from .publication import observation_from_manifest
+from .publication import depth_options, observation_from_manifest, split_depth
 from .training import checkpoint as cp
 
 HOLDOUT_SEEDS = (97301, 98301)
@@ -20,9 +20,12 @@ HOLDOUT_SEEDS = (97301, 98301)
 def _entries(policies):
     entries = {}
     for arg in policies:
-        alias, sep, raw = str(arg).partition('=')
+        source,depth = split_depth(arg)
+        alias, sep, raw = source.partition('=')
         path = Path(raw if sep else alias).resolve()
         name = alias if sep else path.stem
+        if not sep and depth is not None:
+            name += f'#L{depth}'
         if not sep:
             for parent in path.parents:
                 if name not in entries:
@@ -39,7 +42,7 @@ def _entries(policies):
         entries[name] = dict(arm=name, update=doc['update'], elapsed=0., frames=None, gpu=None,
                              path=str(path), sha256=doc['npz_sha256'], manifest=cp.digest(meta),
                              observation=asdict(A1), architecture=doc['profile'],
-                             layout_sha256=doc.get('layout_sha256'))
+                             layout_sha256=doc.get('layout_sha256'),**depth_options(doc,depth))
     if len(entries) < 2:
         raise ValueError('At least two policies required')
     return entries
@@ -78,7 +81,7 @@ def main(argv=None, *, final_freeze=False):
         parser.add_argument('--allow-final-holdout-freeze',action='store_true',dest='allow_holdout',
                             help='Final frozen evaluation only. Marks the entire result as holdout.')
     parser.add_argument('--no-recurrent-cuda-graphs',action='store_false',dest='recurrent_cuda_graphs')
-    parser.add_argument('policies', nargs='+', metavar='[NAME=]POLICY.npz')
+    parser.add_argument('policies', nargs='+', metavar='[NAME=]POLICY.npz[#L=N]')
     parser.add_argument('--work-dir', '--output', required=True, type=Path)
     parser.add_argument('--pool', choices=('classic6','core80'), default='core80')
     parser.add_argument('--deck-matrix-pairs', type=int, default=1)

@@ -21,7 +21,7 @@ from .evaluation import _step
 from .models import anci, registry
 from .models.apex_deploy import extract_legal_masks, init_seat_rng, sample_logits
 from .models.primitives import COMPENSATED
-from .publication import policy
+from .publication import policy, split_depth
 from .training.auxiliary import _f, belief_labels
 from .training.checkpoint import atomic, digest
 
@@ -409,12 +409,55 @@ def _play(actor,packets,state,rng,active,*,features=False,**options):
     return out,updated,u,act,tile,intent
 
 
+def _depths(value):
+    if value is None:
+        return ()
+    if isinstance(value,str):
+        value = tuple(int(n) for n in value.split(','))
+    if (len(value)<2 or any(type(d) is not int or d<1 for d in value)
+            or len(set(value))!=len(value)):
+        raise ValueError('Expected at least two distinct positive loop depths')
+    return tuple(value)
+
+
+def _loop_deltas(before, after, free):
+    """Sums over matched decisions, card slots and live tokens. Compare raw policies."""
+    a,b = before['output'],after['output']
+    def kl(x,y):
+        lp = x.double().log_softmax(-1)
+        return (lp.exp()*(lp-y.double().log_softmax(-1))).sum(-1)
+    joint = kl(a.act,b.act)+(a.act.double().softmax(-1)[:,1:5]*kl(a.tile,b.tile)).sum(-1)
+    live = (before['candidates']>=0)&free[:,None,None]
+    multi = live.sum(-1)>1
+    rank = before['scores'].argsort(dim=-1,descending=True,stable=True)
+    other = after['scores'].argsort(dim=-1,descending=True,stable=True)
+    changed = (rank!=other).any(-1)
+    entities = before['valid']&free[:,None]
+    hidden = (before['entities']-after['entities']).norm(dim=-1)
+    queries = (before['queries']-after['queries']).norm(dim=-1)
+    return torch.stack((free.sum(),multi.sum(),entities.sum(),live.sum(),
+                        (changed&multi).sum(),((a.tile.argmax(-1)!=b.tile.argmax(-1))&multi).sum(),
+                        ((a.act.argmax(-1)!=b.act.argmax(-1))&free).sum(),
+                        (joint.clamp_min(0)*free).sum(),(hidden*entities).sum(),
+                        (queries*live.flatten(1)).sum()))
+
+
+def _loop_report(totals):
+    n,m,e,q,r,t,s,k,h,d = totals.tolist()
+    return dict(decisions=int(n),multi_cell_cards=int(m),entity_tokens=int(e),candidates=int(q),
+                candidate_rank_flip_rate=_ratio(r,m),tile_argmax_flip_rate=_ratio(t,m),
+                slot_flip_rate=_ratio(s,n),policy_kl=_ratio(k,n),
+                hidden_delta_l2=_ratio(h,e),candidate_delta_l2=_ratio(d,q))
+
+
 @torch.inference_mode()
 def _games(actor,openings,workers,steps,stride,belief,*,duel_every=0,part='all',selected=PROBES,multiplier=0.,
-           oracle_peers=None):
+           oracle_peers=None,loop_sweep=()):
     """Replay one physical table per opening, or two identical seats-swapped matchups."""
     games = [v for v in openings for _ in range(2 if duel_every else 1)]
     n = len(games)
+    loops = {(a,b):torch.zeros(10,device=actor.device,dtype=torch.float64)
+             for a,b in zip(loop_sweep,loop_sweep[1:])}
     rng = [init_seat_rng(seed,side) for side in range(2) for seed,_ in games]
     memory,oracle = defaultdict(Counter),defaultdict(Counter)
     residual = 'anci_residual' in selected and actor.model.cfg.name in anci.PROFILES and not duel_every
@@ -462,11 +505,16 @@ def _games(actor,openings,workers,steps,stride,belief,*,duel_every=0,part='all',
             frame = delay.push(batch.packed,None)
             if duel_every and not ablate and t%duel_every==0:
                 state = intervene(state,part,rows)
-            if residual and t%stride==0:
-                options = dict(residual_stats={})
-            elif residual:
+            if (residual or loops) and t%stride==0:
+                options = dict(residual_stats=dict(sweep=loop_sweep) if loops else {})
+            elif residual or loops:
                 options = {}
             out,updated,u,act,tile,intent = _play(actor,frame.packed,state,rng,active,features=labels is not None,**options)
+            if loops and t%stride==0:
+                exits = options['residual_stats']['exits']
+                free = torch.as_tensor(active,device=u.device)&((u[:,176]&63)!=0)
+                for (a,b),counts in loops.items():
+                    counts.add_(_loop_deltas(exits[a],exits[b],free))
             if not (np.isfinite(act).all() and np.isfinite(tile).all()):
                 raise FloatingPointError('Nonfinite public logits')
             if paired:
@@ -537,6 +585,8 @@ def _games(actor,openings,workers,steps,stride,belief,*,duel_every=0,part='all',
                     reset_score=float((1+scores.mean())/2),score_drop_from_half=float(-scores.mean()/2),
                     win_rate_gap=normal-reset,reset_verdicts=scores.tolist())
     results = dict(seconds=elapsed,decisions=t+1,completed=int(done.sum()))
+    if loops:
+        results['loop_sweep'] = {f'{a}->{b}':_loop_report(x) for (a,b),x in loops.items()}
     if need_memory:
         results['memory'] = {k:_memory_report(memory[k],enabled[k]) for k in enabled}
     if need_oracle:
@@ -578,6 +628,12 @@ def _markdown(report):
     if report['profile'] in anci.PROFILES:
         lines.extend(['ANCI 的 oracle_delta 和 win_rate_gap 均按完整策略减去仅提议头计算。'
                       '换边对照整局关闭两条残差，保留记忆。',''])
+    if 'think_loops' in report:
+        lines.append(f"轨迹策略推演深度为 {report['think_loops']}。")
+    if 'loop_sweep' in report:
+        lines.extend(['在相同观测和动作历史上比较连续深度。KL 为原始联合策略的前向 KL，单位为 nat。'
+                      '候选排名变化率按至少有两个合法格的牌统计，任意名次改变计一次。'
+                      '隐藏表示和候选表示的差值按有效 token 的 L2 范数取均值。',''])
     def add(obj,prefix=''):
         for key,v in obj.items():
             if key in ('by_base_id','decks'):
@@ -599,9 +655,11 @@ def _markdown(report):
 
 
 def run_probes(path,work_dir,*,pool='both',seed=7301,openings=12,steps=1200,stride=8,
-               workers=8,device='cuda',duel_every=0,duel_part='all',probes=None,oracle_peers=(),anci_sweep=False):
-    selected = PROBES if probes is None else tuple(probes)
-    if not selected or set(selected)-set(PROBES):
+               workers=8,device='cuda',duel_every=0,duel_part='all',probes=None,oracle_peers=(),anci_sweep=False,
+               think_loops=None,loop_sweep=None):
+    depths = _depths(loop_sweep)
+    selected = (() if depths and not (oracle_peers or anci_sweep) else PROBES) if probes is None else tuple(probes)
+    if (not selected and not depths) or set(selected)-set(PROBES):
         raise ValueError('Unknown or empty probe selection')
     if (seed<0 or openings<2 or seed+openings>2**64
             or any(seed<=x<seed+openings for x in HOLDOUT_SEEDS)):
@@ -612,8 +670,13 @@ def run_probes(path,work_dir,*,pool='both',seed=7301,openings=12,steps=1200,stri
     folder = Path(work_dir).resolve()
     if not folder.is_relative_to(ROOT) or folder in (ROOT,ROOT/'data'):
         raise ValueError('Specify an isolated repository output directory')
-    path = Path(path).resolve()
-    actor = policy(path,device,mode=COMPENSATED)
+    source,override = split_depth(path)
+    if override is not None and think_loops is not None:
+        raise ValueError('Specify think_loops only once')
+    path = Path(source).resolve()
+    actor = policy(path,device,mode=COMPENSATED,think_loops=override if override is not None else think_loops)
+    if depths and actor.model.cfg.name != anci.LOOP:
+        raise ValueError('Loop sweep requires anci_loop_10m')
     if actor.observation != registry.A1 or actor.manifest['format'] not in (
             'crrlv2_research_policy_v3','crrlv2_research_policy_v4'):
         raise ValueError('Expected a published v3/v4 A1 policy')
@@ -623,7 +686,11 @@ def run_probes(path,work_dir,*,pool='both',seed=7301,openings=12,steps=1200,stri
     result = dict(profile=actor.model.cfg.name,policy_sha256=digest(path),
                   layout=registry.layout_digest(actor.model),seeds=seeds,device=str(device),
                   precision=COMPENSATED,stride=stride,steps=steps,temperature='standard',pools={})
-    if probes is not None:
+    if actor.model.cfg.name == anci.LOOP:
+        result['think_loops'] = actor.model.think_loops_eval
+    if depths:
+        result['loop_sweep'] = list(depths)
+    if probes is not None or depths:
         result['probes'] = list(selected)
     peers = {}
     for arg in oracle_peers:
@@ -637,11 +704,17 @@ def run_probes(path,work_dir,*,pool='both',seed=7301,openings=12,steps=1200,stri
             raise ValueError('Oracle peers must be A1 policies')
         peers[name] = peer
     if peers:
-        result['oracle_peers'] = {k:dict(profile=p.model.cfg.name,update=p.manifest['update'],
-                                         policy_sha256=p.manifest['npz_sha256']) for k,p in peers.items()}
+        result['oracle_peers'] = {}
+        for name,peer in peers.items():
+            info = dict(profile=peer.model.cfg.name,update=peer.manifest['update'],
+                        policy_sha256=peer.manifest['npz_sha256'])
+            if info['profile'] == anci.LOOP:
+                info['think_loops'] = peer.model.think_loops_eval
+            result['oracle_peers'][name] = info
     for name in (('classic6','core80') if pool=='both' else (pool,)):
         games = [(k,sample_pair(name,np.random.default_rng(k))) for k in seeds]
-        data = _games(actor,games,workers,steps,stride,name=='core80',selected=selected,oracle_peers=peers)
+        data = _games(actor,games,workers,steps,stride,name=='core80',selected=selected,oracle_peers=peers,
+                      loop_sweep=depths)
         data['decks'] = [[list(map(int,d.card_ids)) for d in ds] for _,ds in games]
         if 'anci_residual' in data:
             data['anci_residual']['duel'] = _games(actor,games,workers,steps,stride,False,
@@ -673,6 +746,9 @@ def run_probes(path,work_dir,*,pool='both',seed=7301,openings=12,steps=1200,stri
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('policy',type=Path)
+    p.add_argument('--think-loops',type=int,help='Inference depth of the driving loop policy')
+    p.add_argument('--loop-sweep',help='Compare exits on the same history, e.g. 1,2,4,6,8. '
+                   'By itself runs just this diagnostic. Add --probes to include other measurements.')
     p.add_argument('--anci-sweep',action='store_true',help='Pair full ANCI against 0, .25, .5 and 1 residual strength')
     p.add_argument('--probes',nargs='+',choices=PROBES)
     p.add_argument('--oracle-peer',dest='oracle_peers',action='append',default=[],metavar='NAME=POLICY.npz',

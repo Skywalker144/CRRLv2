@@ -14,7 +14,7 @@ from .evaluation import (BLOCK, RECURRENT_BLOCK, RECURRENT_EXECUTOR, SAMPLER, ev
                          play_pooled, summary_counts)
 from .env.decks import CLASSIC6, POOLS, fixed, sample_pair
 from .env.schema import Observation, match_protocol
-from .publication import observation_from_manifest
+from .publication import depth_options, observation_from_manifest, split_depth
 from .models.registry import PROFILES, profile_name
 from .models.apex_deploy import ACTOR_FORMAT, temperatures
 from .profiles import output_dir, read_sections
@@ -171,7 +171,8 @@ def _history(arm):
             raise ValueError(f'Invalid published policy {path}')
         entries.append(dict(arm=arm['name'], update=u, elapsed=times[u], frames=frames[u], gpu=gpu, path=str(path),
                             sha256=meta['npz_sha256'], manifest=sha256(raw).hexdigest(), observation=asdict(obs),
-                            architecture=meta['profile'], layout_sha256=meta.get('layout_sha256')))
+                            architecture=meta['profile'], layout_sha256=meta.get('layout_sha256'),
+                            **depth_options(meta,arm.get('think_loops'))))
     entries.sort(key=lambda e:e['update'])
     updates = {e['update'] for e in entries}
     if len(updates) != len(entries):
@@ -451,6 +452,8 @@ def _matches(folder,entries,edges,finals,cfg,rules,stopping):
     def identity(name):
         item = {k:entries[name].get(k) for k in
                 ('sha256','manifest','observation','architecture','layout_sha256')}
+        if 'think_loops' in entries[name]:
+            item['think_loops'] = entries[name]['think_loops']
         if item['architecture'] in PROFILES:
             item['recurrent_block'] = RECURRENT_BLOCK
             # Retain the old eager cache. Never mix full-block graph sampling
@@ -510,17 +513,40 @@ def run_autoelo(work_dir=None, config=None, dry_run=False, *, plan=None, stoppin
     partial = False
     if run_dir is not None:
         paths = run_dir if isinstance(run_dir,(list,tuple)) else [run_dir]
-        sources = [Path(p).resolve() for p in paths]
-        if not sources or len({p.name for p in sources})!=len(sources):
+        specs = [split_depth(p) for p in paths]
+        if any(path.endswith('.npz') for path,_ in specs):
+            # Standalone snapshots have no training history or implicit training pool.
+            from .eval_suite import _entries, check_seeds
+            if not work_dir or not all(path.endswith('.npz') for path,_ in specs):
+                raise ValueError('Use only [NAME=]POLICY.npz[#L=N] and supply --work-dir')
+            settings = load_evaluation(config) if config else DEFAULTS.copy()
+            settings['eval_pool'] = settings['eval_pool'] or 'core80'
+            for key,value in (('pool_envs',pool_envs),('workers',workers)):
+                if value is not None:
+                    settings[key] = value
+            _validate(settings)
+            check_seeds(settings['seed'],max(settings['pairs'],30*settings['deck_matrix_pairs']))
+            rules = asdict(EvalSpec.resolve(settings))
+            entries = _entries(paths)
+            chosen = entries,list(combinations(entries,2)),list(entries)
+            if dry_run:
+                return dict(settings=settings,rules=rules,selection=chosen,partial_history=False)
+            protocol = match_protocol(Observation(**e['observation']) for e in entries.values())
+            return rate_policies(output_dir('.',work_dir)/'autoelo',*chosen,settings,rules,protocol,
+                                 stopping=stopping)
+        sources = [Path(p).resolve() for p,_ in specs]
+        names = [p.name if d is None else f'{p.name}#L{d}' for p,(_,d) in zip(sources,specs)]
+        if not sources or len(set(names))!=len(sources):
             raise ValueError('Expected distinct run directory names')
         if len(sources)==1:
             source = sources[0]
             partial = not (source/'policies').exists() and (source/'pure_actor').is_dir()
-            work_dir = work_dir or source.parent/(source.name+'_ratings')
+            work_dir = work_dir or source.parent/(names[0]+'_ratings')
         elif not work_dir:
             raise ValueError('Supply --work-dir for joint histories')
-        arms = [dict(name=p.name,run_dir=str(p),config=json.loads((p/'config.json').read_bytes())['config'],
-                     partial_history=partial) for p in sources]
+        arms = [dict(name=name,run_dir=str(p),config=json.loads((p/'config.json').read_bytes())['config'],
+                     partial_history=partial,**({} if d is None else dict(think_loops=d)))
+                for name,p,(_,d) in zip(names,sources,specs)]
         plan = dict(arms=arms,evaluation=DEFAULTS,work_dir=str(Path(work_dir).resolve()))
     elif config and (Path(config).name == 'exp.cfg' or Path(config).match('exp_*.cfg')
                      or (Path(config)/'exp.cfg').is_file()):

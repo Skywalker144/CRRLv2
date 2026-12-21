@@ -16,7 +16,10 @@ _AUX = ('wdl', 'wdl_valid', 'opp_hand', 'opp_elx', 'delta_hp', 'delta_valid',
 
 
 def _inputs(batch, keys):
-    return {**{k:batch[k] for k in keys}, **vars(batch['state'])}
+    inputs = {**{k:batch[k] for k in keys}, **vars(batch['state'])}
+    if 'think_loops' in batch:
+        inputs['think_loops'] = batch['think_loops']
+    return inputs
 
 
 def _arguments(slots):
@@ -113,6 +116,7 @@ class FrozenGraph:
         # recurrent rows: small rounding errors compound across decisions.
         if self.capture is not None and (
                 self.model.cfg != model.cfg or self.model.mode != model.mode
+                or getattr(self.model,'think_loops_eval',None) != getattr(model,'think_loops_eval',None)
                 or self.capture.signature != _Graph.key(inputs)):
             return registry.step(model,packed,None,state,auxiliary=False)
         if self.model is None:

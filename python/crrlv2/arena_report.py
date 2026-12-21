@@ -18,7 +18,7 @@ from .env.schema import match_protocol
 from .models import registry
 from .profiles import output_dir
 from .provenance import lease
-from .publication import publish
+from .publication import publish, split_depth
 from .training import checkpoint as cp
 
 DIRECTORIES = ('policies', 'actors', 'history', 'pure_actor')
@@ -44,6 +44,8 @@ def _export(root, output, update):
     if cfg.observation != registry.A1:
         raise ValueError('Checkpoint export requires A1')
     actor = registry.build(cfg.profile,observation=cfg.observation,aux_mode=cfg.aux_mode)
+    if hasattr(actor,'think_loops_eval'):
+        actor.think_loops_eval = cfg.think_loops_eval
     hashes = info['hashes']
     if registry.recurrent(actor) and hashes.get('policy_layout') != registry.layout_digest(actor):
         raise ValueError('Checkpoint policy layout mismatch')
@@ -57,7 +59,8 @@ def _export(root, output, update):
 
 
 def _resolve(arg, update, output):
-    alias, sep, raw = str(arg).partition('=')
+    spec,depth = split_depth(arg)
+    alias, sep, raw = spec.partition('=')
     source = Path(raw if sep else alias).resolve()
     name = alias if sep else source.stem if source.is_file() else source.name
     if not name.strip() or any(c in name for c in '|\r\n'):
@@ -94,6 +97,8 @@ def _resolve(arg, update, output):
     doc = _read(path.with_suffix('.json'))
     if type(doc.get('update')) is not int or doc['update']<0 or (update is not None and doc['update']!=update):
         raise ValueError(f'Missing or mismatched update at {path}')
+    if depth is not None:
+        return name if sep else f'{name}#L{depth}',root,f'{path}#L={depth}'
     return name,root,path
 
 
@@ -170,7 +175,11 @@ def _metadata(root, entry):
                 normal_score=league.get('normal_score'),arch_gap=league.get('arch_gap'),
                 source_sha256=source, gpu=last.get('collector',{}).get('gpu') or gpu,
                 training_pool=cfg.get('pool'),critic_ghost_horizon=cfg.get('critic_ghost_horizon',60) if cfg else None,
-                purity=_purity(cfg))
+                purity=_purity(cfg),**_depth(entry))
+
+
+def _depth(entry):
+    return {'think_loops':entry['think_loops']} if 'think_loops' in entry else {}
 
 
 def _cached(folder, spec, force, compute):
@@ -222,7 +231,7 @@ def _arena(folder,entries,edges,anchor,settings,force):
                 sampler=evaluation.SAMPLER,block=evaluation.BLOCK,recurrent_block=evaluation.RECURRENT_BLOCK,
                 recurrent_executor=evaluation.RECURRENT_EXECUTOR if settings['recurrent_cuda_graphs'] else 'eager',
                 rules=rules,settings=settings,edges=[list(e) for e in edges],
-                members=[[k,e['sha256'],e['manifest']] for k,e in entries.items()])
+                members=[[k,e['sha256'],e['manifest'],*_depth(e).values()] for k,e in entries.items()])
     result = _cached(folder,spec,force,run)
     return dict(leaderboard=_leaderboard(result,anchor),rules=rules,settings=settings,
                 matches=result['matches'],deck_matrix=result['deck_matrix'],archetypes=result['archetypes'],
@@ -230,6 +239,7 @@ def _arena(folder,entries,edges,anchor,settings,force):
 
 
 def _probe(folder,entry,options,force):
+    options = dict(options,**_depth(entry))
     spec = dict(version=1,engine=cp.digest(library()),sha256=entry['sha256'],manifest=entry['manifest'],
                 probe_code=cp.digest(Path(probes.__file__)),options=options)
     def run(target):
@@ -265,7 +275,8 @@ def _markdown(report):
             lines.append('| '+' | '.join('—' if x is None else str(x) for x in row)+' |')
         lines.append('')
     table(['Arm','Profile','Update','Frames','Hours','s/update','Seats/s','Peak GiB','GPU','Source','Policy SHA'],
-          ([a,m['profile'],m['update'],m['frames'],_fmt(m['wall_hours']),_fmt(m['sec_per_upd']),
+          ([a,m['profile']+(f" L={m['think_loops']}" if 'think_loops' in m else ''),
+            m['update'],m['frames'],_fmt(m['wall_hours']),_fmt(m['sec_per_upd']),
             _fmt(m['learner_sps'],'.1f'),_fmt(m['peak_vram_gib']),m['gpu'],
             (m['source_sha256'] or '—')[:12],m['sha256'][:12]] for a,m in runs.items()))
     tags = ('Prior','PrivStateAux','OppAct','PrivCritic','ValDistill','aux_mode')
@@ -370,7 +381,7 @@ def run_arena(runs,out_dir,*,benchmark=None,update=None,pools=POOLS,pairs=32,dec
         anchor = None
         if benchmark:
             # Explicit files pin a fixed reference even when its update differs.
-            pinned = str(benchmark).split('=',1)[-1].endswith('.npz')
+            pinned = split_depth(benchmark)[0].split('=',1)[-1].endswith('.npz')
             sources.append(_resolve(benchmark,None if pinned else update,output))
             anchor = sources[-1][0]
         entries = eval_suite._entries([f'{a}={path}' for a,_,path in sources])
@@ -403,7 +414,7 @@ def run_arena(runs,out_dir,*,benchmark=None,update=None,pools=POOLS,pairs=32,dec
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
-    parser.add_argument('--runs',nargs='+',required=True,metavar='[ALIAS=]DIR_OR_NPZ')
+    parser.add_argument('--runs',nargs='+',required=True,metavar='[ALIAS=]DIR_OR_NPZ[#L=N]')
     parser.add_argument('--benchmark')
     parser.add_argument('--out-dir',type=Path,required=True)
     parser.add_argument('--update',type=int)

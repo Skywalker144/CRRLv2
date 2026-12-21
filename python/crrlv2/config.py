@@ -89,6 +89,9 @@ class TrainConfig:
     gae_lambda_value: float = .99
     critic_ghost_horizon: int = 60
     anci_lr_mult: float = 1.
+    think_loops_mode: str = 'fixed'
+    think_loops_max: int = 4
+    think_loops_eval: int = 4
     anci_diagnostics: bool = False
     matchup_curriculum: str = 'legacy'
     matchup_uniform_frac: float = .40
@@ -107,6 +110,13 @@ class TrainConfig:
 
     def __post_init__(self):
         profile_name(self.profile)
+        from .models import anci
+        if (self.think_loops_mode not in ('fixed','curriculum')
+                or any(type(x) is not int or x < 1 for x in (self.think_loops_max,self.think_loops_eval))
+                or (self.think_loops_mode == 'curriculum' and self.think_loops_max < 4)):
+            raise ValueError('Invalid think_loops settings. Curriculum requires a maximum of at least four')
+        if self.profile != anci.LOOP and (self.think_loops_mode,self.think_loops_max,self.think_loops_eval) != ('fixed',4,4):
+            raise ValueError('think_loops settings require anci_loop_10m')
         if (self.matchup_curriculum not in ('legacy','direct')
                 or type(self.br_mode) is not bool or type(self.anci_diagnostics) is not bool
                 or not isinstance(self.opponent_manifest,str)):
@@ -195,6 +205,8 @@ class TrainConfig:
     def learner(self):
         return dict(seed=self.seed, macro_ticks=self.macro_ticks, seq_len=min(self.seq_len,self.macro_ticks), total_frames=self.total_frames,
                     anci_lr_mult=self.anci_lr_mult, anci_diagnostics=self.anci_diagnostics,
+                    think_loops_mode=self.think_loops_mode, think_loops_max=self.think_loops_max,
+                    think_loops_eval=self.think_loops_eval,
                     lr_scale=self.lr_scale, critic_epochs=self.critic_epochs, ppg_every=self.ppg_every,
                     actor_micro=self.actor_micro, critic_micro=self.critic_micro,
                     warmup_updates=self.warmup_updates, schedule_frames=self.schedule_frames,

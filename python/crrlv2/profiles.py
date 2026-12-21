@@ -15,7 +15,7 @@ SECTIONS = {
                 'use_oracle use_phys_ghost use_observer_ledger reaction_delay_ticks strict_human_obs '
                 'value_micro prepack frozen_graph_rows critic_ghost_horizon'),
     'learner': ('macro_ticks seq_len actor_micro critic_micro critic_epochs ppg_every total_frames lr_scale anci_lr_mult anci_diagnostics '
-                'replay_mix_frac gae_lambda_policy gae_lambda_value '
+                'replay_mix_frac gae_lambda_policy gae_lambda_value think_loops_mode think_loops_max think_loops_eval '
                 'warmup_updates schedule_frames prior_decay_start prior_decay_end tile_decay_start '
                 'aux_mode aux_phase actor_value_distill spr_ema_decay spr_weight '
                 'pub_spatial_weight pub_hp_weight belief_v2_weight '
@@ -31,7 +31,7 @@ def load_profile(path):
     types = {f.name: f.type for f in fields(TrainConfig)}
     schema = {s: {k: types[k] for k in keys.split()} for s, keys in SECTIONS.items()}
     _, sections, _ = read_sections(path, 'run.cfg', schema)
-    for key in ('aux_mode','aux_phase'):
+    for key in ('aux_mode','aux_phase','think_loops_mode'):
         if key in sections['learner']:
             value, = shlex.split(sections['learner'][key])
             sections['learner'][key] = value

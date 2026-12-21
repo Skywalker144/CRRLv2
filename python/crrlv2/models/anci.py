@@ -11,14 +11,26 @@ from .primitives import attention, rms
 PROFILE = 'anci_10m_full'
 MEM_PROFILE = 'anci_10m_mem'
 V2 = 'anci_v2_10m'
-PROFILES = (PROFILE, MEM_PROFILE, V2)
+V2N = 'anci_v2n_10m'
+LOOP = 'anci_loop_10m'
+SMOOTH = (V2, V2N, LOOP)
+PROFILES = (PROFILE, MEM_PROFILE, *SMOOTH)
 TAU, BOUND = .25, 1.5
+POOL_EPS = .10
+MODES, RANK = 4, 32
+ETA, INJECT = .25, .10
 K, WIDTH, HEADS = 12, 96, 4
 EVOLVE, REVIEWS = 2, 2
 ZERO = ('anci/tile', 'anci/card')
 
 
 def layout(name=PROFILE):
+    if name == LOOP:
+        return dict(layout(V2N), evolution_steps='shared-depth', reviews='shared-depth',
+                    response='conditional-product-v1', modes=MODES, rank=RANK,
+                    eta=ETA, injection=INJECT)
+    if name == V2N:
+        return dict(layout(V2), card_pool=f'soft-norm-{POOL_EPS:.2f}')
     if name == V2:
         return dict(layout(), boundary='smoothstep-13', tau=TAU, bound=BOUND,
                     card_pool='legal-softmax-gated', history='slot-interaction-v1')
@@ -42,6 +54,19 @@ def shapes(cfg):
         'anci/tile': (d,1),
         'anci/card': (d,cfg.d_plan),
     }
+    if cfg.name == LOOP:
+        tree['anci/geometry'] = (7,HEADS)
+        tree.update({
+            'anci/loop/query': (d,d), 'anci/loop/kv': (2*d,2*d),
+            'anci/loop/prototypes': (MODES,d),
+            'anci/loop/context': (cfg.d_plan,MODES*d),
+            'anci/loop/prior': (cfg.d_plan,MODES),
+            'anci/loop/modes': (d,2*RANK),
+            'anci/loop/condition': (2*d,2*RANK),
+            'anci/loop/response': (RANK,d),
+            'anci/loop/up': (3*d,1024), 'anci/loop/down': (512,d),
+        })
+        return tree
     for i in range(REVIEWS):
         prefix = f'anci/review{i}/'
         tree.update({prefix+'query': (d,d), prefix+'kv': (2*d,2*d),
@@ -98,8 +123,7 @@ def entity_bank(ent, read, summary, valid, lin, mode):
     return torch.cat((rms(current),rms(x)),-1)
 
 
-def review(proposal, local, legal, dec, even, spell, bank, now, valid, lin, mode, enabled, residual_stats=None, *, smooth=False):
-    """Four independent sets of K queries. Invalid padding carries no value or gradient."""
+def _queries(proposal, local, legal, dec, even, spell, now, valid, lin, smooth):
     index,live,xy,*gates = candidates(proposal,legal,even,smooth=smooth)
     picked = local.gather(2,index[...,None].expand(-1,-1,-1,local.size(-1)))
     picked = picked.masked_fill(~live[...,None],0.)
@@ -108,18 +132,31 @@ def review(proposal, local, legal, dec, even, spell, bank, now, valid, lin, mode
     q = q.masked_fill(~live[...,None],0.).flatten(1,2)
     pair = relative_geometry(xy.flatten(1,2),now,valid)
     bias = lin(pair,'anci/geometry').permute(0,3,1,2)
+    return index,live,gates,q,bias
+
+
+def review(proposal, local, legal, dec, even, spell, bank, now, valid, lin, mode, enabled,
+           residual_stats=None, *, smooth=False, normalize=False):
+    """Four independent sets of K queries. Invalid padding carries no value or gradient."""
+    index,live,gates,q,bias = _queries(proposal,local,legal,dec,even,spell,now,valid,lin,smooth)
     for i,block in enumerate(bias.chunk(REVIEWS,1)):
         prefix = f'anci/review{i}/'
         key,value = lin(bank,prefix+'kv').chunk(2,-1)
         ctx = attention(lin(rms(q),prefix+'query'),key,value,valid,HEADS,mode,block)
         q = _feed_forward(q+.5*lin(ctx,prefix+'out'),prefix,lin)
     q = rms(q).unflatten(1,(4,K)).masked_fill(~live[...,None],0.)
+    return _readout(proposal,legal,index,live,gates,q,lin,enabled,residual_stats,normalize)
+
+
+def _readout(proposal,legal,index,live,gates,q,lin,enabled,residual_stats,normalize):
     delta = lin(q,'anci/tile').squeeze(-1).masked_fill(~live,0.)
-    if smooth:
+    if gates:
         gate, = gates
         delta = gate*BOUND*torch.tanh(delta/BOUND)
         logits = proposal.scatter_add(2,index,delta).masked_fill(~legal,-1.e9)
         weight = logits.softmax(-1).gather(2,index)*gate
+        if normalize:
+            weight = weight/(POOL_EPS+weight.sum(2,keepdim=True))
     else:
         logits = (proposal.gather(2,index)+delta).masked_fill(~live,-1.e9)
         weight = logits.softmax(-1).masked_fill(~live,0.)
@@ -134,9 +171,82 @@ def review(proposal, local, legal, dec, even, spell, bank, now, valid, lin, mode
         delta,card = delta*factor,card*factor
     if residual_stats is not None:
         residual_stats['candidates'] = index.masked_fill(~live,-1)
+        if residual_stats.get('trace',False):
+            residual_stats['scores'] = (proposal.gather(2,index)+delta).masked_fill(~live,-1.e9)
         residual_stats['tile_sq'] = delta.float().square().sum()
         # Offline instrumentation only. Norms are mirror invariant.
         residual_stats['norms'] = torch.stack((delta.float().flatten(1).norm(dim=1),
                                                card.float().flatten(1).norm(dim=1)),1)
     return proposal.scatter_add(2,index,delta),card
+
+
+def loop_review(proposal, local, legal, dec, even, spell, ent, read, summary, now, valid,
+                p, lin, mode, enabled, stats, depth, maximum):
+    """One ranking, shared public evolution, independent hypotheses, no persistent state.
+
+    Integer depths specialize inference. Training supplies a scalar tensor in a
+    graph input slot. Both the entity and query paths stop at that depth.
+    """
+    index,live,gates,q0,bias = _queries(proposal,local,legal,dec,even,spell,now,valid,lin,True)
+    padding = ~valid[...,None]
+    invalid = ~live.flatten(1,2)[...,None]
+    e0 = lin(torch.cat((ent,read),-1),'anci/now') + lin(summary,'anci/history')[:,None]
+    e0 = rms(e0.masked_fill(padding,0.))
+    q0 = rms(q0)
+    # This prior is computed before any hypothetical play. Only the delayed
+    # response below depends on the candidate and its local entity context.
+    context = rms(dec[:,0])
+    prior = lin(context,'anci/loop/prior').log_softmax(-1)[:,None]
+    modes = lin(context,'anci/loop/context').unflatten(-1,(MODES,WIDTH))
+    modes = rms(modes+p['anci/loop/prototypes'])
+    keys,values = lin(modes,'anci/loop/modes').chunk(2,-1)
+    e,q = e0,q0
+    static = isinstance(depth,torch.Tensor)
+    trace_response = stats is not None and stats.get('trace',False)
+    sweep = stats.get('sweep') if stats is not None else None
+    if sweep and static:
+        raise ValueError('Depth sweeps require integer inference depth')
+    steps = maximum if static else depth
+    if sweep:
+        stats['exits'] = {}
+        steps = max(steps,max(sweep))
+    for i in range(steps):
+        a,k,v = lin(e,'anci/evolve/qkv').chunk(3,-1)
+        att = attention(a,k,v,valid,HEADS,mode)
+        hidden = e + ETA*lin(att,'anci/evolve/out') + INJECT*e0
+        evolved = rms(_feed_forward(hidden,'anci/evolve/',lin)).masked_fill(padding,0.)
+        k,v = lin(torch.cat((e0,evolved),-1),'anci/loop/kv').chunk(2,-1)
+        u = attention(lin(q,'anci/loop/query'),k,v,valid,HEADS,mode,bias)
+        qu = torch.cat((q,u),-1)
+        score,outcome = lin(qu,'anci/loop/condition').chunk(2,-1)
+        rho = (prior + torch.bmm(score,keys.mT)*(RANK**-.5)).softmax(-1)
+        # F_R = W (outcome_i * value_m). Sum modes before projection to
+        # avoid allocating [B,48,4,96] activations for every iteration.
+        response = lin(outcome*torch.bmm(rho,values),'anci/loop/response')
+        gate,up = lin(torch.cat((qu,response),-1),'anci/loop/up').chunk(2,-1)
+        change = lin(F.silu(gate)*up,'anci/loop/down')
+        updated = rms(q+ETA*change+INJECT*q0).masked_fill(invalid,0.)
+        if static:
+            active = depth > i
+            e,q = torch.where(active,evolved,e),torch.where(active,updated,q)
+            if trace_response:
+                selected_rho = rho if i == 0 else torch.where(active,rho,selected_rho)
+        else:
+            e,q = evolved,updated
+            if trace_response and i+1 == depth:
+                selected_rho = rho
+        if sweep:
+            if i+1 in sweep:
+                trace = dict(trace=True,entities=e,queries=q,valid=valid)
+                trace['readout'] = _readout(proposal,legal,index,live,gates,q.unflatten(1,(4,K)),
+                                             lin,enabled,trace,True)
+                stats['exits'][i+1] = trace
+            if i+1 == depth:
+                chosen = e,q
+    if sweep:
+        e,q = chosen
+    if trace_response:
+        stats.update(entities=e,queries=q,valid=valid,prior=prior.exp(),response=selected_rho)
+    result = _readout(proposal,legal,index,live,gates,q.unflatten(1,(4,K)),lin,enabled,stats,True)
+    return result,e
 

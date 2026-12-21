@@ -63,7 +63,7 @@ def research_shapes(name):
         p['gru/grid'] = (128,c)
     if name in anci.PROFILES:
         p.update(anci.shapes(cfg))
-    if name == anci.V2:
+    if name in anci.SMOOTH:
         p.update({'history/current': (d,64), 'history/context': (d,64),
                   'history/intent': (ECHO_DIM,64), 'history/out': (64,1)})
     if name in associative_memory.PROFILES:
@@ -124,6 +124,8 @@ class RecurrentActor(ApexActor):
         if self.observation != A1 or name not in PROFILES:
             raise ValueError('Research profiles require A1')
         self.cfg = ResearchConfig(name)
+        if name == anci.LOOP:
+            self.think_loops_max = self.think_loops_eval = 4
         self.native = name != PROFILES[0]
         self.motion = name in PROFILES[2:]
         self.memory = name in FULL_PROFILES
@@ -169,10 +171,10 @@ class RecurrentActor(ApexActor):
         at = spatial.splat_weights(xy[:,None], card[:,None]).view(-1,32,18,1)
         delta = (projection(features,p['echo/decision'],mode),
                  at*projection(features,p['echo/tile'],mode)[:,None,None])
-        return (*delta,features,submitted) if self.cfg.name == anci.V2 else delta
+        return (*delta,features,submitted) if self.cfg.name in anci.SMOOTH else delta
 
     def _native(self, u, o, state, reset, ties, delta, p, mode, auxiliary, return_features,
-                anci_residual, residual_stats, projection):
+                anci_residual, residual_stats, projection, think_loops):
         b, k = reset.shape
         cfg = self.cfg
 
@@ -240,14 +242,23 @@ class RecurrentActor(ApexActor):
         review = None
         if self.cfg.name in anci.PROFILES and anci_residual is not False:
             valid = ev & now[1]
-            bank = anci.entity_bank(ent,read,summary,valid,lin,mode)
-
-            def review(proposal,local):
-                return anci.review(proposal,local,mask,dec,even,spell,bank,now[0],valid,
-                                   lin,mode,anci_residual,residual_stats,smooth=cfg.name == anci.V2)
+            if cfg.name == anci.LOOP:
+                evolved = None
+                def review(proposal,local):
+                    nonlocal evolved
+                    result,evolved = anci.loop_review(
+                        proposal,local,mask,dec,even,spell,ent,read,summary,now[0],valid,
+                        p,lin,mode,anci_residual,residual_stats,think_loops,self.think_loops_max)
+                    return result
+            else:
+                bank = anci.entity_bank(ent,read,summary,valid,lin,mode)
+                def review(proposal,local):
+                    return anci.review(proposal,local,mask,dec,even,spell,bank,now[0],valid,
+                                       lin,mode,anci_residual,residual_stats,smooth=cfg.name in anci.SMOOTH,
+                                       normalize=cfg.name == anci.V2N)
 
         history = None
-        if cfg.name == anci.V2:
+        if cfg.name in anci.SMOOTH:
             # EMPTY has no interaction. WAIT is a genuine submitted intent.
             intent = lin(delta[2],'history/intent')
             context = lin(rms(dec[:,0]),'history/context')
@@ -257,15 +268,38 @@ class RecurrentActor(ApexActor):
                 return lin(hidden,'history/out').squeeze(-1)*delta[3][:,None]
         out = self._heads(p,lin,mm,dec,ent,rec,coarse,dyn,dv,even,spell,mask,avail,None,
                           norm,fine,auxiliary,None,review,history)
+        # Offline sweeps share the trunk, candidate ranking and every loop prefix.
+        if residual_stats is not None and 'exits' in residual_stats:
+            for trace in residual_stats['exits'].values():
+                readout = trace.pop('readout')
+                trace['output'] = self._heads(p,lin,mm,dec,ent,rec,coarse,dyn,dv,even,spell,mask,avail,
+                                              None,norm,fine,False,None,lambda *_: readout,history)
         if return_features:
             out.features = dict(decision=dec, board=norm)
             if review is not None:
-                out.features['anci_future'] = bank[...,anci.WIDTH:].sum(1)/valid.sum(1,True).clamp_min(1)
+                if cfg.name != anci.LOOP:
+                    evolved = bank[...,anci.WIDTH:]
+                out.features['anci_future'] = evolved.sum(1)/valid.sum(1,True).clamp_min(1)
         return out, replace(state, **updates)
 
     def _sequence(self, packed, oracle, state, *, actions=None, prev_actions=None, reset_before=None,
                   mode=None, auxiliary=None, exact_z2=False, return_features=False, anci_residual=True,
-                  residual_stats=None):
+                  residual_stats=None, think_loops=None):
+        if self.cfg.name == anci.LOOP:
+            if think_loops is None:
+                think_loops = self.think_loops_eval
+            if isinstance(think_loops,torch.Tensor):
+                if (think_loops.ndim or think_loops.dtype not in (torch.int32,torch.int64)
+                        or think_loops.device != packed.device):
+                    raise ValueError('Expected scalar integer think_loops on the input device')
+                # GPU values are checked on the host before rollout. Never sync
+                # a captured graph to read its scalar depth.
+                if packed.device.type == 'cpu' and not 1 <= int(think_loops) <= self.think_loops_max:
+                    raise ValueError('Static depth exceeds the training range')
+            elif type(think_loops) is not int or think_loops < 1:
+                raise ValueError('Expected positive think_loops')
+        elif think_loops is not None:
+            raise ValueError('think_loops requires anci_loop_10m')
         # Top-K is discontinuous at the cutoff. A mirrored tie must be broken
         # in the same history frame, including during training and deployment.
         exact_z2 = exact_z2 or self.associative or self.cfg.name in anci.PROFILES
@@ -305,17 +339,20 @@ class RecurrentActor(ApexActor):
             if p is None:
                 p = ({key:self.expand_weight(key,w) for key,w in self.p.items()}
                      if self.native else self.p)
-            cpu_sequence = (self.associative or self.cfg.name == anci.V2) and k > 1 and u.device.type == 'cpu'
+            cpu_sequence = (self.associative or self.cfg.name in anci.SMOOTH) and k > 1 and u.device.type == 'cpu'
             projection = partial(_cpu_projection,b) if cpu_sequence else project
             delta = self._echo(aligned.flatten(0,1),p,mode,projection)
             o = oracle.flatten(0,1)
             if self.native:
                 out,state = self._native(u,o,state,reset,ties,delta,p,mode,aux,return_features,
-                                         anci_residual,residual_stats,projection)
+                                         anci_residual,residual_stats,projection,think_loops)
             else:
                 out = self._policy(u,o,mode,aux,return_features,delta)
         if exact_z2:
             out = restore_history(out,u,history,physical_board=self.associative)
+            if residual_stats is not None:
+                for trace in residual_stats.get('exits',{}).values():
+                    restore_history(trace['output'],u,history)
             state = orient_state(state, history[:,-1]<0)
         state = replace(state,orientation=history[:,-1],echo=echo[:,-1])
         if actions is not None:

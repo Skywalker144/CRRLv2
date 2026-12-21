@@ -405,7 +405,15 @@ class Collector:
         self._check_finite(v, vs)
 
     @torch.no_grad()
-    def collect(self) -> RolloutBatch:
+    def collect(self, *, think_loops=None) -> RolloutBatch:
+        if hasattr(self.actor,'think_loops_max'):
+            maximum = self.actor.think_loops_max
+            if think_loops is None:
+                think_loops = maximum
+            if type(think_loops) is not int or not 1 <= think_loops <= maximum:
+                raise ValueError('Invalid rollout think_loops')
+        elif think_loops is not None:
+            raise ValueError('Unexpected rollout think_loops')
         if self._poisoned:
             raise RuntimeError('Closed or interrupted collector')
         self._poisoned = True
@@ -413,10 +421,14 @@ class Collector:
         torch.cuda.reset_peak_memory_stats(self.device)
         start = perf_counter()
         policy, critic = (deepcopy(m).eval().requires_grad_(False) for m in (self.actor, self.critic))
+        if think_loops is not None:
+            # Only the private learner copy uses this update's dynamic unroll.
+            # League opponents retain the configured inference depth.
+            policy.think_loops_eval = think_loops
         _cache_expanded(policy)
         buf = RolloutBuffer(self.cfg, self.device)
         if registry.recurrent(policy):
-            buf.sequences = SequenceRollout(self.cfg,self.device)
+            buf.sequences = SequenceRollout(self.cfg,self.device,think_loops=think_loops)
         self.caps = Counter()
         self.leaks = 0
         self.bad = torch.zeros((), dtype=torch.long, device=self.device)
@@ -457,6 +469,8 @@ class Collector:
                             leak_rate=self.leaks/max(1, int(batch.learner_valid.sum())), **counts)
         if batch.sequences is not None:
             self.metrics['state_reset_rows'] = int(batch.sequences.reset_before[:,:2].sum())
+            if think_loops is not None:
+                self.metrics['think_loops'] = think_loops
         self._poisoned = False
         return batch
 

@@ -9,7 +9,7 @@ import torch
 
 from . import ppo, ppg, sequences
 from ..models import world_model as wm
-from .schedules import training_schedule
+from .schedules import training_schedule, thinking_depth
 from ..models.primitives import precision, BF16
 
 
@@ -207,6 +207,7 @@ class Learner:
                  lr_scale=1., anci_lr_mult=1., anci_diagnostics=False, critic_epochs=1, ppg_every=None, actor_micro=384,
                  critic_micro=512, magnet='none', alpha=.01, decay=.99, compile=False,
                  cuda_graphs=False, fast_embedding=False, refresh_updates=50,
+                 think_loops_mode='fixed', think_loops_max=4, think_loops_eval=4,
                  aux_mode='legacy', aux_phase='ppg', actor_value_distill=True,
                  spr_ema_decay=.99, spr_weight=.25, pub_spatial_weight=.20,
                  pub_hp_weight=.10, belief_v2_weight=1.,
@@ -228,6 +229,11 @@ class Learner:
         self.loss_options = dict(actor_value_distill=actor_value_distill,use_action_prior=use_action_prior, leak_weight=leak_weight,
                                  gate_entropy_beta=gate_entropy_beta, opt_entropy_beta=opt_entropy_beta)
         self.actor, self.critic = actor, critic
+        self.thinking = None
+        if hasattr(actor,'think_loops_max'):
+            self.thinking = seed,think_loops_mode,think_loops_max
+            actor.think_loops_max = think_loops_max
+            actor.think_loops_eval = think_loops_eval
         self.seq_len = min(seq_len,macro_ticks)
         self.compile = compile
         actor.fast_embedding = critic.fast_embedding = fast_embedding
@@ -272,9 +278,16 @@ class Learner:
             for k,v in self.spr_ema.items():
                 v.lerp_(self.actor.p[k],1-self.spr_decay)
 
+    def next_depth(self):
+        if self.thinking is not None:
+            seed,mode,maximum = self.thinking
+            return thinking_depth(seed,self.update_index+1,mode,maximum)
+
     def schedule(self):
         sch = training_schedule(self.update_index, self.frames, self.total_frames, **self.schedule_options)
         sch['lr'] *= self.lr_scale
+        if self.thinking is not None:
+            sch['think_loops'] = self.next_depth()
         if self.ppg_every:
             sch['ppg_every'] = self.ppg_every
         return sch
@@ -558,6 +571,8 @@ class Learner:
         if c != 4 or t % self.K:
             raise ValueError('Incomplete four-shard macro')
         sch = self.schedule()
+        if getattr(actor.get('sequences'),'think_loops',None) != sch.get('think_loops'):
+            raise ValueError('Rollout think_loops differs from the learner update')
         before = self.rollbacks.copy()
         metrics = dict(actor_steps=0, ppg_steps=0, critic_steps=0, ppg_attempted=False,
                        ppg_kl_heads=[0., 0.], **sch)

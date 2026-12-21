@@ -102,6 +102,10 @@ class RolloutBatch:
         return None if self.sequences is None else self.sequences.reset_before
 
     @property
+    def think_loops(self):
+        return getattr(self.sequences,'think_loops',None)
+
+    @property
     def prev_actions(self):
         return None if self.sequences is None else self.sequences.prev_actions
 
