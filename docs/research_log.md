@@ -641,3 +641,35 @@ Codex 对全部 2,700 轮日志、缓存对局与 u900 断点进行了只读审�
 - **`sky-5090`**：`exp_w8_anci_loop_5090_10m`（`anci_loop_10m`, 11.57M, 900u, `think_loops_mode = curriculum`：`u1-100:2 → u101-300:{2,3} → u301+:{1,2,3,4}`）—— 主力突破臂；
 - **`sky-5080`**：`exp_w8_anci_v2n_900_10m`（`anci_v2n_10m`, 11.36M, 900u, 同参非循环对照臂，精确分离“软归一化池化 + 选牌熵”与“Looped Thinking Core × 4 对手反制模态”的净贡献）。
 - **事前预测**：① 两臂全程 `Mixed spells` 均稳居 **8–18%**、`h_opt` 稳居 **0.30–0.45**（彻底终结法术灭绝），`xbow/hog` 胜率较 `S3-1` 大幅抬升；② u900 双臂在 Classic6 与 Core80 均显著超越 `S2_1_u900` 与 `S2_2_u900`；③ 对冻结的 `exp_w8_anci_loop_5090_10m@u900` 权重做 **`#L=1, #L=2, #L=4, #L=6, #L=8` Test-Time Compute Scaling** 实测，验证深度递增是否带来超越同熵温度对照的真实 Elo 与 Spell Oracle 爬升。
+
+
+---
+
+## Wave 8 `anci_loop_10m@u900` 实证复盘与 Wave 9（Inkling 式主干循环 `rs_loop_10m` + 衰减选牌熵）5090 验收启动（2026-12-22 19:45）
+
+### 1. Wave 8 `anci_loop_10m@u900` 64 对双池 Test-Time Compute Scaling 实测与因果干预解剖
+`exp_w8_anci_loop_5090_10m`（`anci_loop_10m`, 900u, 12.96h, 峰值 `15.55 GiB`）创下全项目最高稳定性纪录：**全周期仅 1 次 PPO 回滚（u116，此后 u117–u900 连续 784 轮 0 回滚）、0 故障、`mb0_k3 <= 3.5e-11`**，且 `xbow` 内部胜率首破 `53.9%`、`Mixed spells = 5.72%`。但在 64 对双池标准温（[wave8_loop_scaling_arena/REPORT.md](file:///home/sky/RL/CRRLv2/data/wave8_loop_scaling_arena/REPORT.md)）与 `(1,1,1)` 原温（[wave8_loop_temp1_arena/REPORT.md](file:///home/sky/RL/CRRLv2/data/wave8_loop_temp1_arena/REPORT.md)）及机理探针（[wave8_loop_probes_L4/probes.json](file:///home/sky/RL/CRRLv2/data/wave8_loop_probes_L4/probes.json)）中，暴露出明确的反证结论：
+- **标准温 64 对双池**：`Loop_L1..L8` 落在 Classic6 `1006.7–1014.3` / Core80 `999.1–1002.2`（对 `A0_zero` +258 Elo、对 `S3-1@u950` +68 Elo，但仍落后 `S2_1_u900` `1089.6 / 1044.5` 与 `S2_2_u900` `1052.0 / 1077.7`），且 **`L=1, 2, 4, 6, 8` 互打基本打平**（直面 `L8 vs L1 = 62–66` 双池均为 `48.44%`，配对重拟合 `L8−L1` 95% CI 全部跨零）；原温 `(1,1,1)` 亦同（`S2_1_u900 = 1113.7 / 1081.8` vs `Loop = 1005–1019 / 1001–1015`）。
+- **Codex 逐路径因果屏蔽硬证据（同轨迹 172 自由决策）**：
+  - 屏蔽 4 模态条件对手反制（退回先验）：策略 KL 仅 **`1.40e-11`**（整块移除仅 `1.02e-8`），证明 4 模态模块近乎休眠；
+  - 屏蔽候选→实体跨注意：`S2-1@900` KL 达 **`6.94e-4`**（`V2N@700` `6.04e-5`），而 `Loop@900` 仅 **`3.90e-7`**（弱 1,780×！）；
+  - 整块移除 ANCI 残差 KL 为 **`5.67e-3`**，但 `L2→L4` 增量 KL 仅 **`3.67e-7`**（相差 **10,480×**！），说明输出头直接从含成型 Planner 与格特征的初始 $q_0$ 抄近路，99.99% 残差在第 1 圈即完成；
+  - 初始 Top-12 对法术 Oracle 最优格召回率仅 **`10.29%`**（`S2-1` 为 `58.73%`），且 `ValDistill` 完全绕过循环、`SPR-Self` 却强依赖变深度 `E^L`（norm `8.997`）。
+- **同期 5080 非循环对照臂 `V2N@u700` 抽测**（[wave8_v2n_u700_check/REPORT.md](file:///home/sky/RL/CRRLv2/data/wave8_v2n_u700_check/REPORT.md)）：虽测出极高即时 Oracle（Unit Top-1 `25.0%`、Bldg `62.9%`），但在 32 对双池仅 `844.4 / 869.8 Elo`（`17–47` 负于 `Loop@900`），实锤①不能以即时 Oracle 替代真实对局选型；② `lr_scale = 0.75` + 恒定 `opt_entropy_beta = 0.0015` 将收敛整体拖慢约 200–250 轮并使 u900 `h_opt` 滞留在 `0.425`（`S2-1` 为 `0.204`）。`V2N` 将在 5080 跑满 u900（预计 ~22:35）以完成严格闭环。
+
+### 2. Wave 9（Inkling 式主干循环 `rs_loop_10m` + 衰减选牌熵 `recipe_w9_v1`）设计与 5090 真机验收
+借鉴 Thinking Machines Lab **Inkling 2 Mini（Looped Transformer）** 的“Prelude → 主干循环 Core → Coda + 零初始化跨圈消息门控 + Prelude 锚定”思想，由 `codex-max`（`gpt-6.3-astra max fast`, Turn #3）实现并在 RTX 5090 一次通过全套真机验收：
+- **架构 `rs_loop_10m`**（`10,529,289` 公开参数，含 SPR-Self `10,919,177`）：
+  - **Prelude（每拍 1 次）**：实体编码 ×3 + 空间 EMA/CNN + GRU + Echo + Planner Block 0，一次算完 76 路公共记忆 K/V；
+  - **Shared Primary Core × `L`（直接取代 Planner Block 1，彻底杜绝旁路绕过）**：36 token（24 Planner + 12 粗网格 `4×3`，宽 `352`，4×88 头，`SwiGLU 640`），含 Pre-RMSNorm、归一化残差分支、Per-head QK-RMSNorm 与 `12×48` Z2 不变粗格→实体几何偏置；
+  - **Inkling 跨圈消息门控（Rank-32，`±0.5` 有界）**：第 1 圈全功率执行，$l \ge 2$ 时 $X_l = X_0 + g_l \odot N(Y_{l-1})$，仅 `W_up = 0`（`W_down` 正常初始化），确保 u0 全深度严格等价且 u1 起 `∇W_up` 非零（实测 `0.738`）、u2 起 `∇W_down` 非零（`0.0127`）平滑开启；
+  - **全棋盘稠密 Coda（移除 Top-12 与 smoothstep）**：对称 8×6 块上采样回 32×18（与水平镜像精确交换）驱动全部 576 格连续 FiLM；`P^L` 统一驱动 7 路动作、`history/*`、`ValDistill` 与 `SPR-Self`；
+  - **配方升级（`recipe_w9_v1`）**：3 元动态 CUDA Graph `betas = [beta_prior, beta_tile, beta_opt]` 实现余弦衰减 `opt_entropy_beta`（u1–350 稳在 `0.0015` 护法术 → u350–850 退火至 `0.00025` 释放末段锐化）。
+- **RTX 5090 真机验收全绿**：
+  - `verify`：`diff_bits = 0`，145/145 冻结文件 SHA-256 不变，13/13 既有 profile 布局与输出逐位不变；
+  - 全量 GPU 单测：**130 / 130 passed**（Wave 9 40 项含 11 CUDA + Wave 8 47 + Wave 7 29 + 冻结 A1 门禁 14），双分支续训逐位一致（`checkpoint 178bb935...` / `policy 74531462...`）；
+  - **满尺寸 8 轮含 PPG 真机基准（`W9-B L3`, `192/256/256`, 98,304 席/轮）**：正常轮均 **`38.40s`**、u8 PPG **`62.27s`**，综合均 **`41.38s/轮`（`2,375.5 seats/s`）**，峰值显存仅 **`13.254 GiB`**，`mb0_k3 <= 6.3e-16`，0 回滚 / 0 故障，且 **8 轮后 `‖W_up‖₂` 已真实打开至 `0.0329`**！（5080 微批 `128/192/192` 含 PPG 峰值仅 `10.77 / 11.44 GiB`，富裕 >4.8 GiB！）
+- **双机严控对照部署与事前预测**：
+  - **`sky-5090` 立即启动 `W9-B`**（`exp_w9_rs_loop_l3_5090_10m`, `rs_loop_10m`, 固定 `L=3`, 衰减选牌熵 `0.0015→0.00025`, `lr_scale=0.75`, 900u，预计 ~10.4h）；
+  - **`sky-5080` 待 `V2N@u900` 收官（~22:35）后**，先完结 Wave 8 `V2N@u900` 64 对决战并顺手给 `W9-B@u150/u200` 做跨圈消息门控体检，随后立刻开跑严格匹配对照 **`W9-D`**（`exp_w9_rs_loop_l1_5080_10m`, 固定 `L=1`, 900u）；
+  - **事前预测**：① 衰减选牌熵将在保住早期法术（u200–350 `>10%`）的同时，在 u850–900 把 `h_opt` 顺利压回 `0.22–0.30`、收复 Wave 8 恒定选牌熵的末段锐化损失；② `W9-B (L=3)` 的跨圈消息门控将显著打开（消息清零干预 KL `>> 1e-4`，不再像 Wave 8 退化到 `1e-7`），并在 900u 尺度超越同配方 `W9-D (L=1)` 以及挑战 `S2-1/S2-2@u900` 冠军线！
