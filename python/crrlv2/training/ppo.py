@@ -141,7 +141,8 @@ def ev_sums(logits, targets, mask):
 
 
 def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0., use_action_prior=True,
-             leak_weight=.06, gate_entropy_beta=0., opt_entropy_beta=0., actor_value_distill=True):
+             leak_weight=.06, gate_entropy_beta=0., opt_entropy_beta=0., actor_value_distill=True,
+             use_opt_entropy=None):
     opt, tile = legal_masks(b['packed'])
     valid, free, play, card = masks(b, opt)
     lp = logps(out, opt, tile)
@@ -172,7 +173,10 @@ def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0., use_action
         gate_lp = torch.stack((lp[0][..., 0], lp[0][..., 1:].logsumexp(-1)), -1)
         gate_h = -(gate_lp.exp()*gate_lp).sum(-1)/math.log(2.)
         loss = loss-gate_entropy_beta*mean(gate_h, free, n[FREE])
-    if opt_entropy_beta:
+    # Scheduled coefficients are graph input tensors. Only inspect the static switch.
+    if use_opt_entropy is None:
+        use_opt_entropy = isinstance(opt_entropy_beta,torch.Tensor) or bool(opt_entropy_beta)
+    if use_opt_entropy:
         opt_h = entropy(_logp(out.act[..., 1:], opt), opt)
         loss = loss-opt_entropy_beta*mean(opt_h, free, n[FREE])
     if ema is not None:

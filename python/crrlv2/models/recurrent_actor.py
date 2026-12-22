@@ -8,12 +8,12 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from . import anci, associative_memory, spatial
+from . import anci, associative_memory, spatial, rs_loop
 from ._parameters import ApexConfig, _actor_parameters
 from .apex import ApexActor
 from .apex_deploy import _pair
 from .primitives import BF16, COMPENSATED, attention, expand, precision, project, rms
-from .recurrent_state import (FULL_PROFILES, G_CHANNELS, PROFILES, action_echo, choose, record_action,
+from .recurrent_state import (FULL_PROFILES, LOOP_DEPTHS, G_CHANNELS, PROFILES, action_echo, choose, record_action,
                               reset_rows, zero_state)
 from .recurrent_symmetry import canonical_history, orient_state, restore_history
 from .registry import A1, reshape_output
@@ -63,7 +63,9 @@ def research_shapes(name):
         p['gru/grid'] = (128,c)
     if name in anci.PROFILES:
         p.update(anci.shapes(cfg))
-    if name in anci.SMOOTH:
+    if name == rs_loop.PROFILE:
+        p.update(rs_loop.shapes(cfg))
+    if name in anci.SMOOTH or name == rs_loop.PROFILE:
         p.update({'history/current': (d,64), 'history/context': (d,64),
                   'history/intent': (ECHO_DIM,64), 'history/out': (64,1)})
     if name in associative_memory.PROFILES:
@@ -124,8 +126,12 @@ class RecurrentActor(ApexActor):
         if self.observation != A1 or name not in PROFILES:
             raise ValueError('Research profiles require A1')
         self.cfg = ResearchConfig(name)
-        if name == anci.LOOP:
-            self.think_loops_max = self.think_loops_eval = 4
+        self.loop_planner = name == rs_loop.PROFILE
+        self.history_head = self.loop_planner or name in anci.SMOOTH
+        if self.loop_planner:
+            self.register_buffer('coarse_xy',rs_loop.centers(),persistent=False)
+        if name in LOOP_DEPTHS:
+            self.think_loops_max = self.think_loops_eval = LOOP_DEPTHS[name]
         self.native = name != PROFILES[0]
         self.motion = name in PROFILES[2:]
         self.memory = name in FULL_PROFILES
@@ -138,7 +144,7 @@ class RecurrentActor(ApexActor):
                 continue
             if key.startswith('mem/'):
                 w = associative_memory.initialize(key,shape,rng)
-            elif key == 'history/out' or key in anci.ZERO or key.startswith('echo/') or key in ('gru/planner','gru/grid') or key.endswith('/bias'):
+            elif key in ('history/out',rs_loop.UP) or key in anci.ZERO or key.startswith('echo/') or key in ('gru/planner','gru/grid') or key.endswith('/bias'):
                 w = torch.zeros(shape)
             else:
                 scale = .5/math.sqrt(math.prod(shape[:-1]))
@@ -171,10 +177,10 @@ class RecurrentActor(ApexActor):
         at = spatial.splat_weights(xy[:,None], card[:,None]).view(-1,32,18,1)
         delta = (projection(features,p['echo/decision'],mode),
                  at*projection(features,p['echo/tile'],mode)[:,None,None])
-        return (*delta,features,submitted) if self.cfg.name in anci.SMOOTH else delta
+        return (*delta,features,submitted) if self.history_head else delta
 
     def _native(self, u, o, state, reset, ties, delta, p, mode, auxiliary, return_features,
-                anci_residual, residual_stats, projection, think_loops):
+                anci_residual, residual_stats, projection, think_loops, disable_loop_messages):
         b, k = reset.shape
         cfg = self.cfg
 
@@ -236,9 +242,16 @@ class RecurrentActor(ApexActor):
         norm = grid.view(len(x),16,2,9,2,WIDTH).mean((2,4)).flatten(1,2)
         a,both = norm.view(len(x),4,4,3,3,WIDTH).mean((2,4)).chunk(2,-1)
         coarse = lin(torch.cat((.5*(a+both),(a-both).abs()),-1).flatten(1,2),'grid32/coarse')
-        dec = self._planner(p,lin,mode,dec,ent,rec,coarse,dv,ev,rv,None)
+        if self.loop_planner:
+            y = rs_loop.planner(p,lin,mode,dec,ent,rec,coarse,dv,ev,rv,now,self.coarse_xy,
+                                think_loops,self.think_loops_max,disable_loop_messages,residual_stats)
+        else:
+            dec = self._planner(p,lin,mode,dec,ent,rec,coarse,dv,ev,rv,None)
         left,right = grid.chunk(2,-1)
         fine = rms(lin(.5*(left+right),'grid32/tile'))+delta[1]
+        if self.loop_planner:
+            initial_fine = fine
+            dec,fine = rs_loop.coda(y,initial_fine,p,lin)
         review = None
         if self.cfg.name in anci.PROFILES and anci_residual is not False:
             valid = ev & now[1]
@@ -257,20 +270,28 @@ class RecurrentActor(ApexActor):
                                        lin,mode,anci_residual,residual_stats,smooth=cfg.name in anci.SMOOTH,
                                        normalize=cfg.name == anci.V2N)
 
-        history = None
-        if cfg.name in anci.SMOOTH:
+        def history_head(decisions):
+            if not self.history_head:
+                return None
             # EMPTY has no interaction. WAIT is a genuine submitted intent.
             intent = lin(delta[2],'history/intent')
-            context = lin(rms(dec[:,0]),'history/context')
+            context = lin(rms(decisions[:,0]),'history/context')
             def history(tokens):
                 current = lin(rms(tokens),'history/current')
                 hidden = F.silu(current+context[:,None])*intent[:,None]
                 return lin(hidden,'history/out').squeeze(-1)*delta[3][:,None]
+            return history
+        history = history_head(dec)
         out = self._heads(p,lin,mm,dec,ent,rec,coarse,dyn,dv,even,spell,mask,avail,None,
                           norm,fine,auxiliary,None,review,history)
         # Offline sweeps share the trunk, candidate ranking and every loop prefix.
         if residual_stats is not None and 'exits' in residual_stats:
             for trace in residual_stats['exits'].values():
+                if self.loop_planner:
+                    exit_dec,exit_fine = rs_loop.coda(trace['hidden'],initial_fine,p,lin)
+                    trace['output'] = self._heads(p,lin,mm,exit_dec,ent,rec,coarse,dyn,dv,even,spell,
+                                                  mask,avail,None,norm,exit_fine,False,None,None,history_head(exit_dec))
+                    continue
                 readout = trace.pop('readout')
                 trace['output'] = self._heads(p,lin,mm,dec,ent,rec,coarse,dyn,dv,even,spell,mask,avail,
                                               None,norm,fine,False,None,lambda *_: readout,history)
@@ -284,8 +305,10 @@ class RecurrentActor(ApexActor):
 
     def _sequence(self, packed, oracle, state, *, actions=None, prev_actions=None, reset_before=None,
                   mode=None, auxiliary=None, exact_z2=False, return_features=False, anci_residual=True,
-                  residual_stats=None, think_loops=None):
-        if self.cfg.name == anci.LOOP:
+                  residual_stats=None, think_loops=None, disable_loop_messages=False):
+        if not self.loop_planner and disable_loop_messages is not False:
+            raise ValueError('Message intervention requires rs_loop_10m')
+        if self.cfg.name in LOOP_DEPTHS:
             if think_loops is None:
                 think_loops = self.think_loops_eval
             if isinstance(think_loops,torch.Tensor):
@@ -299,10 +322,10 @@ class RecurrentActor(ApexActor):
             elif type(think_loops) is not int or think_loops < 1:
                 raise ValueError('Expected positive think_loops')
         elif think_loops is not None:
-            raise ValueError('think_loops requires anci_loop_10m')
+            raise ValueError('think_loops requires a loop profile')
         # Top-K is discontinuous at the cutoff. A mirrored tie must be broken
         # in the same history frame, including during training and deployment.
-        exact_z2 = exact_z2 or self.associative or self.cfg.name in anci.PROFILES
+        exact_z2 = exact_z2 or self.associative or self.loop_planner or self.cfg.name in anci.PROFILES
         b,k = packed.shape[:2]
         if packed.shape != (b,k,3712) or k == 0 or oracle.numel():
             raise ValueError('Expected A1 [B,K,3712] and empty Oracle')
@@ -339,17 +362,17 @@ class RecurrentActor(ApexActor):
             if p is None:
                 p = ({key:self.expand_weight(key,w) for key,w in self.p.items()}
                      if self.native else self.p)
-            cpu_sequence = (self.associative or self.cfg.name in anci.SMOOTH) and k > 1 and u.device.type == 'cpu'
+            cpu_sequence = (self.associative or self.history_head) and k > 1 and u.device.type == 'cpu'
             projection = partial(_cpu_projection,b) if cpu_sequence else project
             delta = self._echo(aligned.flatten(0,1),p,mode,projection)
             o = oracle.flatten(0,1)
             if self.native:
                 out,state = self._native(u,o,state,reset,ties,delta,p,mode,aux,return_features,
-                                         anci_residual,residual_stats,projection,think_loops)
+                                         anci_residual,residual_stats,projection,think_loops,disable_loop_messages)
             else:
                 out = self._policy(u,o,mode,aux,return_features,delta)
         if exact_z2:
-            out = restore_history(out,u,history,physical_board=self.associative)
+            out = restore_history(out,u,history,physical_board=self.associative or self.loop_planner)
             if residual_stats is not None:
                 for trace in residual_stats.get('exits',{}).values():
                     restore_history(trace['output'],u,history)

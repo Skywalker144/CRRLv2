@@ -20,9 +20,15 @@ from .training.rng import RNG_VERSION
 def effective_config(cfg, saved=None):
     # Preserve the exact historical wire dictionary and run_id across resume.
     current = asdict(cfg)
+    # Rebuilding an unchanged pre-schedule recipe must also reproduce the original
+    # run_id when there is no saved manifest to compare against yet.
+    if saved is None and not (cfg.opt_entropy_floor or cfg.opt_entropy_decay_start or cfg.opt_entropy_decay_end):
+        for key in ('opt_entropy_floor','opt_entropy_decay_start','opt_entropy_decay_end'):
+            del current[key]
     if saved is not None:
         extensions = {'anci_lr_mult','anci_diagnostics','matchup_curriculum','matchup_uniform_frac',
                       'think_loops_mode','think_loops_max','think_loops_eval',
+                      'opt_entropy_floor','opt_entropy_decay_start','opt_entropy_decay_end',
                       'matchup_max_share','br_mode','br_target_frac','br_history_frac','br_self_frac',
                       'opponent_manifest','exploiter_frac','replay_mix_frac','gae_lambda_policy','gae_lambda_value','critic_ghost_horizon',
                       'refresh_updates','aux_mode','aux_phase','actor_value_distill','spr_ema_decay','spr_weight',
@@ -33,7 +39,9 @@ def effective_config(cfg, saved=None):
                       'gate_entropy_beta', 'opt_entropy_beta', 'sharp_start_frames',
                       'adaptive_start_frames', 'adaptive_min_pairs'}
         for f in fields(cfg):
-            if f.name in extensions and f.name not in saved and current[f.name] == f.default:
+            # Pre-loop manifests used the legacy depth 4 for both omitted fields.
+            default = 4 if f.name in ('think_loops_max','think_loops_eval') else f.default
+            if f.name in extensions and f.name not in saved and current[f.name] == default:
                 del current[f.name]
     if saved is not None and not (cfg.reaction_delay_ticks or cfg.strict_human_obs):
         prior = {k:v for k,v in current.items() if k not in ('reaction_delay_ticks', 'strict_human_obs')}
@@ -62,7 +70,7 @@ def fingerprints(cfg=None):
 def identity(cfg, hashes, weights, exploiters):
     origin = dict(weights=digest(weights) if weights else None,
                   exploiters=[digest(x) for x in exploiters])
-    body = dict(config=asdict(cfg), hashes=hashes, origin=origin)
+    body = dict(config=effective_config(cfg), hashes=hashes, origin=origin)
     return dict(body, run_id=hashlib.sha256(canonical(body)).hexdigest())
 
 

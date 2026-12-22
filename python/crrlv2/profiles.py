@@ -19,7 +19,8 @@ SECTIONS = {
                 'warmup_updates schedule_frames prior_decay_start prior_decay_end tile_decay_start '
                 'aux_mode aux_phase actor_value_distill spr_ema_decay spr_weight '
                 'pub_spatial_weight pub_hp_weight belief_v2_weight '
-                'tile_decay_end use_action_prior leak_weight gate_entropy_beta opt_entropy_beta'),
+                'tile_decay_end use_action_prior leak_weight gate_entropy_beta opt_entropy_beta '
+                'opt_entropy_floor opt_entropy_decay_start opt_entropy_decay_end'),
     'league': ('matchup_curriculum matchup_uniform_frac matchup_max_share br_mode br_target_frac '
                'br_history_frac br_self_frac opponent_manifest exploiter_frac snapshot_every sharp_frac adaptive_decks max_pending_pairs_per_slot max_pair_age_updates '
                'sharp_start_frames adaptive_start_frames adaptive_min_pairs'),
@@ -29,6 +30,7 @@ SECTIONS = {
 
 def load_profile(path):
     types = {f.name: f.type for f in fields(TrainConfig)}
+    types.update(think_loops_max=int,think_loops_eval=int)
     schema = {s: {k: types[k] for k in keys.split()} for s, keys in SECTIONS.items()}
     _, sections, _ = read_sections(path, 'run.cfg', schema)
     for key in ('aux_mode','aux_phase','think_loops_mode'):

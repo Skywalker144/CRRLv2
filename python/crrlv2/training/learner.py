@@ -9,7 +9,7 @@ import torch
 
 from . import ppo, ppg, sequences
 from ..models import world_model as wm
-from .schedules import training_schedule, thinking_depth
+from .schedules import training_schedule, thinking_depth, option_entropy
 from ..models.primitives import precision, BF16
 
 
@@ -207,13 +207,14 @@ class Learner:
                  lr_scale=1., anci_lr_mult=1., anci_diagnostics=False, critic_epochs=1, ppg_every=None, actor_micro=384,
                  critic_micro=512, magnet='none', alpha=.01, decay=.99, compile=False,
                  cuda_graphs=False, fast_embedding=False, refresh_updates=50,
-                 think_loops_mode='fixed', think_loops_max=4, think_loops_eval=4,
+                 think_loops_mode='fixed', think_loops_max=None, think_loops_eval=None,
                  aux_mode='legacy', aux_phase='ppg', actor_value_distill=True,
                  spr_ema_decay=.99, spr_weight=.25, pub_spatial_weight=.20,
                  pub_hp_weight=.10, belief_v2_weight=1.,
                  seq_len=16, warmup_updates=150, schedule_frames=0, prior_decay_start=60_000_000,
                  prior_decay_end=3_000_000_000, tile_decay_start=100_000_000, tile_decay_end=2_500_000_000,
-                 use_action_prior=True, leak_weight=.06, gate_entropy_beta=0., opt_entropy_beta=0.):
+                 use_action_prior=True, leak_weight=.06, gate_entropy_beta=0., opt_entropy_beta=0.,
+                 opt_entropy_floor=0., opt_entropy_decay_start=0, opt_entropy_decay_end=0):
         self.schedule_options = dict(warmup_updates=warmup_updates, schedule_frames=schedule_frames,
                                      prior_decay_start=prior_decay_start, prior_decay_end=prior_decay_end,
                                      tile_decay_start=tile_decay_start, tile_decay_end=tile_decay_end,
@@ -226,11 +227,17 @@ class Learner:
             wm.install(actor,aux_mode,seed)
         if aux_mode in wm.SPR:
             self.spr_ema = {k:actor.p[k].detach().clone() for k in wm.TEACHER}
+        self.opt_schedule = (opt_entropy_beta,opt_entropy_floor,opt_entropy_decay_start,opt_entropy_decay_end)
+        self.scheduled_opt = opt_entropy_decay_end > 0
         self.loss_options = dict(actor_value_distill=actor_value_distill,use_action_prior=use_action_prior, leak_weight=leak_weight,
                                  gate_entropy_beta=gate_entropy_beta, opt_entropy_beta=opt_entropy_beta)
         self.actor, self.critic = actor, critic
         self.thinking = None
         if hasattr(actor,'think_loops_max'):
+            if think_loops_max is None:
+                think_loops_max = actor.think_loops_max
+            if think_loops_eval is None:
+                think_loops_eval = actor.think_loops_eval
             self.thinking = seed,think_loops_mode,think_loops_max
             actor.think_loops_max = think_loops_max
             actor.think_loops_eval = think_loops_eval
@@ -286,6 +293,8 @@ class Learner:
     def schedule(self):
         sch = training_schedule(self.update_index, self.frames, self.total_frames, **self.schedule_options)
         sch['lr'] *= self.lr_scale
+        if self.scheduled_opt:
+            sch['beta_opt'] = option_entropy(self.update_index+1,*self.opt_schedule)
         if self.thinking is not None:
             sch['think_loops'] = self.next_depth()
         if self.ppg_every:
@@ -372,7 +381,7 @@ class Learner:
         with precision(BF16) if self.compile else nullcontext():
             return self._accumulate(phase, data, q, sch, anchors)
 
-    def _backward(self, phase, b, n, beta_prior, beta_tile, anchor):
+    def _backward(self, phase, b, n, beta_prior, beta_tile, anchor, beta_opt=None):
         if phase == 'critic':
             out = self.train_critic(b['u'])
             loss, terms = ppo.critic_loss(out, b, n)
@@ -382,8 +391,11 @@ class Learner:
             tensors = [out.act, out.tile, out.aux_val, out.zloss_act, out.zloss_tile]
             if phase == 'ppo':
                 ema = self._logp(self.ema, b) if self.ema is not None else None
+                options = self.loss_options
+                if self.scheduled_opt:
+                    options = dict(options,opt_entropy_beta=beta_opt,use_opt_entropy=True)
                 loss, terms = ppo.ppo_loss(out, b, n, beta_prior, beta_tile,
-                                           ema=ema, alpha=self.alpha, **self.loss_options)
+                                           ema=ema, alpha=self.alpha, **options)
                 tensors.extend((b['old_logp'], b['adv']))
             else:
                 loss, terms = ppg.ppg_loss(out, b, n, anchor, aux_mode=self.aux_mode,
@@ -418,10 +430,14 @@ class Learner:
         if graph is not None and not graph.begin():
             graph = None
         rates = (sch['beta_prior'], sch['beta_tile']) if phase == 'ppo' else (0., 0.)
+        dynamic = self.scheduled_opt and phase == 'ppo'
         if graph is not None:
-            betas = n.new_tensor(rates)
+            betas = n.new_tensor((*rates,sch['beta_opt']) if dynamic else rates)
             def captured(batch):
                 anchor = (batch['ref_act'],batch['ref_tile']) if phase=='ppg' else None
+                if dynamic:
+                    prior,tile,opt_beta = batch['betas'].unbind()
+                    return self._backward(phase,batch,batch['counts'],prior,tile,anchor,opt_beta)
                 prior,tile = batch['betas'].unbind() if phase=='ppo' else (0.,0.)
                 return self._backward(phase,batch,batch['counts'],prior,tile,anchor)
         for i, b in enumerate(microbatches(data, q, self.micro[phase])):
@@ -430,7 +446,7 @@ class Learner:
             if graph is not None:
                 result = graph.backward(phase,b,n,betas,anchor,i==0,captured)
             if result is None:
-                result = self._backward(phase,b,n,*rates,anchor)
+                result = self._backward(phase,b,n,*rates,anchor,sch.get('beta_opt'))
             good, values = result
             ok &= good
             for k,x in values.items():
@@ -576,6 +592,8 @@ class Learner:
         before = self.rollbacks.copy()
         metrics = dict(actor_steps=0, ppg_steps=0, critic_steps=0, ppg_attempted=False,
                        ppg_kl_heads=[0., 0.], **sch)
+        if 'beta_opt' not in metrics and self.loss_options['opt_entropy_beta']:
+            metrics['beta_opt'] = self.loss_options['opt_entropy_beta']
         torch.cuda.synchronize()
         start = perf_counter()
         # pack_v4 sets each card bit only after filtering even-footprint cells.

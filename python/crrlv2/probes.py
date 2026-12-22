@@ -18,10 +18,11 @@ from .env.reaction import Reaction
 from .env.schema import ROOT
 from .eval_suite import HOLDOUT_SEEDS
 from .evaluation import _step
-from .models import anci, registry
-from .models.apex_deploy import extract_legal_masks, init_seat_rng, sample_logits
+from .models import anci, registry, rs_loop
+from .models.apex_deploy import STANDARD, apply_eval_temp_7way, extract_legal_masks, init_seat_rng, sample_logits
 from .models.primitives import COMPENSATED
 from .publication import policy, split_depth
+from .training.ppo import legal_masks
 from .training.auxiliary import _f, belief_labels
 from .training.checkpoint import atomic, digest
 
@@ -75,10 +76,13 @@ def _memory_report(x,applicable):
                    for k in ('wait_abs','card_js','tile_js','top1_agree')})
 
 
-def _oracle(stats,u,tiles,reference,schema,*,ranks=None):
+def _oracle(stats,u,tiles,reference,schema,*,ranks=None,act=None):
     # Channels are defined in oracle_v4.hpp. Spell tower damage uses a
     # different scale. Unit and building maps measure target cost, not damage.
     opts,cells = extract_legal_masks(u)
+    # Standard Arena sharpens the conditional choice, preserving total play mass.
+    probabilities = (softmax(apply_eval_temp_7way(act,opts,STANDARD[1]).double().numpy())
+                     if act is not None else None)
     effects = reference.view(np.int8).reshape(4,576,16).astype(float)/32
     for k in np.flatnonzero(opts[:4]):
         a = effects[k,cells[k]]
@@ -104,10 +108,20 @@ def _oracle(stats,u,tiles,reference,schema,*,ranks=None):
         s['top1'] += int(best[rank[0]])
         s['top5'] += int(best[rank[:5]].any())
         s['chance'] += float(best.mean())
+        if probabilities is not None:
+            mass = float(probabilities[k+1])
+            expected = float(softmax(pred.astype(float)/STANDARD[2]) @ score)
+            s['expected'] += expected
+            s['mass'] += mass
+            s['weighted_expected'] += mass*expected
+            s['weighted_top1'] += mass*int(best[rank[0]])
         if np.ptp(pred)>0:
             s['rho_n'] += 1
             rho = float(np.corrcoef(rankdata(pred),rankdata(score))[0,1])
             s['rho'] += rho
+            if probabilities is not None:
+                s['rho_mass'] += mass
+                s['weighted_rho'] += mass*rho
             if ranks is not None:
                 ranks[kind,int(k)] = rho
 
@@ -119,7 +133,12 @@ def _oracle_report(stats):
         result[key] = dict(hands=v['hands'],informative=v['count'],flat=v['flat_oracle'],
                            top1=_ratio(v['top1'],v['count']),top5=_ratio(v['top5'],v['count']),
                            chance_top1=_ratio(v['chance'],v['count']),rho_n=v['rho_n'],
-                           spearman=_ratio(v['rho'],v['rho_n']))
+                           spearman=_ratio(v['rho'],v['rho_n']),
+                           expected_score=_ratio(v['expected'],v['count']),
+                           option_mass=v['mass'], rho_option_mass=v['rho_mass'],
+                           option_weighted_expected_score=_ratio(v['weighted_expected'],v['mass']),
+                           option_weighted_top1=_ratio(v['weighted_top1'],v['mass']),
+                           option_weighted_spearman=_ratio(v['weighted_rho'],v['rho_mass']))
     return result
 
 
@@ -136,12 +155,13 @@ class _PairedOracle:
 
     def advance(self,u,intent,measure):
         actions = torch.from_numpy(intent).to(u.device)
-        self.tiles = {}
+        self.tiles,self.acts = {},{}
         for name,p in self.peers.items():
             out,state = registry.step(p.model,u,u[:,:0],self.states[name],auxiliary=False)
             self.states[name] = registry.record_action(state,u,actions)
             if measure:
                 self.tiles[name] = out.tile.cpu().numpy()
+                self.acts[name] = out.act.cpu().numpy()
 
     def score(self,row,packet,reference,schema,driver):
         ranks = [driver]
@@ -149,7 +169,7 @@ class _PairedOracle:
             if not np.isfinite(tile[row]).all():
                 raise FloatingPointError(f'Nonfinite tile scores from {name}')
             peer = {}
-            _oracle(self.stats[name],packet,tile[row],reference,schema,ranks=peer)
+            _oracle(self.stats[name],packet,tile[row],reference,schema,ranks=peer,act=self.acts[name][row])
             ranks.append(peer)
         for key in driver:
             if all(key in scores for scores in ranks):
@@ -420,6 +440,66 @@ def _depths(value):
     return tuple(value)
 
 
+def _policy_sums(a,b,free,multi):
+    """Forward KL chain rule. Conditional tile averages count each legal multi-cell hand."""
+    def logps(out,standard):
+        act = out.act.double().log_softmax(-1)
+        if standard:
+            options = act[:,1:]
+            choices = (options/STANDARD[1]).log_softmax(-1)
+            act = torch.cat((act[:,:1],choices+options.logsumexp(-1,keepdim=True)),1)
+        tile = out.tile.double()/(STANDARD[2] if standard else 1.)
+        return act,tile.log_softmax(-1)
+    def kl(x,y):
+        return (x.exp()*(x-y)).sum(-1).clamp_min(0.)
+    values = [free.sum(),multi.sum(),((a.act.argmax(-1)!=b.act.argmax(-1))&free).sum(),
+              ((a.tile.argmax(-1)!=b.tile.argmax(-1))&multi).sum()]
+    for standard in (False,True):
+        p,t = logps(a,standard)
+        q,u = logps(b,standard)
+        slot,tiles = kl(p,q),kl(t,u)
+        joint = slot+(p[:,1:5].exp()*tiles).sum(-1)
+        values.extend(((joint*free).sum(),(slot*free).sum(),(tiles*multi).sum()))
+    return torch.stack(values)
+
+
+def _policy_report(total):
+    n,m,s,t,*values = total.tolist()
+    result = dict(decisions=int(n),multi_cell_cards=int(m),slot_flip_rate=_ratio(s,n),
+                  tile_argmax_flip_rate=_ratio(t,m))
+    for i,prefix in enumerate(('','standard_')):
+        joint,slot,tiles = values[i*3:i*3+3]
+        result[prefix+'policy_kl'] = _ratio(joint,n)
+        result[prefix+'slot_kl'] = _ratio(slot,n)
+        result[prefix+'conditional_tile_kl'] = _ratio(tiles,m)
+        result[prefix+'weighted_tile_kl'] = _ratio(joint-slot,n)
+    return result
+
+
+def _pass_sums(trace,free):
+    """RMS and saturation over active token channels. Relative change per free row."""
+    hidden = trace['hidden']
+    valid = trace['valid'] & free[:,None]
+    count = valid.sum()*hidden.size(-1)
+    if trace['previous'] is None:
+        return torch.stack((count,free.sum(),*[count*0 for _ in range(5)])).double()
+    gate = trace['gate'].abs()
+    ratio = gate/rs_loop.GATE_BOUND
+    mask = valid[...,None]
+    prev = trace['previous']
+    relative = (hidden-prev).flatten(1).norm(dim=1)/prev.flatten(1).norm(dim=1).clamp_min(1.e-12)
+    return torch.stack((count,free.sum(),(trace['message'].square()*mask).sum(),
+                        (gate*mask).sum(),(ratio*mask).sum(),((ratio>=.95)&mask).sum(),
+                        (relative*free).sum())).double()
+
+
+def _pass_report(total):
+    channels,n,message,gate,ratio,saturated,delta = total.tolist()
+    return dict(decisions=int(n),message_rms=_ratio(message,channels)**.5,
+                gate_abs=_ratio(gate,channels),gate_saturation=_ratio(ratio,channels),
+                gate_saturated_fraction=_ratio(saturated,channels),relative_delta=_ratio(delta,n))
+
+
 def _loop_deltas(before, after, free):
     """Sums over matched decisions, card slots and live tokens. Compare raw policies."""
     a,b = before['output'],after['output']
@@ -458,6 +538,12 @@ def _games(actor,openings,workers,steps,stride,belief,*,duel_every=0,part='all',
     n = len(games)
     loops = {(a,b):torch.zeros(10,device=actor.device,dtype=torch.float64)
              for a,b in zip(loop_sweep,loop_sweep[1:])}
+    primary = actor.model.cfg.name == rs_loop.PROFILE
+    messages = primary and not duel_every and (loops or 'loop_messages' in selected)
+    sweep = tuple(range(1,max(loop_sweep)+1)) if loops and primary else loop_sweep
+    passes = {i:torch.zeros(7,device=actor.device,dtype=torch.float64) for i in sweep} if primary else {}
+    if messages:
+        message_kl = torch.zeros(10,device=actor.device,dtype=torch.float64)
     rng = [init_seat_rng(seed,side) for side in range(2) for seed,_ in games]
     memory,oracle = defaultdict(Counter),defaultdict(Counter)
     residual = 'anci_residual' in selected and actor.model.cfg.name in anci.PROFILES and not duel_every
@@ -480,9 +566,12 @@ def _games(actor,openings,workers,steps,stride,belief,*,duel_every=0,part='all',
     # The paired proposal ablation disables only the residuals. Both seats
     # maintain their own intact recurrent states and action histories.
     ablate = part=='anci_residual'
+    message_duel = part=='loop_messages'
     options = {}
     if ablate:
         options['anci_residual'] = ~rows if multiplier == 0 else torch.where(rows,multiplier,1.)
+    if message_duel:
+        options = dict(disable_loop_messages=rows)
     reference = stamp = None
     start = perf_counter()
     with Engine() as tables, CrSimVecEnvV2(
@@ -503,18 +592,29 @@ def _games(actor,openings,workers,steps,stride,belief,*,duel_every=0,part='all',
         for t in range(1600 if duel_every else steps):
             active = np.tile(~done,2)
             frame = delay.push(batch.packed,None)
-            if duel_every and not ablate and t%duel_every==0:
+            if duel_every and not (ablate or message_duel) and t%duel_every==0:
                 state = intervene(state,part,rows)
             if (residual or loops) and t%stride==0:
-                options = dict(residual_stats=dict(sweep=loop_sweep) if loops else {})
+                options = dict(residual_stats=dict(sweep=sweep) if loops else {})
             elif residual or loops:
                 options = {}
             out,updated,u,act,tile,intent = _play(actor,frame.packed,state,rng,active,features=labels is not None,**options)
-            if loops and t%stride==0:
-                exits = options['residual_stats']['exits']
+            if (loops or messages) and t%stride==0:
                 free = torch.as_tensor(active,device=u.device)&((u[:,176]&63)!=0)
-                for (a,b),counts in loops.items():
-                    counts.add_(_loop_deltas(exits[a],exits[b],free))
+                if primary:
+                    multi = free[:,None] & (legal_masks(u)[1].sum(-1)>1)
+                if messages:
+                    off,_ = registry.step(actor.model,u,None,state,auxiliary=False,disable_loop_messages=True)
+                    message_kl.add_(_policy_sums(out,off,free,multi))
+                if loops:
+                    exits = options['residual_stats']['exits']
+                    for i,total in passes.items():
+                        total.add_(_pass_sums(exits[i],free))
+                    for (a,b),counts in loops.items():
+                        if primary:
+                            counts.add_(_policy_sums(exits[a]['output'],exits[b]['output'],free,multi))
+                        else:
+                            counts.add_(_loop_deltas(exits[a],exits[b],free))
             if not (np.isfinite(act).all() and np.isfinite(tile).all()):
                 raise FloatingPointError('Nonfinite public logits')
             if paired:
@@ -532,7 +632,7 @@ def _games(actor,openings,workers,steps,stride,belief,*,duel_every=0,part='all',
                             raise RuntimeError('Oracle and consumed frame timestamps differ')
                         for i in legal_rows:
                             ranks = {} if paired else None
-                            _oracle(oracle,frame.packed[i],tile[i],reference[i],schema,ranks=ranks)
+                            _oracle(oracle,frame.packed[i],tile[i],reference[i],schema,ranks=ranks,act=act[i])
                             if paired:
                                 paired.score(i,frame.packed[i],reference[i],schema,ranks)
                     if residual:
@@ -544,7 +644,7 @@ def _games(actor,openings,workers,steps,stride,belief,*,duel_every=0,part='all',
                         aa,tt = base.act.cpu().numpy(),base.tile.cpu().numpy()
                         for i in legal_rows:
                             _sensitivity(changes,frame.packed[i],act[i],tile[i],aa[i],tt[i])
-                            _oracle(proposal_oracle,frame.packed[i],tt[i],reference[i],schema)
+                            _oracle(proposal_oracle,frame.packed[i],tt[i],reference[i],schema,act=aa[i])
                     for key in enabled if need_memory else ():
                         aa,tt = act,tile
                         if enabled[key]:
@@ -576,6 +676,10 @@ def _games(actor,openings,workers,steps,stride,belief,*,duel_every=0,part='all',
         scores = np.where(zero_seat==0,verdict,-verdict)
         normal = float((scores<0).mean())
         reset = float((scores>0).mean())
+        if message_duel:
+            return dict(seconds=elapsed,games=n,full_win_rate=normal,disabled_win_rate=reset,
+                        draw_rate=float((scores==0).mean()),win_rate_gap=normal-reset,
+                        full_score=float((1-scores.mean())/2),full_verdicts=(-scores).tolist())
         if ablate:
             return dict(seconds=elapsed,games=n,full_win_rate=normal,proposal_win_rate=reset,
                         draw_rate=float((scores==0).mean()),win_rate_gap=normal-reset,
@@ -586,7 +690,12 @@ def _games(actor,openings,workers,steps,stride,belief,*,duel_every=0,part='all',
                     win_rate_gap=normal-reset,reset_verdicts=scores.tolist())
     results = dict(seconds=elapsed,decisions=t+1,completed=int(done.sum()))
     if loops:
-        results['loop_sweep'] = {f'{a}->{b}':_loop_report(x) for (a,b),x in loops.items()}
+        summarize = _policy_report if primary else _loop_report
+        results['loop_sweep'] = {f'{a}->{b}':summarize(x) for (a,b),x in loops.items()}
+    if passes:
+        results['loop_passes'] = {str(i):_pass_report(x) for i,x in passes.items()}
+    if messages:
+        results['loop_messages'] = _policy_report(message_kl)
     if need_memory:
         results['memory'] = {k:_memory_report(memory[k],enabled[k]) for k in enabled}
     if need_oracle:
@@ -625,12 +734,17 @@ def _markdown(report):
              '不同牌成功率按连续出牌中第二张被接受计，both_cards_accepted_rate 要求两张都被接受。',
              '10、20、30 秒以卡牌离开对手手牌为起点。各基础卡 ID 的样本量和准确率见 JSON。',
              '无样本时比率记为 0，须结合样本数和 applicable 解读。','']
+    lines.append('Oracle 期望按标准温度落点分布计算。选项加权统计按有效手牌的实际选中概率归一化。')
+    if report['profile'] == rs_loop.PROFILE:
+        lines.append('消息干预保留记忆并逐拍关闭跨遍消息。门饱和度为绝对门值除以 0.5，饱和比例统计达到 95% 的通道。')
     if report['profile'] in anci.PROFILES:
         lines.extend(['ANCI 的 oracle_delta 和 win_rate_gap 均按完整策略减去仅提议头计算。'
                       '换边对照整局关闭两条残差，保留记忆。',''])
     if 'think_loops' in report:
         lines.append(f"轨迹策略推演深度为 {report['think_loops']}。")
-    if 'loop_sweep' in report:
+    if 'loop_sweep' in report and report['profile'] == rs_loop.PROFILE:
+        lines.append('KL 按相同历史从前一深度到后一深度计算，standard 使用标准对局温度。条件落点 KL 在多格手牌上等权平均。')
+    elif 'loop_sweep' in report:
         lines.extend(['在相同观测和动作历史上比较连续深度。KL 为原始联合策略的前向 KL，单位为 nat。'
                       '候选排名变化率按至少有两个合法格的牌统计，任意名次改变计一次。'
                       '隐藏表示和候选表示的差值按有效 token 的 L2 范数取均值。',''])
@@ -656,10 +770,12 @@ def _markdown(report):
 
 def run_probes(path,work_dir,*,pool='both',seed=7301,openings=12,steps=1200,stride=8,
                workers=8,device='cuda',duel_every=0,duel_part='all',probes=None,oracle_peers=(),anci_sweep=False,
-               think_loops=None,loop_sweep=None):
+               think_loops=None,loop_sweep=None,message_duel=False):
     depths = _depths(loop_sweep)
     selected = (() if depths and not (oracle_peers or anci_sweep) else PROBES) if probes is None else tuple(probes)
-    if (not selected and not depths) or set(selected)-set(PROBES):
+    if message_duel and 'loop_messages' not in selected:
+        selected = (*selected,'loop_messages')
+    if (not selected and not depths) or set(selected)-set((*PROBES,'loop_messages')):
         raise ValueError('Unknown or empty probe selection')
     if (seed<0 or openings<2 or seed+openings>2**64
             or any(seed<=x<seed+openings for x in HOLDOUT_SEEDS)):
@@ -675,8 +791,10 @@ def run_probes(path,work_dir,*,pool='both',seed=7301,openings=12,steps=1200,stri
         raise ValueError('Specify think_loops only once')
     path = Path(source).resolve()
     actor = policy(path,device,mode=COMPENSATED,think_loops=override if override is not None else think_loops)
-    if depths and actor.model.cfg.name != anci.LOOP:
-        raise ValueError('Loop sweep requires anci_loop_10m')
+    if depths and actor.model.cfg.name not in registry.LOOP_DEPTHS:
+        raise ValueError('Loop sweep requires a loop profile')
+    if (message_duel or 'loop_messages' in selected) and actor.model.cfg.name != rs_loop.PROFILE:
+        raise ValueError('Cross-pass message probes require rs_loop_10m')
     if actor.observation != registry.A1 or actor.manifest['format'] not in (
             'crrlv2_research_policy_v3','crrlv2_research_policy_v4'):
         raise ValueError('Expected a published v3/v4 A1 policy')
@@ -686,7 +804,7 @@ def run_probes(path,work_dir,*,pool='both',seed=7301,openings=12,steps=1200,stri
     result = dict(profile=actor.model.cfg.name,policy_sha256=digest(path),
                   layout=registry.layout_digest(actor.model),seeds=seeds,device=str(device),
                   precision=COMPENSATED,stride=stride,steps=steps,temperature='standard',pools={})
-    if actor.model.cfg.name == anci.LOOP:
+    if actor.model.cfg.name in registry.LOOP_DEPTHS:
         result['think_loops'] = actor.model.think_loops_eval
     if depths:
         result['loop_sweep'] = list(depths)
@@ -708,7 +826,7 @@ def run_probes(path,work_dir,*,pool='both',seed=7301,openings=12,steps=1200,stri
         for name,peer in peers.items():
             info = dict(profile=peer.model.cfg.name,update=peer.manifest['update'],
                         policy_sha256=peer.manifest['npz_sha256'])
-            if info['profile'] == anci.LOOP:
+            if info['profile'] in registry.LOOP_DEPTHS:
                 info['think_loops'] = peer.model.think_loops_eval
             result['oracle_peers'][name] = info
     for name in (('classic6','core80') if pool=='both' else (pool,)):
@@ -716,6 +834,9 @@ def run_probes(path,work_dir,*,pool='both',seed=7301,openings=12,steps=1200,stri
         data = _games(actor,games,workers,steps,stride,name=='core80',selected=selected,oracle_peers=peers,
                       loop_sweep=depths)
         data['decks'] = [[list(map(int,d.card_ids)) for d in ds] for _,ds in games]
+        if message_duel:
+            data['loop_messages']['duel'] = _games(actor,games,workers,steps,stride,False,
+                                                    duel_every=1,part='loop_messages')
         if 'anci_residual' in data:
             data['anci_residual']['duel'] = _games(actor,games,workers,steps,stride,False,
                                                     duel_every=1,part='anci_residual')
@@ -750,7 +871,9 @@ def main(argv=None):
     p.add_argument('--loop-sweep',help='Compare exits on the same history, e.g. 1,2,4,6,8. '
                    'By itself runs just this diagnostic. Add --probes to include other measurements.')
     p.add_argument('--anci-sweep',action='store_true',help='Pair full ANCI against 0, .25, .5 and 1 residual strength')
-    p.add_argument('--probes',nargs='+',choices=PROBES)
+    p.add_argument('--message-duel',action='store_true',
+                   help='Swap seats against the same RS loop with all inter-pass messages disabled')
+    p.add_argument('--probes',nargs='+',choices=(*PROBES,'loop_messages'))
     p.add_argument('--oracle-peer',dest='oracle_peers',action='append',default=[],metavar='NAME=POLICY.npz',
                    help='Score another A1 model on identical observations and action history. Repeatable.')
     p.add_argument('--work-dir','--output',required=True,type=Path)

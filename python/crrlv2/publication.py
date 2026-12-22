@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from .env.schema import CONTRACT, Observation, match_protocol
-from .models import ApexActor, anci, registry
+from .models import ApexActor, registry
 from .models.apex_deploy import Apex18MActor
 from .models.export import AUX_KEYS, _actor_digest, export_actor
 from .models.primitives import BF16, COMPENSATED
@@ -32,11 +32,11 @@ def split_depth(spec):
 
 
 def depth_options(doc, override=None):
-    if doc['profile'] != anci.LOOP:
+    if doc['profile'] not in registry.LOOP_DEPTHS:
         if override is not None or 'think_loops_eval' in doc:
-            raise ValueError('think_loops requires anci_loop_10m')
+            raise ValueError('think_loops requires a loop profile')
         return {}
-    default = doc.get('think_loops_eval',4)
+    default = doc.get('think_loops_eval',registry.LOOP_DEPTHS[doc['profile']])
     depth = default if override is None else override
     if any(type(x) is not int or x < 1 for x in (default,depth)):
         raise ValueError('Expected positive think_loops')
@@ -105,7 +105,7 @@ def publish(folder, actor, update):
                 raise ValueError('Invalid v4 policy')
             extra = dict(architecture=actor.cfg.name, layout_sha256=registry.layout_digest(actor),
                          state_schema=registry.state_schema(actor))
-            if actor.cfg.name == anci.LOOP:
+            if actor.cfg.name in registry.LOOP_DEPTHS:
                 extra['think_loops_eval'] = actor.think_loops_eval
         np.savez(buf, **params)
         atomic(path, buf.getvalue())
@@ -139,7 +139,7 @@ class ResearchPolicy:
             raise ValueError('Incompatible research policy or digest')
         self.manifest = doc
         self.model = registry.build(doc['profile'], mode=mode, **asdict(self.observation)).eval().requires_grad_(False)
-        if doc['profile'] == anci.LOOP:
+        if doc['profile'] in registry.LOOP_DEPTHS:
             self.model.think_loops_eval = depth_options(doc)['think_loops']
         with np.load(path, allow_pickle=False) as weights:
             if sorted(weights.files) != sorted(registry.public_parameter_keys(self.model)):

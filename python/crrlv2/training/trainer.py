@@ -196,7 +196,7 @@ def _league_schedule(league, cfg, frames):
 
 def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stopping,
            shared_init, publish_history):
-    config, hashes = asdict(cfg), fingerprints(cfg)
+    hashes = fingerprints(cfg)
     if cfg.eval_every:
         opponent = Path(cfg.eval_opponent)
         hashes['eval_npz'] = cp.digest(opponent)
@@ -220,7 +220,6 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
             cp.atomic(manifest, cp.canonical(dict(config=config, hashes=hashes,
                       origin=initial['summary']['origin'], run_id=initial['hashes']['run_id'])))
         doc = validate_identity(manifest, cfg, hashes)
-        config = doc["config"]
     else:
         if cp.initial_head(folder) is not None:
             raise FileExistsError('Existing run, use --resume or another run directory')
@@ -228,6 +227,7 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
             # Isolate legacy partial writes without deleting unknown files.
             root.rename(folder/f'.checkpoints.orphan-{uuid4().hex}')
         doc = identity(cfg, hashes, weights, exploiters)
+    config = doc['config']
     hashes = dict(hashes, run_id=doc['run_id'])
     random.seed(cfg.seed)
     np.random.seed(cfg.seed % 2**32)

@@ -16,6 +16,16 @@ def thinking_depth(seed, update, mode, maximum):
     return int(rng.integers(2,4) if update <= 300 else rng.integers(1,5))
 
 
+def option_entropy(update, initial, floor, start, end):
+    """One-based update, with exact plateaus (including an optional zero floor)."""
+    if not end or update <= start:
+        return initial
+    if update >= end:
+        return floor
+    x = (update-start)/(end-start)
+    return floor+(initial-floor)*.5*(1.+math.cos(math.pi*x))
+
+
 def training_schedule(update: int, frames: int, total_frames: int, *, warmup_updates=150,
                       schedule_frames=0, prior_decay_start=60_000_000, prior_decay_end=3_000_000_000,
                       tile_decay_start=100_000_000, tile_decay_end=2_500_000_000,

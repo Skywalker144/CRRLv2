@@ -4,12 +4,15 @@ from dataclasses import dataclass, replace
 import torch
 
 from . import associative_memory as associative
-from .anci import PROFILE as ANCI, SMOOTH
+from .anci import PROFILE as ANCI, SMOOTH, LOOP
+from .rs_loop import PROFILE as RS_LOOP
+
+LOOP_DEPTHS = {LOOP:4, RS_LOOP:3}
 
 G_CHANNELS = 24
 ECHO_WIDTH = 7  # slot, tile, public id, cost, form, even, submitted (WAIT included)
 # Keep the established full baseline last for callers selecting PROFILES[-1].
-FULL_PROFILES = (ANCI, *SMOOTH, *associative.PROFILES, 'rs_10m_full')
+FULL_PROFILES = (ANCI, *SMOOTH, *associative.PROFILES, RS_LOOP, 'rs_10m_full')
 PROFILES = ('apex_10m_echo', 'rs_10m_grid32', 'rs_10m_ema', *FULL_PROFILES)
 
 

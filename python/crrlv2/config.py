@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import math
 
 from .env.decks import POOLS, CLASSIC6
-from .models.registry import A1, PROFILES, profile_name
+from .models.registry import A1, LOOP_DEPTHS, PROFILES, profile_name
 from .env.schema import Observation
 from .training.rollout import RolloutConfig
 
@@ -90,8 +90,8 @@ class TrainConfig:
     critic_ghost_horizon: int = 60
     anci_lr_mult: float = 1.
     think_loops_mode: str = 'fixed'
-    think_loops_max: int = 4
-    think_loops_eval: int = 4
+    think_loops_max: int | None = None
+    think_loops_eval: int | None = None
     anci_diagnostics: bool = False
     matchup_curriculum: str = 'legacy'
     matchup_uniform_frac: float = .40
@@ -102,6 +102,9 @@ class TrainConfig:
     br_self_frac: float = .10
     opponent_manifest: str = ''
     exploiter_frac: float = .15
+    opt_entropy_floor: float = 0.
+    opt_entropy_decay_start: int = 0
+    opt_entropy_decay_end: int = 0
 
     @property
     def observation(self):
@@ -110,13 +113,19 @@ class TrainConfig:
 
     def __post_init__(self):
         profile_name(self.profile)
-        from .models import anci
+        # Resolve omitted depths identically for Python callers and .cfg recipes.
+        # The Wave 8 curriculum always needs four static slots.
+        default = LOOP_DEPTHS.get(self.profile,4)
+        if self.think_loops_max is None:
+            object.__setattr__(self,'think_loops_max',4 if self.think_loops_mode=='curriculum' else default)
+        if self.think_loops_eval is None:
+            object.__setattr__(self,'think_loops_eval',default)
         if (self.think_loops_mode not in ('fixed','curriculum')
                 or any(type(x) is not int or x < 1 for x in (self.think_loops_max,self.think_loops_eval))
                 or (self.think_loops_mode == 'curriculum' and self.think_loops_max < 4)):
             raise ValueError('Invalid think_loops settings. Curriculum requires a maximum of at least four')
-        if self.profile != anci.LOOP and (self.think_loops_mode,self.think_loops_max,self.think_loops_eval) != ('fixed',4,4):
-            raise ValueError('think_loops settings require anci_loop_10m')
+        if self.profile not in LOOP_DEPTHS and (self.think_loops_mode,self.think_loops_max,self.think_loops_eval) != ('fixed',4,4):
+            raise ValueError('think_loops settings require a loop profile')
         if (self.matchup_curriculum not in ('legacy','direct')
                 or type(self.br_mode) is not bool or type(self.anci_diagnostics) is not bool
                 or not isinstance(self.opponent_manifest,str)):
@@ -185,6 +194,12 @@ class TrainConfig:
                 or any(not 0 <= x < math.inf for x in
                        (self.leak_weight, self.gate_entropy_beta, self.opt_entropy_beta))):
             raise ValueError('invalid decay, league or regularization settings')
+        start,end = self.opt_entropy_decay_start,self.opt_entropy_decay_end
+        if (any(type(v) is not int or v < 0 for v in (start,end))
+                or type(self.opt_entropy_floor) not in (float,int)
+                or not 0 <= self.opt_entropy_floor < math.inf
+                or (end and (start >= end or self.opt_entropy_floor > self.opt_entropy_beta))):
+            raise ValueError('Invalid option entropy schedule')
         if self.export_every and profile_name(self.profile) != 'apex_18m_7way':
             raise ValueError('deployment export requires apex_18m')
         if (self.mode not in ('none', 'emagnet_fwd', 'rnad') or not 0 <= self.decay < 1
@@ -214,6 +229,8 @@ class TrainConfig:
                     tile_decay_start=self.tile_decay_start, tile_decay_end=self.tile_decay_end,
                     use_action_prior=self.use_action_prior, leak_weight=self.leak_weight,
                     gate_entropy_beta=self.gate_entropy_beta, opt_entropy_beta=self.opt_entropy_beta,
+                    opt_entropy_floor=self.opt_entropy_floor, opt_entropy_decay_start=self.opt_entropy_decay_start,
+                    opt_entropy_decay_end=self.opt_entropy_decay_end,
                     magnet=self.mode, alpha=self.alpha, decay=self.decay, compile=self.compile,
                     refresh_updates=self.refresh_updates,
                     aux_mode=self.aux_mode, aux_phase=self.aux_phase, actor_value_distill=self.actor_value_distill,
