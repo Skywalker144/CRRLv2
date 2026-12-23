@@ -7,24 +7,33 @@ import numpy as np
 
 import torch
 
-from .replay import TerminalReplay, mix_replay
+from .replay import GAMMA, TerminalReplay, mix_replay
 
 DECISION_TICKS, STRIDE_U32 = 5, 3712
 
-GAMMA = 0.9998
 SHORT_GAMMA = 0.985
 LAMBDA_POLICY = 0.99
 LAMBDA_VALUE = 0.99
 
 
-def short_reward(prev_hp, curr_hp, prev_crowns, curr_crowns, wasted, sign):
+@dataclass(frozen=True)
+class ShortReward:
+    hp_weight: float = .65
+    crown_weight: float = .25
+    leak_weight: float = .008
+    hp_scale: float = 1500.
+
+    def __call__(self, hp, crowns, wasted):
+        return (self.hp_weight * np.clip(hp / self.hp_scale, -1., 1.)
+                + self.crown_weight * crowns + self.leak_weight * wasted)
+
+
+def short_reward(prev_hp, curr_hp, prev_crowns, curr_crowns, wasted, sign, *, weights=ShortReward()):
     hp = np.asarray(curr_hp, np.float64) - np.asarray(prev_hp, np.float64)
     crowns = np.asarray(curr_crowns, np.float64) - np.asarray(prev_crowns, np.float64)
     wasted = np.asarray(wasted, np.float64)
     delta = hp[..., :3].sum(-1) - hp[..., 3:].sum(-1)
-    return sign * (0.65 * np.clip(delta / 1500.0, -1.0, 1.0)
-                   + 0.25 * (crowns[..., 0] - crowns[..., 1])
-                   + 0.008 * (wasted[..., 1] - wasted[..., 0]))
+    return sign * weights(delta, crowns[..., 0] - crowns[..., 1], wasted[..., 1] - wasted[..., 0])
 
 
 def gae(reward, value, tail_value, done, valid, *, gamma, lam):
@@ -56,7 +65,8 @@ class Returns:
     gs: np.ndarray
 
 
-def compute_returns(rollout, *, lam_policy=LAMBDA_POLICY, lam_value=LAMBDA_VALUE) -> Returns:
+def compute_returns(rollout, *, lam_policy=LAMBDA_POLICY, lam_value=LAMBDA_VALUE,
+                    gamma=GAMMA, short_gamma=SHORT_GAMMA, short_weights=ShortReward()) -> Returns:
     """100% pure zero-sum terminal +-1 returns (no tower-HP PBRS bias)."""
     if not (0 <= lam_policy <= 1 and 0 <= lam_value <= 1):
         raise ValueError('GAE lambdas must be in [0, 1]')
@@ -76,11 +86,11 @@ def compute_returns(rollout, *, lam_policy=LAMBDA_POLICY, lam_value=LAMBDA_VALUE
         if np.any((x[:, :-2] + offset != x[:, 2:]) & valid[:, :-2] & ~done[:, :-2]):
             raise ValueError(f"nonterminal transition discontinuity in {key}")
     rs = r["short_rewards"] if "short_rewards" in r else short_reward(r["prev_hp"], r["curr_hp"], r["prev_crowns"],
-                      r["curr_crowns"], r["wasted"], sign)
+                      r["curr_crowns"], r["wasted"], sign, weights=short_weights)
     v, vs = np.asarray(r["v"], np.float64), np.asarray(r["vs"], np.float64)
-    adv = gae(winner, v, r["tail_v"], done, valid, gamma=GAMMA, lam=lam_policy)
-    av = gae(winner, v, r["tail_v"], done, valid, gamma=GAMMA, lam=lam_value)
-    avs = gae(rs, vs, r["tail_vs"], done, valid, gamma=SHORT_GAMMA, lam=lam_value)
+    adv = gae(winner, v, r["tail_v"], done, valid, gamma=gamma, lam=lam_policy)
+    av = gae(winner, v, r["tail_v"], done, valid, gamma=gamma, lam=lam_value)
+    avs = gae(rs, vs, r["tail_vs"], done, valid, gamma=short_gamma, lam=lam_value)
     g = np.where(valid, np.clip(v + av, -1.0, 1.0), 0.0)
     gs = np.where(valid, np.clip(vs + avs, -1.5, 1.5), 0.0)
     return Returns(valid, winner, adv, g, gs)
@@ -192,29 +202,34 @@ def _future_valid(r, valid, steps):
     return mask
 
 
-def auxiliary_labels(rollout, valid, *, legacy=True, rows=None):
+def auxiliary_labels(rollout, valid, *, legacy=True, rows=None, delta_hp_steps=20,
+                     delta_hp_scale=1500, spatial_near_steps=4, spatial_far_steps=8):
     c, t, e = valid.shape
     rows = e + e // 2 if rows is None else rows
     u = rollout["packed"][:, :, :rows]
     if legacy:
         hand, elx = belief_labels(u, _learners(valid,rows=rows))
-    delta_valid = _learners(_future_valid(rollout, valid, 20),rows=rows)
+    delta_valid = _learners(_future_valid(rollout, valid, delta_hp_steps),rows=rows)
+    gap = 2 * delta_hp_steps  # Interleaved banks.
     delta = np.zeros_like(delta_valid, dtype=np.int32)
-    if t > 40:
+    if t > gap:
         hp = u[..., 179:185].astype(np.int32)
         net = hp[..., :3].sum(-1) - hp[..., 3:].sum(-1)
-        gain = np.clip(net[:, 40:] - net[:, :-40], -1500, 1500)
-        bucket = np.minimum(15, (8 * (gain + 1500)) // 1500)
-        delta[:, :-40] = np.where(delta_valid[:, :-40], bucket, 0)
+        gain = np.clip(net[:, gap:] - net[:, :-gap], -delta_hp_scale, delta_hp_scale)
+        bucket = np.minimum(15, (8 * (gain + delta_hp_scale)) // delta_hp_scale)
+        delta[:, :-gap] = np.where(delta_valid[:, :-gap], bucket, 0)
     spatial = np.zeros((c, t, rows, 144, 8), np.uint8)
     spatial_valid = np.zeros((c, t, rows, 2), bool)
-    for h, steps in enumerate((4, 8)):
+    horizons = (spatial_near_steps, spatial_far_steps)
+    for h, steps in enumerate(horizons):
         spatial_valid[..., h] = _learners(_future_valid(rollout, valid, steps),rows=rows)
     for chip in np.flatnonzero(spatial_valid.any(axis=(1, 2, 3))):
-        for start in range(8, t, 16):
+        for start in range(2 * spatial_near_steps, t, 16):
             (time_i, row), cell, channel = _occupied_cells(u[chip, start:start + 16])
-            for h, gap in enumerate((8, 16)):
-                pos = time_i + start - gap
+            for h, steps in enumerate(horizons):
+                if 2 * steps >= t:
+                    continue
+                pos = time_i + start - 2 * steps
                 ok = (pos >= 0) & spatial_valid[chip, pos, row, h]
                 if ok.all():
                     spatial[chip, pos, row, cell, 4 * h + channel] = 1
@@ -246,13 +261,16 @@ def host_rollout(batch, *, compact=False, need_aux=True):
 
 def prepare_targets(batch, replay: TerminalReplay, *, seed, critic_k=8, need_aux=True, fast_data=False,
                     aux_mode='legacy', aux_phase='ppg', spr_ema=None, replay_mix_frac=.05,
-                    gae_lambda_policy=LAMBDA_POLICY, gae_lambda_value=LAMBDA_VALUE):
+                    gae_lambda_policy=LAMBDA_POLICY, gae_lambda_value=LAMBDA_VALUE,
+                    gamma=GAMMA, short_gamma=SHORT_GAMMA, belief_targets=('opp_hand', 'opp_elx'),
+                    delta_hp_steps=20, delta_hp_scale=1500, spatial_near_steps=4, spatial_far_steps=8):
     private = need_aux and aux_mode not in ('spr_self','spr_both')
     r = host_rollout(batch,compact=fast_data,need_aux=private)
     u = r["packed"]
     c, t, e = r["done"].shape
     rows = batch.actions.size(2)
-    returns = compute_returns(r, lam_policy=gae_lambda_policy, lam_value=gae_lambda_value)
+    returns = compute_returns(r, lam_policy=gae_lambda_policy, lam_value=gae_lambda_value,
+                              gamma=gamma, short_gamma=short_gamma)
     valid = returns.valid
     wdl_valid = valid & r["done"]
     actor = dict(packed=batch.packed[:, :, :rows], oracle=batch.oracle, actions=batch.actions,
@@ -260,13 +278,23 @@ def prepare_targets(batch, replay: TerminalReplay, *, seed, critic_k=8, need_aux
                  adv=_learners(returns.adv, True, rows).astype(np.float32),
                  g=_learners(returns.g, True, rows).astype(np.float32))
     if private:
-        delayed = getattr(batch,'obs_belief',None) if aux_mode=='legacy' else None
-        actor.update(wdl=1 + _learners(returns.winner, True, rows), wdl_valid=_learners(wdl_valid,rows=rows),
-                     **auxiliary_labels(r, valid,rows=rows,legacy=aux_mode=='legacy' and delayed is None))
+        belief = aux_mode == 'legacy' and bool(belief_targets)
+        delayed = getattr(batch, 'obs_belief', None) if belief else None
+        labels = auxiliary_labels(r, valid, rows=rows, legacy=belief and delayed is None,
+                                  delta_hp_steps=delta_hp_steps, delta_hp_scale=delta_hp_scale,
+                                  spatial_near_steps=spatial_near_steps, spatial_far_steps=spatial_far_steps)
         if delayed is not None:
-            labels = delayed.numpy()
-            actor.update(opp_hand=_hand_target(labels[...,:4]),opp_elx=labels[...,4].astype(np.int32),
-                         belief_valid=_learners(valid,rows=rows) & labels[...,5].astype(bool))
+            obs = delayed.numpy()
+            labels['belief_valid'] = _learners(valid, rows=rows) & obs[..., 5].astype(bool)
+            if 'opp_hand' in belief_targets:
+                labels['opp_hand'] = _hand_target(obs[..., :4])
+            if 'opp_elx' in belief_targets:
+                labels['opp_elx'] = obs[..., 4].astype(np.int32)
+        for key in ('opp_hand', 'opp_elx'):
+            if key not in belief_targets:
+                labels.pop(key, None)
+        actor.update(wdl=1 + _learners(returns.winner, True, rows),
+                     wdl_valid=_learners(wdl_valid,rows=rows), **labels)
     if aux_mode != 'legacy' and (need_aux or aux_phase=='ppo'):
         from . import auxiliary
         actor.update(auxiliary.labels(batch,aux_mode))
@@ -284,7 +312,7 @@ def prepare_targets(batch, replay: TerminalReplay, *, seed, critic_k=8, need_aux
                   wdl=1+returns.winner, valid=valid, short_valid=valid.copy(),
                   wdl_valid=wdl_valid.copy(), is_replay=np.zeros_like(valid))
     inserted = replay.observe(r, returns, fetch if fast_data else pair)
-    patch = mix_replay(critic, replay, seed, critic_k, write_u=not fast_data, max_frac=replay_mix_frac)
+    patch = mix_replay(critic, replay, seed, critic_k, write_u=not fast_data, max_frac=replay_mix_frac, gamma=gamma)
     if fast_data and patch is not None:
         # On-policy data may alias the Actor ring. Never let replay mutate it.
         slots, draws, packets = patch
