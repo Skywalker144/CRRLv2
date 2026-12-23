@@ -13,7 +13,7 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     for name in ("run", "check-config"):
         sub = commands.add_parser(name)
-        sub.add_argument("--config", type=Path, default=Path("configs/baseline_v1_classic6"))
+        sub.add_argument("--config", type=Path, default=Path("configs/baseline"))
         if name == "run":
             sub.add_argument("--run-dir", type=Path)
             sub.add_argument("--updates", type=int)
@@ -79,7 +79,7 @@ def main():
             from .experiment import experiment_plan
             print(json.dumps(experiment_plan(path), indent=2))
             return
-        if command == 'check-config' and path.name == 'eval.cfg':
+        if command == 'check-config' and path.name == 'eval.cfg' and not (path.parent/'run.cfg').is_file():
             from .autoelo import load_evaluation
             print(json.dumps(load_evaluation(path), indent=2))
             return
