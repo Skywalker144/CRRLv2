@@ -45,7 +45,10 @@ def test_profiles_and_dry_run(folder):
     for pool in ('core80', 'mixed900'):
         base = load_profile(CONFIG/('baseline_v1_'+pool))
         assert base.exclude7 and base.pool == pool
-    scale = experiment_plan(CONFIG/'exp_apex_scale_xbow', folder/'plan')
+    scale_cfg = folder/'scale.cfg'
+    scale_cfg.write_text(f'[experiment]\nupdates=2\n[arms]\na={CONFIG}/smoke\n'
+                         f'b={CONFIG}/baseline\nc={CONFIG}/baseline_v1_xbow\n')
+    scale = experiment_plan(scale_cfg, folder/'plan')
     assert len(scale['groups']) == len(scale['arms']) == 3
     smoke = run_autoelo(folder/'plan', CONFIG/'exp_smoke', dry_run=True)
     assert smoke['settings']['pairs'] == 1 and not (folder/'plan').exists()
