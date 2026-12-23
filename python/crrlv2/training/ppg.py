@@ -22,7 +22,7 @@ def bce(z, y, weight):
     return weight*y*F.softplus(-z)+(1-y)*F.softplus(z)
 
 
-def ppg_loss(out, b, n, anchor, *, actor_value_distill=True, aux_mode='legacy'):
+def ppg_loss(out, b, n, anchor, *, actor_value_distill=True, aux_mode='legacy', legacy_belief_aux=True):
     opt, tile = legal_masks(b['packed'])
     valid = b['valid']
     free = valid & opt.any(-1)
@@ -43,7 +43,7 @@ def ppg_loss(out, b, n, anchor, *, actor_value_distill=True, aux_mode='legacy'):
         return mean(cross_entropy(logits, torch.where(mask, b[key], 0)), mask, n[index])
 
     wdl = categorical(val[..., 51:54], 'wdl', valid & b['wdl_valid'], WDL)
-    if aux_mode == 'legacy':
+    if aux_mode == 'legacy' and legacy_belief_aux:
         hand = mean(bce(bel[..., :256], torch.where(valid[..., None], b['opp_hand'], 0), 16.).mean(-1),
                     valid, n[VALID])
         elixir = categorical(bel[..., 256:272], 'opp_elx', valid, VALID)

@@ -10,10 +10,12 @@ from .rs_loop import PROFILE as RS_LOOP
 LOOP_DEPTHS = {LOOP:4, RS_LOOP:3}
 
 G_CHANNELS = 24
+GRU_PROFILE = 'rs_10m_gru'
+GRU_WIDTH = 384
 ECHO_WIDTH = 7  # slot, tile, public id, cost, form, even, submitted (WAIT included)
 # Keep the established full baseline last for callers selecting PROFILES[-1].
 FULL_PROFILES = (ANCI, *SMOOTH, *associative.PROFILES, RS_LOOP, 'rs_10m_full')
-PROFILES = ('apex_10m_echo', 'rs_10m_grid32', 'rs_10m_ema', *FULL_PROFILES)
+PROFILES = ('apex_10m_echo', 'rs_10m_grid32', 'rs_10m_ema', GRU_PROFILE, *FULL_PROFILES)
 
 
 @dataclass(frozen=True)
@@ -62,6 +64,8 @@ def state_schema(profile):
     grid = [32,18,G_CHANNELS] if profile in PROFILES[2:] else [0]
     schema = dict(h_inv=[256 if full else 0], h_l=[128 if full else 0], h_r=[128 if full else 0],
                 g_prev=grid, g_ema_fast=grid, g_ema_slow=grid, g_init=[], echo=[ECHO_WIDTH], orientation=[])
+    if profile == GRU_PROFILE:
+        schema['h_inv'] = [GRU_WIDTH]
     if profile in associative.PROFILES:
         schema['mem'] = list(associative.SHAPE)
     return schema

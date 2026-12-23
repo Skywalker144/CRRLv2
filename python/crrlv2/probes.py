@@ -301,11 +301,28 @@ def _top(scores,k):
     return pred
 
 
-def _average_precision(scores,truth):
+def _ap_rows(scores,truth):
     order = np.argsort(-scores,axis=1,kind='stable')
     hits = np.take_along_axis(truth,order,axis=1)
     precision = hits.cumsum(1)/np.arange(1,hits.shape[1]+1)
-    return float(((hits*precision).sum(1)/hits.sum(1).clip(1)).mean())
+    return (hits*precision).sum(1)/hits.sum(1).clip(1)
+
+
+def _average_precision(scores,truth):
+    return float(_ap_rows(scores,truth).mean())
+
+
+def _opening_ci(game, **metrics):
+    """Resample entire validation openings, keeping both players and all frames.
+
+    The ridge fit is fixed. Ratio of resampled sums reproduces frame weighting.
+    """
+    _, group = np.unique(game,return_inverse=True)
+    sizes = np.bincount(group)
+    draw = np.random.default_rng(642).integers(len(sizes),size=(2000,len(sizes)))
+    n = sizes[draw].sum(1)
+    return {key:np.quantile(np.bincount(group,weights=rows)[draw].sum(1)/n,[.025,.975]).tolist()
+            for key,rows in metrics.items()}
 
 
 def _calibration(pred,truth,elixir):
@@ -336,6 +353,9 @@ def _belief_report(records,seeds):
     result = dict(train_seeds=seeds[:split],validation_seeds=seeds[split:],
                   train_rows=int(train.sum()),validation_rows=int(val.sum()),
                   marginal=marginal,public_time=_calibration(public,truth,mana))
+    if len(seeds)>=24:
+        games = values['game'][val]
+        result['public_time']['ci95'] = _opening_ci(games,mae=abs(public[:,16].clip(0,10)-mana))
     for field in ('planner','hidden','mem'):
         if field not in values:
             continue
@@ -347,13 +367,17 @@ def _belief_report(records,seeds):
         unseen = actual & ~seen
         hands = hand[val]
         chosen = _top(p[:,124:248],4)
+        ap = _ap_rows(p[:,124:248],hands)
         scores = dict(recall_at_8=float((pred&actual).sum()/actual.sum()),
                       seen_count=int(seen.sum()),unseen_count=int(unseen.sum()),
                       recall_seen=_ratio(int((pred&seen).sum()),int(seen.sum())),
                       recall_unseen=_ratio(int((pred&unseen).sum()),int(unseen.sum())),
-                      hand_ap=_average_precision(p[:,124:248],hands),
+                      hand_ap=float(ap.mean()),
                       hand_f1=_ratio(2*int((chosen&hands).sum()),int(hands.sum()+chosen.sum())),
                       elixir=_calibration(p[:,248:],truth,mana))
+        if len(seeds)>=24:
+            scores['ci95'] = _opening_ci(games,recall_at_8=(pred&actual).sum(1)/8,
+                    hand_ap=ap,elixir_mae=abs(p[:,-1].clip(0,10)-mana))
         ret = {}
         for j,seconds in enumerate((10,20,30)):
             due = values['due'][val,j]

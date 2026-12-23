@@ -105,6 +105,8 @@ class TrainConfig:
     opt_entropy_floor: float = 0.
     opt_entropy_decay_start: int = 0
     opt_entropy_decay_end: int = 0
+    legacy_belief_aux: bool = True
+    eval_heuristic: bool = False
 
     @property
     def observation(self):
@@ -158,15 +160,20 @@ class TrainConfig:
             raise ValueError('Wave 3 heads require a recurrent A1 profile')
         if self.aux_mode == 'legacy' and self.aux_phase != 'ppg':
             raise ValueError('Legacy auxiliary heads belong to PPG')
-        if self.cuda_graphs and (self.profile not in PROFILES or self.compile):
-            raise ValueError('CUDA graph training requires an eager A1 research profile')
+        if type(self.legacy_belief_aux) is not bool or type(self.eval_heuristic) is not bool:
+            raise ValueError('Expected boolean belief and evaluation switches')
+        if not self.legacy_belief_aux and self.aux_mode != 'legacy':
+            raise ValueError('legacy_belief_aux only controls legacy PPG')
+        if self.cuda_graphs and self.compile:
+            raise ValueError('CUDA graph training requires an eager actor')
         if self.seq_len < 1:
             raise ValueError('Expected positive seq_len')
         if self.profile in PROFILES:
             if self.observation != A1:
                 raise ValueError('Research profiles require A1')
             if min(self.seq_len, self.ticks//2) > self.macro_ticks:
-                raise ValueError('A bank chunk cannot exceed the macro tick budget')
+                from .training.sequences import check_shards
+                check_shards(self.rollout(), self.macro_ticks, self.actor_micro)
             if self.seq_len < self.macro_ticks and self.macro_ticks % self.seq_len:
                 raise ValueError('seq_len must divide macro_ticks when smaller')
         if self.observation != Observation() and self.export_every:
@@ -175,7 +182,7 @@ class TrainConfig:
         from .models.apex_deploy import temperatures
         temperatures(self.eval_temperature)
         if (self.eval_every < 0 or self.eval_pairs < 1 or self.eval_seed < 0
-                or self.eval_seed+self.eval_pairs > 2**64 or not self.eval_opponent
+                or self.eval_seed+self.eval_pairs > 2**64 or not (self.eval_opponent or self.eval_heuristic)
                 or min(self.updates, self.max_hours) < 0 or not math.isfinite(self.max_hours)):
             raise ValueError('invalid evaluation or run budget')
         if self.pool not in POOLS or self.deck not in CLASSIC6:
@@ -212,13 +219,18 @@ class TrainConfig:
                              self.deck, self.exclude7, self.exclude8, oracle_mode=3 if self.use_oracle else 0,
                              command_delay_ticks=self.command_delay_ticks,
                              reaction_delay_ticks=self.reaction_delay_ticks, strict_human_obs=self.strict_human_obs,
-                             seq_len=min(self.seq_len,self.macro_ticks),value_micro=self.value_micro,
+                             seq_len=self.sequence_length,value_micro=self.value_micro,
                              prepack=self.prepack, frozen_graph_rows=self.frozen_graph_rows,
                              critic_ghost_horizon=self.critic_ghost_horizon,
                              self_play_frac=self.br_self_frac if self.br_mode else .5)
 
+    @property
+    def sequence_length(self):
+        # Preserve the original short-rollout tail handling.
+        return self.seq_len if self.ticks//2 > self.macro_ticks else min(self.seq_len,self.macro_ticks)
+
     def learner(self):
-        return dict(seed=self.seed, macro_ticks=self.macro_ticks, seq_len=min(self.seq_len,self.macro_ticks), total_frames=self.total_frames,
+        return dict(seed=self.seed, macro_ticks=self.macro_ticks, seq_len=self.sequence_length, total_frames=self.total_frames,
                     anci_lr_mult=self.anci_lr_mult, anci_diagnostics=self.anci_diagnostics,
                     think_loops_mode=self.think_loops_mode, think_loops_max=self.think_loops_max,
                     think_loops_eval=self.think_loops_eval,
@@ -234,6 +246,7 @@ class TrainConfig:
                     magnet=self.mode, alpha=self.alpha, decay=self.decay, compile=self.compile,
                     refresh_updates=self.refresh_updates,
                     aux_mode=self.aux_mode, aux_phase=self.aux_phase, actor_value_distill=self.actor_value_distill,
+                    legacy_belief_aux=self.legacy_belief_aux,
                     spr_ema_decay=self.spr_ema_decay, spr_weight=self.spr_weight,
                     pub_spatial_weight=self.pub_spatial_weight, pub_hp_weight=self.pub_hp_weight,
                     belief_v2_weight=self.belief_v2_weight,

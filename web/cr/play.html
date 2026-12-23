@@ -446,7 +446,9 @@ function applyState(data) {
     feedback(data.action_notice.message, 'warn', 2400);
   }
   const opponentStatus = data.sampled_policy ? ` · ${data.opponent} → ${data.sampled_policy}` : '';
-  $('connection').textContent = `${data.rules} · ${data.device?.toUpperCase() || data.opponent}${opponentStatus}`;
+  const view = data.strict_human_obs ? ' · Strict S0' : '';
+  const delay = data.reaction_delay_ticks ? ` + ${data.reaction_delay_ticks*50} ms` : '';
+  $('connection').textContent = `${data.rules} · ${data.device?.toUpperCase() || data.opponent}${opponentStatus} · D${data.command_delay_ticks || 20}${delay}${view}`;
   $('connection').removeAttribute('data-offline');
   offline = false;
   drawHand();

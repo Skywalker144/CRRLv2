@@ -194,9 +194,9 @@ def labels(batch,mode):
 
 
 def extra_counts(data,idx):
-    valid = data['valid'].index_select(1,idx)
     def take(key):
-        return data[key].index_select(1,idx)
+        return data[key][idx] if isinstance(idx,tuple) else data[key].index_select(1,idx)
+    valid = take('valid')
     counts = []
     if 'bv_cycle' in data:
         counts += [valid & take('bv_valid'),valid[...,None] & (take('bv_cycle')>=0),

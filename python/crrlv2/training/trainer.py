@@ -136,8 +136,11 @@ def _evaluate(folder, cfg, actor, update, opponent_sha):
             row = frozen_match(cfg, path, opponent_sha, update)
             row['policies'][0]['name'] = f'{cfg.eval_temperature}@{path.name}'
     cp.atomic(file, previous+cp.canonical(row)+b'\n')
-    print(json.dumps(dict(event='evaluated', **{k: row[k] for k in
-          ('update', 'seconds', 'opponent_sha256', 'wins', 'draws', 'losses', 'score')})), flush=True)
+    for result in (row, row.get('heuristic')):
+        if result is not None:
+            print(json.dumps(dict(event='evaluated', **{k: result[k] for k in
+                  ('update', 'anchor', 'seconds', 'opponent_sha256', 'wins', 'draws', 'losses', 'score')
+                  if k in result})), flush=True)
 
 
 def _optional(folder, update, stage, fn, *args):
@@ -197,7 +200,7 @@ def _league_schedule(league, cfg, frames):
 def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stopping,
            shared_init, publish_history):
     hashes = fingerprints(cfg)
-    if cfg.eval_every:
+    if cfg.eval_every and cfg.eval_opponent:
         opponent = Path(cfg.eval_opponent)
         hashes['eval_npz'] = cp.digest(opponent)
         hashes['eval_manifest'] = cp.digest(opponent.with_suffix('.json'))
@@ -311,7 +314,7 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
     if resume and learner.update_index:
         u = learner.update_index
         if cfg.eval_every and u % cfg.eval_every == 0:
-            _optional(folder, u, 'evaluation', _evaluate, folder, cfg, actor, u, hashes['eval_npz'])
+            _optional(folder, u, 'evaluation', _evaluate, folder, cfg, actor, u, hashes.get('eval_npz'))
         if cfg.auto_plot:
             _optional(folder, u, 'plot', _plot, folder)
     _league_schedule(league, cfg, learner.frames)
@@ -387,7 +390,7 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
                                   reserved=row['peak_reserved_gib'], league=row['league'],
                                   replay=len(replay), faults=targets['engine_faults']), allow_nan=False), flush=True)
             if evaluate:
-                _optional(folder, u, 'evaluation', _evaluate, folder, cfg, actor, u, hashes['eval_npz'])
+                _optional(folder, u, 'evaluation', _evaluate, folder, cfg, actor, u, hashes.get('eval_npz'))
             if cfg.auto_plot and (snapshot or evaluate or final or row['checkpoint']):
                 _optional(folder, u, 'plot', _plot, folder)
             if final or stopping or perf_counter() >= deadline:

@@ -1,4 +1,4 @@
-"""Bounded CUDA graph storage for the repeated, fixed-shape A1 microbatches.
+"""Bounded CUDA graph storage for repeated, fixed-shape actor microbatches.
 
 Only a forward or a single loss+backward is captured. No optimizer, RNG,
 transaction, schedule, environment state or per-update anchor lives in a graph.
@@ -16,6 +16,8 @@ _AUX = ('wdl', 'wdl_valid', 'opp_hand', 'opp_elx', 'delta_hp', 'delta_valid',
 
 
 def _inputs(batch, keys):
+    if 'state' not in batch:
+        return {k:batch[k] for k in keys if k not in ('reset_before','prev_actions')}
     inputs = {**{k:batch[k] for k in keys}, **vars(batch['state'])}
     if 'think_loops' in batch:
         inputs['think_loops'] = batch['think_loops']
@@ -25,7 +27,9 @@ def _inputs(batch, keys):
 def _arguments(slots):
     # Rebuild only the state tensors present in this profile's static slots.
     args = slots.copy()
-    args['state'] = State(**{k:args.pop(k) for k in State.__annotations__ if k in args})
+    # All recurrent states include echo. Frozen rollout graphs have no reset mask.
+    if 'echo' in slots:
+        args['state'] = State(**{k:args.pop(k) for k in State.__annotations__ if k in args})
     return args
 
 

@@ -18,10 +18,16 @@ bash scripts/run.sh web --port 8790
 conda run --no-capture-output -n pytorch python -m pytest -q -s
 ```
 
-构建脚本优先寻找 Conda GCC 15+，无参数时按编译器、选项与源码摘要复用双库。主库只导出 46 个原始符号，网页库多一个只读 `crsim_web_snapshot`。脚本使用的引擎表随源码保留。官方资源已在本机就位。全新检出时，按 [上游发布页](https://github.com/chen-006/CR-Kata-v2/releases/tag/v1.0.0) 准备以下忽略文件。
+构建脚本优先寻找 Conda GCC 15+，无参数时按编译器、选项与源码摘要复用双库。主库只导出 46 个原始符号，网页库仅多一个 `crsim_web_snapshot`，用于渲染、原生 Strict-S0 公包和开局时配置 D25。脚本使用的引擎表随源码保留。官方资源已在本机就位。全新检出时，按 [上游发布页](https://github.com/chen-006/CR-Kata-v2/releases/tag/v1.0.0) 准备以下忽略文件。
 
 - `data/official_weights/` 放入 `actor_u008100.npz`、同名 JSON 清单、`static_tab_v4.npy` 和 `card_desc_v4.npy`。清单取自固定上游提交的 `weights/`。
 - `data/reference/apex18m_torch.py` 为同一提交的 `runtime/apex18m_torch.py` 原件，仅用于 verify 和测试。先验证源码 SHA-256 再运行。正常推理、评测与网页均使用本地包。
+
+对弈服务默认使用官方 u8100。可重复传入 `--policy [名称=]文件.npz`，每个文件须有同名清单。服务器按所选策略设置指令与反应延迟，渲染数据和策略公包分开获取。换局时重置历史，延迟出牌被拒绝时保留原意图，不重采样。
+
+```bash
+bash scripts/run.sh web --port 0 --policy Official=data/official_weights/actor_u008100.npz --policy "GRU=$POLICY"
+```
 
 ## 模块与接口
 
@@ -139,6 +145,12 @@ bash scripts/run.sh plot data/example20
 - `[logging] auto_plot = true` 在评测、快照与存档后更新 `plots/training.png`、`health.png`，有评测时增加 `evaluation.png`。漏水率按引擎实际损失圣水的有效学习席占比统计。评测和绘图计时独立于训练吞吐。评测和绘图错误写入 `eval_errors.jsonl`，训练继续，失败的评测不计分。
 - 正式配置在 `[run]` 设 `export_every = 100`、`max_pure_actors = 24`、`export_milestone_every = 600`。保留最近 24 份及全部 600 轮里程碑的 NPZ 与配套 JSON。留存上限为 0 时全部保留。实验单独发布到 `policies/`，不受纯 Actor 留存规则影响。
 
+### 250 ms 基线与固定对手
+
+- `configs/exp_base1_kata_250ms_10m` 在 D20 下延迟一拍使用 Oracle、PhysGhost 和账本。`configs/exp_base2_human_gru_10m` 使用 Strict-S0、空间 EMA、动作回显和单个 384 维 GRU。两组均为 Classic6，300 轮，每 100 轮对每个固定对手测试 24 对开局。
+- `[learner] seq_len = 32` 或 `64` 时按席位划分长序列。在标准 128 拍采集、16 拍宏批下，每次更新仍有 8 个宏批，每批 12,288 帧。同局两个学习席与换边配对在同一宏批。微批须容纳整数条序列并整除宏批。`legacy_belief_aux = false` 只关闭 legacy PPG 的手牌与圣水两项。
+- `[evaluation] eval_heuristic = true` 启用固定反应式对手，输入只来自延迟严格公包和公开卡表。保留 `eval_opponent` 可同时对战历史策略，设为 `""` 则只对战脚本。开启时两场评测共用开局，均用 Arena 的物理席位计数采样器，原有单冻结对手配置沿用旧采样器。双对手时 `eval_metrics.jsonl` 每轮一行，主记录为冻结对手，`heuristic` 为脚本对手，`total_seconds` 含两场评测。`plots/evaluation.png` 分列两条胜率曲线。
+
 ### Wave 2 高速训练
 
 `configs/wave2_fast/rs_10m_full.cfg` 使用 Actor 和 Critic 各 256 帧的微批。
@@ -146,7 +158,7 @@ bash scripts/run.sh plot data/example20
 使用独立运行目录。恢复时沿用原配置，图和半局状态随 new-games 重新建立。
 
 - `[train] fast_data` 让当前 Critic 输入留在 GPU。主机只取计算标签和回放抽样所需的数据。回放补丁写入独立副本。
-- `[train] cuda_graphs` 在有状态 A1 Actor 上捕获固定形状的损失与反向、锚点及 KL 复查前向。它与 `compile` 互斥。各宏批的分母、调度系数、初始状态和标签在重放前更新，优化器与事务在图外执行。
+- `[train] cuda_graphs` 在 Apex 和有状态 A1 Actor 上捕获固定形状的损失与反向、锚点及 KL 复查前向。它与 `compile` 互斥。各宏批的分母、调度系数、初始状态和标签在重放前更新，优化器与事务在图外执行。
 - `[train] fast_embedding` 使用 PyTorch 的嵌入查表反向。它和微批大小都可能影响浮点累加顺序。做逐位复现时固定配置、硬件和软件版本。
 - `[rollout] prepack` 在另一个 Bank 推理期间准备 Strict 公包。`value_micro` 按行拆分单拍估值。`frozen_graph_rows` 限制冻结对手推理图的最大行数，首个符合条件的形状会被缓存，异形批走 eager。
 
@@ -183,7 +195,7 @@ conda run -n pytorch python scripts/run_probes.py "$POLICY" --work-dir data/tmp/
 `POLICY` 指向已发布的 A1 v3 或 v4 NPZ，旁边需有同名 JSON。输出 `probes.json` 与 `probes.md`。
 默认不运行额外胜率对照。设置 `--duel-every` 后，同一开局交换干预席位各打一局，可仅清零 `macro`、`micro` 或 `echo`。
 独立的单步反事实只干预本拍输入状态。Oracle 参考图按消费帧时间戳对齐，平坦图单列，绝不输入策略。
-Core80 线性探针按开局拆分训练和验证，两席成组，按训练集统计量标准化。已见分层只在离线计分时使用延迟的事件账本。
+Core80 线性探针按开局拆分训练和验证，两席成组，按训练集统计量标准化。开局数至少 24 时固定拟合结果，对验证开局整组重采样 2,000 次，报告 95% 区间。96 个开局分为 64 个训练开局和 32 个验证开局。已见分层只在离线计分时使用延迟的事件账本。
 手牌回归以离手时刻为起点，10、20、30 秒后判断是否在手。JSON 按基础卡 ID 细分。
 拒绝包含 97301 或 98301 的整个种子范围。小样本仅用于检查链路，请同时查看各项分母和干预适用性。
 

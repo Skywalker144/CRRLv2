@@ -178,9 +178,11 @@ def _macro(data, q, phase):
         keys = ('packed', 'actions', 'valid')
         if phase == 'ppg' and 'wdl_valid' in data:
             keys += ('wdl_valid', 'delta_valid', 'spatial_valid')
-    idx = torch.as_tensor(q, device=data['valid'].device)
-    b = {k:(data[k][...,:177] if k=='packed' and 'sequences' in data else data[k]).index_select(1,idx)
-         for k in keys}
+    idx = q.index if isinstance(q,sequences.SeatShard) else torch.as_tensor(q, device=data['valid'].device)
+    b = {}
+    for key in keys:
+        x = data[key][...,:177] if key=='packed' and 'sequences' in data else data[key]
+        b[key] = x[idx] if isinstance(idx,tuple) else x.index_select(1,idx)
     return ppo.critic_counts(b) if phase == 'critic' else ppo.actor_counts(b, phase == 'ppg' and 'wdl_valid' in b)
 
 
@@ -208,7 +210,7 @@ class Learner:
                  critic_micro=512, magnet='none', alpha=.01, decay=.99, compile=False,
                  cuda_graphs=False, fast_embedding=False, refresh_updates=50,
                  think_loops_mode='fixed', think_loops_max=None, think_loops_eval=None,
-                 aux_mode='legacy', aux_phase='ppg', actor_value_distill=True,
+                 aux_mode='legacy', aux_phase='ppg', actor_value_distill=True, legacy_belief_aux=True,
                  spr_ema_decay=.99, spr_weight=.25, pub_spatial_weight=.20,
                  pub_hp_weight=.10, belief_v2_weight=1.,
                  seq_len=16, warmup_updates=150, schedule_frames=0, prior_decay_start=60_000_000,
@@ -220,6 +222,7 @@ class Learner:
                                      tile_decay_start=tile_decay_start, tile_decay_end=tile_decay_end,
                                      use_action_prior=use_action_prior)
         self.aux_mode, self.aux_phase = aux_mode, aux_phase
+        self.legacy_belief_aux = legacy_belief_aux
         self.aux_weights = dict(spr_weight=spr_weight, pub_spatial_weight=pub_spatial_weight,
                                 pub_hp_weight=pub_hp_weight, belief_v2_weight=belief_v2_weight)
         self.spr_decay, self.spr_ema = spr_ema_decay, None
@@ -241,14 +244,14 @@ class Learner:
             self.thinking = seed,think_loops_mode,think_loops_max
             actor.think_loops_max = think_loops_max
             actor.think_loops_eval = think_loops_eval
-        self.seq_len = min(seq_len,macro_ticks)
+        self.seq_len = seq_len
         self.compile = compile
         actor.fast_embedding = critic.fast_embedding = fast_embedding
         self.graphs = None
         if cuda_graphs:
             from .graphs import ActorGraphs
-            if compile or not getattr(actor, 'stateful', False) or not next(actor.parameters()).is_cuda:
-                raise ValueError('CUDA graphs require an eager stateful CUDA Actor')
+            if compile or not next(actor.parameters()).is_cuda:
+                raise ValueError('CUDA graphs require an eager CUDA actor')
             self.graphs = ActorGraphs(actor)
         # Keep parameter ownership, snapshot copies, RNG and optimizer transactions eager.
         self.train_actor = torch.compile(actor, dynamic=False, fullgraph=True) if compile else actor
@@ -399,6 +402,7 @@ class Learner:
                 tensors.extend((b['old_logp'], b['adv']))
             else:
                 loss, terms = ppg.ppg_loss(out, b, n, anchor, aux_mode=self.aux_mode,
+                                           legacy_belief_aux=self.legacy_belief_aux,
                                            actor_value_distill=self.loss_options['actor_value_distill'])
                 tensors.extend((out.aux_belief, out.aux_spatial, *anchor))
             if self.aux_mode != 'legacy' and self.aux_phase == phase:
@@ -419,7 +423,7 @@ class Learner:
             from . import auxiliary
             if self.spr_ema is not None and 'wm_z' not in data:
                 auxiliary.teacher_targets(self.spr_ema,data)
-            idx = torch.as_tensor(q,device=n.device)
+            idx = q.index if isinstance(q,sequences.SeatShard) else torch.as_tensor(q,device=n.device)
             n = torch.cat((n,auxiliary.extra_counts(data,idx)))
         opt.model.zero_grad(set_to_none=True)
         if not bool(n[ppo.VALID if phase == "ppg" else 0]):
@@ -616,7 +620,7 @@ class Learner:
         if 'sequences' in actor:
             if min(t//2,actor['sequences'].length) != min(t//2,self.seq_len):
                 raise ValueError('Collector and learner sequence lengths differ')
-            groups = sequences.groups(t,self.K,self.seq_len,rng)
+            groups = sequences.groups(t,self.K,actor['sequences'].length,rng,actor['sequences'])
             probe = self._score(policy_data, groups[0])
         else:
             groups = [rng.permutation(g) for g in rng.permutation(np.arange(t).reshape(-1, self.K))]

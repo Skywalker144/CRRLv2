@@ -20,8 +20,12 @@ import torch
 from crrlv2.env.coordinates import tile_and_world, ui_mask
 from crrlv2.env.decks import CLASSIC6, LABELS, fixed
 from crrlv2.env.engine import Battle, Engine, public
-from crrlv2.env.schema import WEIGHTS
-from crrlv2.models.apex_deploy import Apex18MActor, PRESETS, init_seat_rng
+from crrlv2.env.schema import ACTOR, STRIDE_U32, WEIGHTS
+from crrlv2.env.reaction import Reaction, legal_intents
+from crrlv2.models import registry
+from crrlv2.models.apex_deploy import PRESETS, init_seat_rng, sample_logits
+from crrlv2.models.primitives import COMPENSATED
+from crrlv2.publication import observation_from_manifest, policy, split_depth
 
 HTML = Path(__file__).with_name('play.html')
 PROFILES = ('Apex-18M u=8100',)
@@ -58,6 +62,12 @@ class View:
         if rc < 0:
             raise RuntimeError(f'snapshot rc={rc} {battle.lib.crsim_v2_last_error()!r}')
         return json.loads(self.buf.value)
+
+    def strict(self, battle, seat):
+        words = np.empty(STRIDE_U32,np.uint32)
+        if self.fn(battle.ptr,seat,2,words.ctypes.data,words.nbytes) != words.nbytes:
+            raise RuntimeError('Strict public observation failed')
+        return words
 
     def setup(self, battle):
         desc = np.load(WEIGHTS / 'card_desc_v4.npy', allow_pickle=False)
@@ -120,24 +130,25 @@ class View:
 
 class Match:
     def __init__(self, engine, actor):
-        self.engine, self.actor = engine, actor
+        self.engine = engine
+        self.actors = actor if isinstance(actor,dict) else {PROFILES[0]:actor}
         self.view = View(engine)
         self.cards = sorted(engine.schema.card_names[1:125])
         self.battle = None
         self.revision = 0
-        self.opponent = next(iter(PROFILES))
+        self.opponent = next(iter(self.actors))
         self.seat, self.sampling, self.speed = 0, 'standard', 1.
         self.new_game(dict(human_deck='xbow', opponent_deck='xbow', paused=True))
 
     def options(self):
-        return dict(game_id=self.id, opponents=list(PROFILES), classic_opponents=list(PROFILES))
+        return dict(game_id=self.id, opponents=list(self.actors), classic_opponents=list(self.actors))
 
     def new_game(self, p):
         opponent, seat = p.get('opponent', self.opponent), p.get('human_seat', self.seat)
         seed, sampling = p.get('seed', secrets.randbits(31)), p.get('sampling', self.sampling)
         speed, paused = p.get('speed', self.speed), p.get('paused', False)
         choices = [p.get(k,'random') for k in ('human_deck','opponent_deck')]
-        require(isinstance(opponent,str) and opponent in PROFILES, '未知对手')
+        require(isinstance(opponent,str) and opponent in self.actors, '未知对手')
         require(type(seat) is int and seat in (0,1), '席位无效')
         require(type(seed) is int and 0 <= seed < 2**31, '种子无效')
         require(isinstance(sampling,str) and sampling in PRESETS, '未知采样模式')
@@ -159,9 +170,14 @@ class Match:
                 decks.append(fixed(key))
                 keys.append(key)
                 selected.append(choice)
+        actor = self.actors[opponent]
+        obs = observation_from_manifest(actor.manifest)
+        memory = registry.initial_state(getattr(actor,'model',None),1)
         battle = Battle(self.engine)
         try:
             battle.init_paired_deck(pair_seed=seed, blue_deck=decks[seat], red_deck=decks[1-seat])
+            if obs.command_delay_ticks == 25 and self.view.fn(battle.ptr,0,25,self.view.buf,len(self.view.buf)):
+                raise RuntimeError('Failed to initialize D25')
             if not self.view.meta:
                 self.view.setup(battle)
             frame = self.view.frame(battle, seat)
@@ -171,6 +187,9 @@ class Match:
         if self.battle:
             self.battle.close()
         self.battle, self.id, self.seed = battle, uuid4().hex, seed
+        self.actor, self.obs, self.memory = actor, obs, memory
+        self.delay = Reaction() if obs.reaction_delay_ticks else None
+        self.stale = 0
         self.seat, self.ai, self.sampling, self.opponent = seat, 1-seat, sampling, opponent
         self.speed, self.paused = float(speed), paused
         self.rng = init_seat_rng(seed, self.ai)
@@ -178,7 +197,9 @@ class Match:
         self.queue, self.trace = [], []
         self.notice, self.step_ms, self.inference_ms = None, None, None
         self.accepted = [0,0]
-        self.header = dict(game_id=self.id, seed=seed, human_seat=seat, opponent=opponent, update=8100,
+        self.header = dict(game_id=self.id, seed=seed, human_seat=seat, opponent=opponent,
+            update=actor.manifest['update'], command_delay_ticks=obs.command_delay_ticks,
+            reaction_delay_ticks=obs.reaction_delay_ticks, strict_human_obs=obs.strict_human_obs,
             sampled_policy=None, device='cuda', rules='17.456.261210', sampling=sampling,
             deck_title=' vs '.join(LABELS.get(k, '自选卡组') for k in keys), human_deck=keys[0], opponent_deck=keys[1])
         self.extra = dict(self.options(), card_meta=self.view.meta, deck_labels=dict(LABELS, custom='自选八张'),
@@ -206,7 +227,8 @@ class Match:
             data.update(self.extra)
         if perspective:
             data['ai'] = dict(seat=self.ai, win_probability=None, win_history=[],
-                estimated_human_elixir=self.estimate, inference_ms=self.inference_ms, plays=self.plays)
+                estimated_human_elixir=self.estimate, inference_ms=self.inference_ms, plays=self.plays,
+                stale_rejected=self.stale)
         return data
 
     def record(self):
@@ -238,14 +260,37 @@ class Match:
         return dict(accepted=True, game_id=self.id, decision_tick=self.frame['tick'],
                     action=1+576*i+18*y+x, slot=i, col=x, row=y, state=self.state(p.get('game_id')))
 
+    @torch.inference_mode()
+    def _intent(self):
+        # One pre-submit sample per physical decision, including forced WAIT.
+        if self.obs.strict_human_obs:
+            w, o = self.view.strict(self.battle,self.ai), None
+        else:
+            w, o = public(self.battle,self.ai,60 if self.obs.use_phys_ghost else 0)
+        words = w[None]
+        oracle = o[None] if self.obs.use_oracle else None
+        if self.delay:
+            frame = self.delay.push(words,oracle)
+            words,oracle = frame.packed,frame.oracle
+        then = time.perf_counter()
+        if self.memory is not None:
+            u = torch.from_numpy(words.view(np.int32)).to(self.actor.device)
+            out, state = registry.step(self.actor.model,u,None,self.memory,auxiliary=False)
+            logits,tiles = out.act.cpu().numpy(),out.tile.cpu().numpy()
+        else:
+            logits,tiles = self.actor.forward_batch(words,oracle)
+        s,t,self.rng = sample_logits(words[0],logits[0],tiles[0],PRESETS[self.sampling],self.rng)
+        if s and not legal_intents(words,np.array([s]),np.array([t]))[0]:
+            raise RuntimeError('Policy intent outside consumed mask')
+        if self.memory is not None:
+            self.memory = registry.record_action(state,u,u.new_tensor([[s,t]]))
+        self.inference_ms = round(1000*(time.perf_counter()-then),3)
+        return s,t
+
     def step(self):
         start = time.perf_counter()
-        w, o = public(self.battle, self.ai, 60)
-        then = time.perf_counter()
-        s, t, self.rng = self.actor.sample_action(w, o, temps=PRESETS[self.sampling], rng_state=self.rng)
-        self.inference_ms = round(1000*(time.perf_counter()-then),3)
         moves = [(0,0), (0,0)]
-        moves[self.ai] = (s,t)
+        moves[self.ai] = self._intent()
         while self.queue:
             q = self.queue.pop(0)
             if 'ability' in q:
@@ -261,6 +306,9 @@ class Match:
         for seat,(slot,tile) in enumerate(moves):
             ok, reason = self.battle.submit_action(seat,slot,tile)
             if not ok:
+                if seat == self.ai and self.delay and slot:
+                    self.stale += 1
+                    continue
                 raise RuntimeError(f'rejected action seat={seat} slot={slot} tile={tile} reason={reason}')
             self.accepted[seat] += int(slot!=0)
         self.battle.step(5)
@@ -473,16 +521,24 @@ class Handler(BaseHTTPRequestHandler):
     do_POST = do_GET
 
 
-def serve(port=8790):
+def serve(port=8790, policies=None):
     if port == 8788 or not 0 <= port <= 65535:
         raise ValueError('Choose a free port other than 8788')
-    actor = Apex18MActor(device='cuda', compensated_bf16=True)
-    if not actor.bf16 or not actor.low:
-        raise RuntimeError('CUDA compensated BF16 required')
+    actors = {}
+    for spec in policies or [str(ACTOR)]:
+        source,depth = split_depth(spec)
+        name,sep,path = source.partition('=')
+        if not sep:
+            path = source
+            name = PROFILES[0] if Path(path).resolve() == ACTOR else Path(path).stem
+            if depth is not None:
+                name += f' #L={depth}'
+        if not name.strip() or name in actors:
+            raise ValueError('Expected a unique, nonempty policy name')
+        actors[name] = policy(path,'cuda',mode=COMPENSATED,think_loops=depth)
     with Engine(web=True) as engine:
-        game = Match(engine, actor)
+        game = Match(engine, actors)
         try:
-            actor.sample_action(*public(game.battle, game.ai), rng_state=game.rng)
             with ArenaServer(('127.0.0.1', port), game) as server:
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()

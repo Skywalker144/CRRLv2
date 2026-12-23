@@ -169,7 +169,7 @@ def _locked_progress(folder, arm, initial):
     hashes = dict(fingerprints(cfg), publish_history=True)
     if initial:
         hashes['shared_init'] = initial['key']
-    if cfg.eval_every:
+    if cfg.eval_every and cfg.eval_opponent:
         path = Path(cfg.eval_opponent)
         hashes.update(eval_npz=cp.digest(path), eval_manifest=cp.digest(path.with_suffix('.json')))
     doc = validate_identity(folder/'config.json',cfg,hashes)

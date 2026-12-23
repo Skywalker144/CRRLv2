@@ -20,6 +20,9 @@ from .training.rng import RNG_VERSION
 def effective_config(cfg, saved=None):
     # Preserve the exact historical wire dictionary and run_id across resume.
     current = asdict(cfg)
+    for key, default in [('legacy_belief_aux',True), ('eval_heuristic',False)]:
+        if current[key] == default and (saved is None or key not in saved):
+            del current[key]
     # Rebuilding an unchanged pre-schedule recipe must also reproduce the original
     # run_id when there is no saved manifest to compare against yet.
     if saved is None and not (cfg.opt_entropy_floor or cfg.opt_entropy_decay_start or cfg.opt_entropy_decay_end):

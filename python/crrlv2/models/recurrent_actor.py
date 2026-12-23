@@ -13,7 +13,7 @@ from ._parameters import ApexConfig, _actor_parameters
 from .apex import ApexActor
 from .apex_deploy import _pair
 from .primitives import BF16, COMPENSATED, attention, expand, precision, project, rms
-from .recurrent_state import (FULL_PROFILES, LOOP_DEPTHS, G_CHANNELS, PROFILES, action_echo, choose, record_action,
+from .recurrent_state import (FULL_PROFILES, GRU_PROFILE, GRU_WIDTH, LOOP_DEPTHS, G_CHANNELS, PROFILES, action_echo, choose, record_action,
                               reset_rows, zero_state)
 from .recurrent_symmetry import canonical_history, orient_state, restore_history
 from .registry import A1, reshape_output
@@ -54,6 +54,9 @@ def research_shapes(name):
         p[prefix+'down/pair'] = (2*c,c//2)
     if name in PROFILES[2:]:
         p['grid32/motion/pair'] = (3*g,c//2)
+    if name == GRU_PROFILE:
+        p.update({'gru/inv/x':(3*d,3*GRU_WIDTH), 'gru/inv/h':(GRU_WIDTH,3*GRU_WIDTH),
+                  'gru/inv/bias':(3*GRU_WIDTH,), 'gru/planner':(GRU_WIDTH,d)})
     if name in FULL_PROFILES:
         for key, inp, hidden in [('inv',2*d+c+256,256),('side',c+256,128)]:
             p['gru/'+key+'/x'] = (inp,3*hidden)
@@ -85,9 +88,32 @@ def _cpu_projection(b, x, w, mode, *, compensate=False):
 
 
 def _update(x, prev, p, prefix, mm):
-    a, b, n = (mm(x, p[prefix+'x']) + p[prefix+'bias']).chunk(3,-1)
+    return _cell(mm(x, p[prefix+'x']) + p[prefix+'bias'], prev, p, prefix, mm)
+
+
+def _cell(projected, prev, p, prefix, mm):
+    a, b, n = projected.chunk(3,-1)
     r, z, h = mm(prev, p[prefix+'h']).chunk(3,-1)
     return torch.lerp((n + (a+r).sigmoid()*h).tanh(), prev, (b+z).sigmoid())
+
+
+def _enemy_context(dec, ent, dyn, ev):
+    # Post-motion entities start at token 40. Exclude the six tower slots.
+    enemy = ev[:,6:] & (dyn[:,46:,0] == 0)
+    masks = torch.stack((enemy,enemy & (dyn[:,46:,16] > 0)),1)
+    pooled = (ent[:,None,6:] * masks[...,None]).sum(2)
+    pooled = pooled * masks.sum(2,keepdim=True).float().clamp_min(1).rsqrt()
+    return torch.cat((rms(dec[:,0]), pooled.flatten(1)),1)
+
+
+def _invariant_gru(context, reset, hidden, p, mm):
+    # Project all inputs in one GEMM. Only the recurrent product is serial.
+    x = mm(context,p['gru/inv/x']) + p['gru/inv/bias']
+    history = []
+    for t, step in enumerate(x.unflatten(0,reset.shape).unbind(1)):
+        hidden = _cell(step,hidden.masked_fill(reset[:,t,None],0),p,'gru/inv/',mm)
+        history.append(hidden)
+    return mm(torch.stack(history,1).flatten(0,1),p['gru/planner']), hidden
 
 
 def _summary(left, right):
@@ -134,7 +160,8 @@ class RecurrentActor(ApexActor):
             self.think_loops_max = self.think_loops_eval = LOOP_DEPTHS[name]
         self.native = name != PROFILES[0]
         self.motion = name in PROFILES[2:]
-        self.memory = name in FULL_PROFILES
+        self.invariant_gru = name == GRU_PROFILE
+        self.memory = self.invariant_gru or name in FULL_PROFILES
         self.associative = name in associative_memory.PROFILES
         rng = np.random.Generator(np.random.PCG64(seed).jumped())
         weights = {}
@@ -225,7 +252,10 @@ class RecurrentActor(ApexActor):
         ent = ent+lin(read,'grid32/read')
         gate,up = lin(rms(ent),'grid32/ent_up').chunk(2,-1)
         ent = rms(ent+.5*lin(F.silu(gate)*up,'grid32/ent_down'))*ev[...,None]
-        if self.memory:
+        if self.invariant_gru:
+            plan,updates['h_inv'] = _invariant_gru(_enemy_context(dec,ent,dyn,ev),reset,state.h_inv,p,mm)
+            dec = (dec+plan[:,None])*dv[...,None]
+        elif self.memory:
             # The two horizontal halves are described in lane-local coordinates.
             lane_l, lane_r = grid.view(len(x),32,2,9,WIDTH).mean((1,3)).unbind(1)
             lanes = torch.stack((lane_l,lane_r.roll(WIDTH//2,-1)),1)
@@ -325,7 +355,7 @@ class RecurrentActor(ApexActor):
             raise ValueError('think_loops requires a loop profile')
         # Top-K is discontinuous at the cutoff. A mirrored tie must be broken
         # in the same history frame, including during training and deployment.
-        exact_z2 = exact_z2 or self.associative or self.loop_planner or self.cfg.name in anci.PROFILES
+        exact_z2 = exact_z2 or self.invariant_gru or self.associative or self.loop_planner or self.cfg.name in anci.PROFILES
         b,k = packed.shape[:2]
         if packed.shape != (b,k,3712) or k == 0 or oracle.numel():
             raise ValueError('Expected A1 [B,K,3712] and empty Oracle')
@@ -362,7 +392,7 @@ class RecurrentActor(ApexActor):
             if p is None:
                 p = ({key:self.expand_weight(key,w) for key,w in self.p.items()}
                      if self.native else self.p)
-            cpu_sequence = (self.associative or self.history_head) and k > 1 and u.device.type == 'cpu'
+            cpu_sequence = (self.invariant_gru or self.associative or self.history_head) and k > 1 and u.device.type == 'cpu'
             projection = partial(_cpu_projection,b) if cpu_sequence else project
             delta = self._echo(aligned.flatten(0,1),p,mode,projection)
             o = oracle.flatten(0,1)
@@ -372,7 +402,7 @@ class RecurrentActor(ApexActor):
             else:
                 out = self._policy(u,o,mode,aux,return_features,delta)
         if exact_z2:
-            out = restore_history(out,u,history,physical_board=self.associative or self.loop_planner)
+            out = restore_history(out,u,history,physical_board=self.invariant_gru or self.associative or self.loop_planner)
             if residual_stats is not None:
                 for trace in residual_stats.get('exits',{}).values():
                     restore_history(trace['output'],u,history)

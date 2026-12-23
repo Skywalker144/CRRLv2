@@ -1,4 +1,4 @@
-// CRRLv2 read-only snapshot extension. Appended to sim_capi_v2.cpp for the web target.
+// CRRLv2 web extension. Appended to sim_capi_v2.cpp for the web target.
 // Separate build of the official ABI. Keep opaque handle access in the same
 // translation unit, with its API mutex. Never serialize BattleState directly.
 #include <sstream>
@@ -6,6 +6,23 @@
 
 namespace {
 using namespace crsim;
+
+// Binary policy input, completely separate from the renderer and its history.
+int web_strict(const CrSimV2Battle& b, int s, char* dst, int cap) {
+    alignas(64) uint32_t words[core_v4];
+    if (size_t(cap) < sizeof words) return -3;
+    auto& row = b.have_terminal ? *b.terminal : b.row;
+    BoardV4 board(*b.engine, row.state);
+    const int n = b.engine->collect_mask_entities_readonly(row.state, board.masks, MAX_ENTITIES, s);
+    SeatV4 v{*b.tables, *b.engine, row, *b.ghost_scratch[1], s, board.tw, board.masks,
+             n, compute_deploy_topo_hash(board.masks,n), nullptr, nullptr, false, false, false, 0, 1, words};
+    v.strict = true;
+    RowStatsV4 stats;
+    write_seat_v4(v, *b.ghost_scratch[0], b.trace.get(), nullptr, stats, false, nullptr);
+    if (stats.fault) return -5;
+    std::memcpy(dst, words, sizeof words);
+    return int(sizeof words);
+}
 
 void web_meta(std::ostream& out, const CrSimV2Tables& ct) {
     const auto& t = ct.tables;
@@ -120,6 +137,14 @@ extern "C" CRSIM_V2_API int crsim_web_snapshot(const CrSimV2Battle* b, int seat,
     try {
         std::lock_guard<std::mutex> guard(b->api_mutex);
         if(!b->has_decks) return -2;
+        if(metadata==2) return web_strict(*b,seat,dst,cap);
+        // Only the server's new-game initializer can request the legacy D25
+        // contract. No timing change on a live battle or any read operation.
+        if(metadata==25) {
+            if(b->state.tick || b->have_terminal || b->state.commands.count) return -6;
+            b->row.state.command_delay_ticks = 25;
+            return 0;
+        }
         std::ostringstream os;
         if(metadata) web_meta(os,*b->tables);
         else web_board(os,*b,seat);

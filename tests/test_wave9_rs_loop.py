@@ -170,7 +170,8 @@ def test_recipe_identity_and_validation():
     for name in ('exp_s2_anci_spr_vd_rnad_10m','exp_s3_anci_v2_champ_10m','exp_w8_anci_loop_5090_10m'):
         old = load_profile(ROOT/'configs'/name)
         wire = asdict(old)
-        for k in ('opt_entropy_floor','opt_entropy_decay_start','opt_entropy_decay_end'):
+        for k in ('opt_entropy_floor','opt_entropy_decay_start','opt_entropy_decay_end',
+                  'legacy_belief_aux','eval_heuristic'):
             del wire[k]
         assert effective_config(old)==effective_config(old,wire)==identity(old,{},None,[])['config']==wire
         manifest = ROOT/'data'/name/'config.json'

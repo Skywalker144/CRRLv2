@@ -1,4 +1,6 @@
 """Truncated BPTT on bank-local timelines, with ordinary flattened PPO denominators."""
+from dataclasses import dataclass
+
 import numpy as np
 import torch
 
@@ -8,6 +10,7 @@ from ..models.recurrent_state import ECHO_WIDTH, gather_rows
 class SequenceRollout:
     def __init__(self, cfg, device, *, think_loops=None):
         self.length = cfg.seq_len
+        self.envs = getattr(cfg,'envs_per_chip',None)
         self.think_loops = think_loops
         if think_loops is not None:
             self.depth = torch.tensor(think_loops,device=device,dtype=torch.int32)
@@ -24,8 +27,50 @@ class SequenceRollout:
         self.prev_actions[:,t].copy_(state.echo.view(4,-1,ECHO_WIDTH))
 
 
-def groups(ticks, macro, seq_len, rng):
+def check_shards(cfg, macro, micro):
+    length = cfg.seq_len
+    if macro < 1 or length % macro or (cfg.ticks//2) % length:
+        raise ValueError('Long seq_len must be a macro multiple dividing a bank rollout')
+    shards = length//macro
+    if any(count % (2*shards) for count in (cfg.self_play, cfg.envs_per_chip-cfg.self_play)):
+        raise ValueError('Seat shards require equal numbers of opening pairs per chip and role')
+    if micro <= 0 or micro % length or (4*cfg.learners*macro) % micro:
+        raise ValueError('actor_micro must contain whole sequences and divide the macro')
+
+
+@dataclass(frozen=True)
+class SeatShard:
+    first: int
+    seats: torch.Tensor
+    index: tuple
+
+
+def _shards(ticks, macro, length, rng, tape):
+    # Chip rows are [self first, frozen matchup, self second]. Interleave
+    # adjacent pairs within each stratum and mirror the self row selection.
+    chips,_,rows = tape.reset_before.shape
+    envs = tape.envs
+    parts = length//macro
+    pairs = np.arange(envs).reshape(-1,2)
+    result = []
+    for part in range(parts):
+        first = pairs[part::parts].reshape(-1)
+        local = np.r_[first, envs+first[first<rows-envs]]
+        seats = (np.arange(chips)[:,None]*rows+local).ravel()
+        seats = torch.as_tensor(seats,device=tape.reset_before.device)
+        chip, row = seats[:,None]//rows, seats[:,None]%rows
+        for bank in range(2):
+            for t in range(bank,ticks,2*length):
+                time = torch.arange(t,t+2*length,2,device=seats.device)
+                result.append(SeatShard(t,seats,(chip,time,row)))
+    rng.shuffle(result)
+    return result
+
+
+def groups(ticks, macro, seq_len, rng, tape=None):
     """Shuffle intact chunks. Pair any two short bank tails before shuffling macros."""
+    if seq_len > macro and tape is not None:
+        return _shards(ticks,macro,seq_len,rng,tape)
     if ticks%2 or ticks%macro or macro%seq_len:
         raise ValueError('Sequence length must divide the macro and macro must divide rollout')
     full, tail = [], []
@@ -38,11 +83,29 @@ def groups(ticks, macro, seq_len, rng):
     return list(rng.permutation(ordered))
 
 
+def _batch(data, index, initial, rows):
+    sequences = data['sequences']
+    b = {key:v[index].flatten(0,1) for key,v in data.items() if key != 'sequences'}
+    b['state'] = gather_rows(initial,rows)
+    b['prev_actions'] = sequences.prev_actions[index]
+    b['reset_before'] = sequences.reset_before[index]
+    if getattr(sequences,'think_loops',None) is not None:
+        b['think_loops'] = sequences.depth
+    return b
+
+
 def microbatches(data, ticks, size):
     """All tensors except initial state and history are flat, in [seat, time] order."""
     sequences = data['sequences']
     chips,total,rows = data['valid'].shape
     device = data['valid'].device
+    if isinstance(ticks,SeatShard):
+        chip,time,row = ticks.index
+        width = size//sequences.length
+        for i in range(0,len(ticks.seats),width):
+            s = slice(i,i+width)
+            yield _batch(data,(chip[s],time,row[s]),sequences.starts[ticks.first],ticks.seats[s])
+        return
     offset = 0
     while offset < len(ticks):
         first = int(ticks[offset])
@@ -58,13 +121,7 @@ def microbatches(data, ticks, size):
             stop = min(chips*rows,i+width)
             ix = torch.arange(i,stop,device=device)[:,None]
             index = (ix//rows,times,ix%rows)
-            b = {key:v[index].flatten(0,1) for key,v in data.items() if key != 'sequences'}
-            b['state'] = gather_rows(initial,slice(i,stop))
-            b['prev_actions'] = sequences.prev_actions[index]
-            b['reset_before'] = sequences.reset_before[index]
-            if getattr(sequences,'think_loops',None) is not None:
-                b['think_loops'] = sequences.depth
-            yield b
+            yield _batch(data,index,initial,slice(i,stop))
 
 
 def forward(model, b, auxiliary, **opts):

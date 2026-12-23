@@ -9,7 +9,7 @@ from .config import TrainConfig
 SECTIONS = {
     'run': 'profile seed checkpoint_every export_every max_pure_actors export_milestone_every updates max_hours',
     'train': 'compile fast_data cuda_graphs fast_embedding',
-    'evaluation': 'eval_every eval_pairs eval_opponent eval_temperature eval_seed',
+    'evaluation': 'eval_every eval_pairs eval_opponent eval_temperature eval_seed eval_heuristic',
     'logging': 'auto_plot',
     'rollout': ('envs_per_chip ticks workers pool deck exclude7 exclude8 command_delay_ticks '
                 'use_oracle use_phys_ghost use_observer_ledger reaction_delay_ticks strict_human_obs '
@@ -17,7 +17,7 @@ SECTIONS = {
     'learner': ('macro_ticks seq_len actor_micro critic_micro critic_epochs ppg_every total_frames lr_scale anci_lr_mult anci_diagnostics '
                 'replay_mix_frac gae_lambda_policy gae_lambda_value think_loops_mode think_loops_max think_loops_eval '
                 'warmup_updates schedule_frames prior_decay_start prior_decay_end tile_decay_start '
-                'aux_mode aux_phase actor_value_distill spr_ema_decay spr_weight '
+                'aux_mode aux_phase actor_value_distill legacy_belief_aux spr_ema_decay spr_weight '
                 'pub_spatial_weight pub_hp_weight belief_v2_weight '
                 'tile_decay_end use_action_prior leak_weight gate_entropy_beta opt_entropy_beta '
                 'opt_entropy_floor opt_entropy_decay_start opt_entropy_decay_end'),
@@ -33,6 +33,8 @@ def load_profile(path):
     types.update(think_loops_max=int,think_loops_eval=int)
     schema = {s: {k: types[k] for k in keys.split()} for s, keys in SECTIONS.items()}
     _, sections, _ = read_sections(path, 'run.cfg', schema)
+    if sections['evaluation'].get('eval_opponent') in ('""', "''"):
+        sections['evaluation']['eval_opponent'] = ''
     for key in ('aux_mode','aux_phase','think_loops_mode'):
         if key in sections['learner']:
             value, = shlex.split(sections['learner'][key])

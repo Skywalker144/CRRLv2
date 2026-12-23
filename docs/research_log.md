@@ -716,3 +716,22 @@ Codex 对全部 2,700 轮日志、缓存对局与 u900 断点进行了只读审�
     - Core80：`S2_1 = 1091.5`、`S2_2 = 1071.1`、`W9B_L1..L6 = 996.6–1009.8`（全深度打平）。
   - **机制与配方审计结论**（[wave9_w9b_u900_probes/probes.md](file:///home/sky/RL/CRRLv2/data/wave9_w9b_u900_probes/probes.md)、[codex_w10_full_reply.md](file:///home/sky/RL/CRRLv2/data/tmp/codex_w10_full_reply.md)）：`W9-B` 跨圈门控虽真实打开（`gate_up 0.931`，`1→2` 条件落点 KL `0.013`），但无动作条件演化与单步改进监督，未能产生净战力收益；同时 Codex 证实无代码回归，Wave 8/9 普遍落后 `S2_1/S2_2` 70–95 Elo 主因系 `lr_scale=0.75`（等价仅训到 `S2-2@u575`）+ 非加权 `opt_entropy_beta=0.0015` + `direct` 课程与陈旧 PFSP 叠加。
 - **副机与方向重置**：`sky-5080` 上 `W9-D` 已优雅 `SIGTERM` 暂停于 `u566`（0 回滚，断点保留）；封存 SPR / ANCI / Looped / DeltaNet / R-NaD，转入“人类定大方向 + 奥卡姆剃刀极简基线（Base Arm 1 & Base Arm 2）”路线，待人类拍板后启动。
+
+---
+
+## 研究重置基建落地与双机真机验收：`rs_10m_gru` + BPTT32 + 网页严格试玩 + 双锚点评测 + 性能优化（2026-12-23 11:40）
+
+按人类拍板方案（“物理充分 + 合理不臃肿 + 严格单变量”），由 `codex-max`（`gpt-6.3-astra max fast`）落地全部四项交付并在 RTX 5090 一次通过全量回归（**661 / 661 passed**，含 19 项新增单测、`verify diff_bits = 0`、`46 + 47` 导出零 ABI 漂移、145/145 冻结文件不变、14/14 既有 profile 逐位不变）：
+
+1. **合理记忆主干 `rs_10m_gru` + Seat-Sharded BPTT32/64**：
+   - 在 `rs_10m_ema`（原生 32×18 网格 + `Spatial EMA` 恢复无速度帧运动 + `ActionEcho`）上仅加 **1 个 384 维不变 GRU**（公开参数 **`11,140,781`**，取消左右 `h_l/h_r` 拆分），输入为 `rms(dec[:,0])` + 敌方非塔实体与敌方部署中实体（`f16`）各自 `masked sum / sqrt(N)` 池化，零初始化 `gru/planner`；新增 `legacy_belief_aux` 单开关供后续单变量消融；
+   - 按席位分层分片实现 **`seq_len = 32 / 64`**（8s / 16s BPTT），保持精确 8 步 PPO、12,288 席/宏步、98,304 席/轮与静态 CUDA Graph 形状，双分支续训逐位一致；同步升级 Core80 信念探针支持 96 局（64 训 / 32 验 + 开局级 bootstrap CI）。
+2. **单真源网页人眼试玩（`sim/web_snapshot.cpp` + `web/cr/play_server.py`）**：
+   - 在既有网页专用符号 `crsim_web_snapshot` 内复用原生严格打包（与 `VecEnv` 180 拍 D20/D25 逐字一致，16 局 79,060 tick 回放回归全绿，零冻结 ABI 改动）；支持 `--policy [NAME=]PATH.npz` 加载任意 `v1–v4` 有状态/250ms 延迟模型，`--port 0` 真机烟测官方 `u8100` 与 `S2_2@u900` 双全绿。
+3. **向量化确定性响应式分路 Heuristic Bot + `eval_every = 100` 双绝对锚点绘图**：
+   - 向量化后 48 席批处理由 `4.064 ms → 0.472 ms`（**8.61×**，19,200 决策逐位一致）；48 局评测实测 Base Arm 1 仅 **`10.80s`**（u8 `8–40`）、Base Arm 2 仅 **`6.70s`**（u8 `4–44`）+ `A0_zero@u300` **`13.56s`**（u8 `3–45`），双锚点曲线自动绘入 `plots/evaluation.png`。
+4. **全链路性能剖析与 RTX 5090 真机提速实测（0 数值漂移）**：
+   - **AutoElo / Arena 评测提速**：合并双 Bank 小批循环前向（Classic6 前向由 `9,891 → 7,900`、Core80 `9,807 → 8,012`），32 对三臂实测 Classic6 **`65.28s → 52.47s`（1.244×，`2.94 → 3.66 games/s`）**、Core80 **`63.69s → 52.35s`（1.217×，`3.01 → 3.67 games/s`）**，510,594 席决策与 384 局结果逐位一致；
+   - **双基础 Arm 8 轮含 PPG 真机基准（0 故障 / 0 回滚）**：
+     - **Base Arm 1**（`configs/exp_base1_kata_250ms_10m`, `apex_10m`, D20+250ms, Oracle+Ghost+Ledger, CUDA Graph）：稳态 `30.29s`、u8 PPG `52.03s`、均 **`32.69s/轮`（`3,007 seats/s`）**、峰值 `19.46 GiB`、`mb0_k3 = 0`（300u 预计 **~2.75h** on 5090）；
+     - **Base Arm 2**（`configs/exp_base2_human_gru_10m`, `rs_10m_gru`, D20+250ms, Strict-S0, BPTT32, CUDA Graph, 5080 微批 `128/192/192`）：稳态 `27.03s`、u8 PPG `47.69s`、均 **`29.72s/轮`（`3,307 seats/s`）**，较 eager（`64.87s/轮`）提速 **`2.182×`**，峰值仅 **`10.56 GiB`**（u8 权重与 eager 0 差异；300u 预计 **~4.2–4.8h** on 5080）。

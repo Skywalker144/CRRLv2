@@ -54,6 +54,8 @@ def main():
     roll.add_argument("--evaluation", action="store_true")
     web = commands.add_parser('web', help='Serve the human vs Apex arena on loopback')
     web.add_argument('--port', type=int, default=8790, help='0 selects a free port')
+    web.add_argument('--policy', dest='policies', action='append', metavar='[NAME=]PATH.npz',
+                     help='Selectable published opponent (repeatable)')
     for name, default in [('match', ['standard', 'sharp']), ('tournament', ['standard', 'sharp', 'greedy'])]:
         cmd = commands.add_parser(name, help='Play paired games with entrants swapping seats')
         cmd.add_argument('--entrants', nargs=2 if name=='match' else '+', default=default,
@@ -94,7 +96,7 @@ def main():
             import numpy as np
             sample_pair(cfg.pool, np.random.default_rng(cfg.seed), deck=cfg.deck,
                         exclude7=cfg.exclude7, exclude8=cfg.exclude8)
-            if cfg.eval_every:
+            if cfg.eval_every and cfg.eval_opponent:
                 from .publication import check_opponent
                 check_opponent(cfg.eval_opponent, cfg.observation)
             result = dict(config=asdict(cfg), actor_steps=cfg.ticks//cfg.macro_ticks,

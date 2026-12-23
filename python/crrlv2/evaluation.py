@@ -250,6 +250,8 @@ def frozen_match(cfg, path, expected, update):
     before = random_state()
     start = perf_counter()
     try:
+        if cfg.eval_heuristic:
+            return _anchor_matches(cfg, path, expected, update)
         opponent = Path(cfg.eval_opponent).resolve()
         if digest(opponent) != expected:
             raise ValueError('Frozen reference changed during training')
@@ -543,7 +545,7 @@ class InferencePool:
         executor.select(name,flat)
         return executor
 
-    def act(self, batch, owners, keys, memory=None):
+    def act(self, batch, owners, keys, memory=None, *, cpu_seats=None):
         live = owners >= 0
         can_act = (batch.packed[:,176] & 63) != 0
         active = np.flatnonzero(live & (can_act | self.stateful[owners]))
@@ -555,6 +557,8 @@ class InferencePool:
         self.active += int(np.count_nonzero(live & can_act))
         wire = np.zeros((len(owners),2),np.int32)
         if not len(active):
+            if cpu_seats is not None:
+                cpu_seats(wire)
             return wire
         rows = active[owners[active].argsort(kind='stable')]
         ids, counts = np.unique(owners[rows],return_counts=True)
@@ -607,6 +611,8 @@ class InferencePool:
         # The simulator needs this bank's actions now. One fence also protects
         # the pinned staging areas before they are reused by the other bank.
         self.result[:n].copy_(self.actions[:n],non_blocking=True)
+        if cpu_seats is not None:
+            cpu_seats(wire)
         torch.cuda.current_stream().synchronize()
         wire[rows] = self.result[:n].numpy()
         if (wire[:,0]<0).any():
@@ -718,6 +724,103 @@ def _advance(bank, wire):
         return None
 
 
+@torch.inference_mode()
+def _anchor_matches(cfg, path, expected, update):
+    """Common paired openings, one model cache, independent game memory per anchor."""
+    from dataclasses import asdict
+    from time import perf_counter
+    from . import heuristic_bot
+    from .publication import depth_options, observation_from_manifest
+    from .training.checkpoint import digest
+    from .models.primitives import COMPENSATED
+
+    start = perf_counter()
+    entries, policies, views = [], [], []
+    for p in [Path(path)] + ([Path(cfg.eval_opponent)] if cfg.eval_opponent else []):
+        meta = p.with_suffix('.json')
+        doc = json.loads(meta.read_bytes())
+        view = observation_from_manifest(doc)
+        sha = digest(p)
+        if sha != doc['npz_sha256'] or entries and sha != expected:
+            raise ValueError('Evaluation policy changed during training')
+        entries.append(dict(path=str(p), manifest=digest(meta), sha256=sha,
+                            observation=asdict(view), **depth_options(doc)))
+        views.append(view)
+        policies.append(dict(name=f'{cfg.eval_temperature}@{p.name}', npz_sha256=sha,
+                             architecture=doc['profile'], layout_sha256=doc.get('layout_sha256')))
+    protocol = match_protocol(views)
+    filters = {key: cfg.pool not in ('fixed','classic6') if getattr(cfg,key) is None
+               else getattr(cfg,key) for key in ('exclude7','exclude8')}
+    rng = np.random.default_rng(cfg.eval_seed)
+    openings = [sample_pair(cfg.pool, rng, deck=cfg.deck, **filters) for _ in range(cfg.eval_pairs)]
+    size = min(96, 2*len(openings))
+    pool = InferencePool(entries, dict(precision=COMPENSATED, temperature=cfg.eval_temperature,
+                                     pool_envs=size, recurrent_cuda_graphs=True))
+
+    def match(bot):
+        begin = perf_counter()
+        players = views[:1] if bot else views
+        records = []
+        jobs = []
+        for k, decks in enumerate(openings):
+            for actors in ((0,1),(1,0)):
+                jobs.append(dict(actors=actors, seed=cfg.eval_seed+k, decks=decks, index=len(records)))
+                records.append(dict(blue=actors[0], red=actors[1], seed=cfg.eval_seed+k,
+                                    decks=[d.card_ids for d in decks]))
+        def complete(job, result):
+            records[job['index']].update(result)
+        for offset in range(0,len(jobs),size):
+            block = jobs[offset:offset+size]
+            n = len(block)
+            with vector(n, workers=min(16,n), seed=cfg.eval_seed,
+                        command_delay_ticks=views[0].command_delay_ticks) as env:
+                if not any(v.use_phys_ghost for v in players):
+                    env.set_ghost_options(0,god=False,ability=False,idle_mode=1)
+                bank = _bank(env, block, int(any(v.use_oracle for v in players)), complete, views[0])
+                delay = Reaction() if bot and views[0].reaction_delay_ticks else None
+                lane = heuristic_bot.DelayedLane(2*n) if delay else None
+                strict = None
+                state = next(bank)
+                while state is not None:
+                    frame,owners,keys,memory = state
+                    if bot:
+                        rows = np.flatnonzero(owners == 1)
+                        def respond(wire):
+                            nonlocal strict
+                            if not views[0].strict_human_obs:
+                                # Strict observations must be packed natively, even vs an
+                                # assisted actor. Preserve the same pre-submit delay.
+                                strict = env.pack_v4(oracle_mode=0,strict_human_obs=True,out=strict)
+                                if strict.fault.any():
+                                    raise RuntimeError('Strict bot observation fault')
+                                public = delay.push(strict.packed,None) if delay else strict
+                                frame.packed[rows] = public.packed[rows]
+                            packets = frame.packed[rows]
+                            wire[rows] = lane.step(packets,rows) if lane else heuristic_bot.act(packets)
+                        wire = pool.act(frame,np.where(owners==1,-1,owners),keys,memory,cpu_seats=respond)
+                    else:
+                        wire = pool.act(*state)
+                    state = _advance(bank,wire)
+        opponent = (dict(name=heuristic_bot.VERSION, strict_human_obs=True,
+                         source_sha256=digest(Path(heuristic_bot.__file__))) if bot else policies[1])
+        return dict(anchor='heuristic' if bot else 'frozen', update=update, seconds=perf_counter()-begin,
+                    policies=[policies[0],opponent], pairs=cfg.eval_pairs, seed=cfg.eval_seed,
+                    opponent_sha256=opponent.get('npz_sha256',opponent.get('source_sha256')),
+                    actor_sha256=entries[0]['sha256'], temperature=cfg.eval_temperature, sampler=SAMPLER,
+                    precision=COMPENSATED, pool=cfg.pool, device='cuda', **protocol, **filters,
+                    results=records, stale_rejected=sum(g['stale_rejected'] for g in records),
+                    rejections=0, **summary_counts(records))
+
+    with torch.cuda.stream(torch.cuda.Stream()):
+        row = match(not cfg.eval_opponent)
+        if cfg.eval_opponent:
+            row['heuristic'] = match(True)
+    row.update(total_seconds=perf_counter()-start,
+               peak_reserved_gib=torch.cuda.max_memory_reserved()/2**30,
+               peak_allocated_gib=torch.cuda.max_memory_allocated()/2**30)
+    return row
+
+
 def _series(env, queue, mode, complete, view):
     # Only this bank drains at a cohort boundary. Its peer can keep stepping.
     for chunk in queue:
@@ -726,7 +829,7 @@ def _series(env, queue, mode, complete, view):
 
 @torch.inference_mode()
 def play_pooled(entries, jobs, settings, complete, stopping=None):
-    """Two independent simulator banks, one outstanding native step per bank."""
+    """Coalesce small GPU-bound cohorts. Overlap two banks for longer queues."""
     from collections import defaultdict, deque
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import ExitStack
@@ -746,9 +849,14 @@ def play_pooled(entries, jobs, settings, complete, stopping=None):
             for (oracle,ghost),group in groups.items():
                 width = min(settings['pool_envs'],len(group))
                 workers = settings['workers']
-                nb = min(2,width,workers)
-                queues = [[] for _ in range(nb)]
                 chunks = sorted(_clusters(group),key=len,reverse=True)
+                # When the entire cohort fits, splitting a policy over two banks
+                # almost doubles its padded forwards late in the match. The fixed
+                # graph shapes and RNG tied to physical seats remain unchanged.
+                compact = (protocol['strict_human_obs'] and pool.stateful.any()
+                           and len(chunks)==1 and len(group)<=width)
+                nb = 1 if compact else min(2,width,workers)
+                queues = [[] for _ in range(nb)]
                 if nb==2 and len(chunks)==1:
                     cut = len(group)//2
                     chunks = [chunks[0][:cut],chunks[0][cut:]]
@@ -768,6 +876,13 @@ def play_pooled(entries, jobs, settings, complete, stopping=None):
                             env.set_ghost_options(0,god=False,ability=False,idle_mode=1)
                         bank = _series(env,q,int(oracle),complete,views[0])
                         pending.append((bank,None))
+                    if nb == 1:
+                        state = next(bank)
+                        while state is not None and not stopping:
+                            state = _advance(bank, pool.act(*state))
+                        if stopping:
+                            return
+                        continue
                     # Exit the executor before either VecEnv is released.
                     with ThreadPoolExecutor(max_workers=1) as cpu:
                         while pending and not stopping:

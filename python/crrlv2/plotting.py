@@ -383,6 +383,9 @@ def _evaluation_data(folder, update):
         if pairs:
             if _number(row.get('wins')):
                 _append(data, 'rate', u, row['wins']/(2*pairs))
+            bot = row.get('heuristic')
+            if bot and bot.get('pairs'):
+                _append(data, 'bot_rate', u, bot['wins']/(2*bot['pairs']))
             if _number(row.get('score')):
                 # Hoeffding uses the number of independent opening pairs, not legs.
                 radius = math.sqrt(math.log(40)/(2*pairs))
@@ -401,14 +404,14 @@ def _evaluation_data(folder, update):
             if values:
                 _append(data, key, u, sum(values)/len(values))
         for k in ('seconds', 'wins', 'draws', 'losses'):
-            _append(data, k, u, row.get(k))
+            _append(data, k, u, row.get('total_seconds',row.get(k)) if k=='seconds' else row.get(k))
     return data, latest
 
 
 def _evaluation(data, latest, status):
     policies = latest.get('policies') or []
     opponent = Path(policies[1].get('name', '').split('@')[-1]).stem if len(policies) > 1 else ''
-    title = 'CRRLv2   ·   Frozen Benchmark'
+    title = 'CRRLv2   ·   Anchor Evaluation' if latest.get('anchor') else 'CRRLv2   ·   Frozen Benchmark'
     if opponent:
         title += f'   /   {opponent}'
     fig, axes = _canvas(2, 2, title, status, 7.45, 4.25)
@@ -420,8 +423,13 @@ def _evaluation(data, latest, status):
             x = x[0] + np.array([-.35, .35])
             low, high = np.repeat(low, 2), np.repeat(high, 2)
         score.fill_between(x, low, high, color=COLORS[0], alpha=.16, lw=0)
-    _panel(score, 'Score & Win Rate   ·   95% Paired Hoeffding CI', data,
-           [('score', 'Paired score'), ('rate', 'Win rate')], fmt='.1%', refs=(.5,), styles=('-', '--'))
+    if data.get('bot_rate'):
+        _panel(score, 'Win Rate   ·   Frozen score with 95% paired CI', data,
+               [('score','Frozen score'), ('rate','Frozen WR'), ('bot_rate','Bot WR')],
+               fmt='.1%', refs=(.5,), styles=(':', '-', '-'), columns=3)
+    else:
+        _panel(score, 'Score & Win Rate   ·   95% Paired Hoeffding CI', data,
+               [('score', 'Paired score'), ('rate', 'Win rate')], fmt='.1%', refs=(.5,), styles=('-', '--'))
     score.set_ylim(-.04, 1.04)
     _panel(tempo, 'Match Tempo vs Benchmark', data, [('duration', 'Duration (s)')],
            right=[('own', 'Own plays'), ('enemy', 'Opponent plays')], fmt='.1f', rfmt='.1f',
