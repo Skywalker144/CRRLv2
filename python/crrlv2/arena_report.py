@@ -109,11 +109,20 @@ def _purity(config):
     def yn(flag):
         return 'Yes' if flag else 'No'
     aux = config.get('aux_mode','legacy')
-    return dict(Prior=yn(config.get('use_action_prior',True)),
-                PrivStateAux=yn(aux in ('legacy','belief_v2','hybrid')),
-                OppAct=yn(aux=='spr_both'),
+    # Published runs may predate independent loss weights. Only reports read old switches.
+    if 'mana_prior_kl_weight' in config:
+        prior = any(config[k] for k in ('wait_bias_init','mana_prior_kl_weight','full_elixir_leak_weight'))
+        belief = config['opp_hand_weight'] or config['opp_elixir_weight']
+        distill = config['ppo_value_weight'] or config['ppg_value_weight']
+    else:
+        prior = config.get('use_action_prior',True)
+        belief = config.get('legacy_belief_aux',True)
+        distill = config.get('actor_value_distill',True)
+    private = ((aux == 'legacy' and belief)
+               or (aux in ('belief_v2','hybrid') and config.get('belief_v2_weight',1.)))
+    return dict(Prior=yn(prior), PrivStateAux=yn(private), OppAct=yn(aux=='spr_both'),
                 PrivCritic='Yes' if config.get('critic_ghost_horizon',60) else 'NoGhost',
-                ValDistill=yn(config.get('actor_value_distill',True)),aux_mode=aux)
+                ValDistill=yn(distill),aux_mode=aux)
 
 
 def _metadata(root, entry):
