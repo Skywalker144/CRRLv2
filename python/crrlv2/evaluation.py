@@ -785,6 +785,12 @@ def _anchor_matches(cfg, path, expected, update):
                     frame,owners,keys,memory = state
                     if bot:
                         rows = np.flatnonzero(owners == 1)
+                        if lane is not None:
+                            # _bank.begin resets the decision counter. Both the blank
+                            # packet and the first real delayed packet have tick zero.
+                            fresh = rows[keys[rows, 2] == 0]
+                            if fresh.size:
+                                lane.reset(fresh)
                         def respond(wire):
                             nonlocal strict
                             if not views[0].strict_human_obs:
