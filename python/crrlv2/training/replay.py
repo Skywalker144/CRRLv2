@@ -177,7 +177,7 @@ class TerminalReplay:
         self._count, self._head, self._seed = n, n % self.capacity, int(state["seed"])
 
 
-def mix_replay(online, replay: TerminalReplay, seed, critic_k, *, write_u=True, max_frac=0.05):
+def mix_replay(online, replay: TerminalReplay, seed, critic_k, *, write_u=True, max_frac=0.05, gamma=GAMMA):
     """Mix terminal replay into Critic batches (ramped over first 4096 samples)."""
     c, t, e = online["valid"].shape
     if not 0 <= max_frac <= .5:
@@ -208,7 +208,7 @@ def mix_replay(online, replay: TerminalReplay, seed, critic_k, *, write_u=True, 
         for slot, draw in zip(zip(*idx), src):
             dest[slot] = packets[draw]
     winner = rec["winner"][src]
-    g = winner * (GAMMA ** rec["steps_to_terminal"][src].astype(np.float64))
+    g = winner * (gamma ** rec["steps_to_terminal"][src].astype(np.float64))
     online["y"][idx] = np.clip(g, -1.5, 1.5).astype(np.float32)
     online["gs"][idx] = 0.0
     online["short_valid"][idx] = False
