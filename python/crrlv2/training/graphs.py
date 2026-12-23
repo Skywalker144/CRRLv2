@@ -78,11 +78,10 @@ class ActorGraphs:
         return True
 
     def backward(self, phase, b, counts, betas, anchor, first, fn):
-        keys = _TARGET if phase=='ppo' else ('valid','g')+_AUX
+        keys = _TARGET if phase=='ppo' else ('valid','g') + tuple(k for k in _AUX if k in b)
         if phase=='ppg' and 'belief_valid' in b:
             keys += ('belief_valid',)
         if getattr(self.actor,'aux_mode','legacy') != 'legacy':
-            keys = tuple(k for k in keys if k in b)
             keys += tuple(k for k in b if k.startswith(('wm_','bv_')) or k=='visible_hp_delta')
         inputs = _inputs(b,_OBS+keys)
         inputs['counts'] = counts
