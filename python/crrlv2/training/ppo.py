@@ -8,6 +8,7 @@ from ..models._parameters import ApexConfig
 from ..models.primitives import centered_soft_cap
 
 KL_LIMITS = (.025, .025, .090)
+MANA_PLAY_PROBS = (.025, .04, .08, .25, .65)
 FREE, CARD, VALID, MULTI_TILE, LEGAL_CARDS, CHOSEN_MULTI, MULTI_OPT = range(7)
 WDL, DELTA, SPATIAL, BELIEF = range(7, 11)
 
@@ -43,25 +44,27 @@ def selected(lp, actions):
     return torch.stack((gather(lp[0], s), torch.where(card, row, 0.)), -1)
 
 
-def mana_play_target(packed, opt):
+def mana_play_target(packed, opt, probs=MANA_PLAY_PROBS):
+    """Piecewise-linear prior at 5, 7, 9, 9.65 and 10 elixir."""
     m = packed[..., 186].float()*1.e-4
-    p = torch.where(m <= 5., .025, torch.where(m <= 7., .025+.0075*(m-5.),
-        torch.where(m <= 9., .04+.02*(m-7.), torch.where(m <= 9.65, .08+(.17/.65)*(m-9.),
-                                                      .25+(.4/.35)*(m-9.65).clamp(0., .35)))))
+    a, b, c, d, e = probs
+    p = torch.where(m <= 5., a, torch.where(m <= 7., a + ((b-a)/2.)*(m-5.),
+        torch.where(m <= 9., b + ((c-b)/2.)*(m-7.), torch.where(m <= 9.65,
+        c + ((d-c)/.65)*(m-9.), d + ((e-d)/.35)*(m-9.65).clamp(0., .35)))))
     return m, torch.where(opt.any(-1), p, 0.)
 
 
-def mana_prior_7way(packed, opt):
-    _, p = mana_play_target(packed, opt)
+def mana_prior_7way(packed, opt, probs=MANA_PLAY_PROBS):
+    _, p = mana_play_target(packed, opt, probs)
     q = torch.cat(((1-p)[..., None], opt*(p/opt.sum(-1).clamp_min(1))[..., None]), -1)
     return q, -(q*q.clamp_min(1.e-8).log()).sum(-1)
 
 
-def full_mana_leak_kl(lp_act, packed, opt):
-    m, p = mana_play_target(packed, opt)
+def full_mana_leak_kl(lp_act, packed, opt, threshold=9.5, probs=MANA_PLAY_PROBS):
+    m, p = mana_play_target(packed, opt, probs)
     p = p.clamp(1.e-6, 1.-1.e-6)
     play = lp_act[..., 1:].masked_fill(~opt, -1.e9).logsumexp(-1)
-    active = opt.any(-1) & (m >= 9.5) & (play.exp() < p)
+    active = opt.any(-1) & (m >= threshold) & (play.exp() < p)
     kl = (1-p)*((1-p).log()-lp_act[..., 0])+p*(p.log()-play)
     return torch.where(active, kl.clamp_min(0.), 0.)
 
@@ -95,9 +98,9 @@ def actor_counts(b, ppg=False):
     return counts(*rows)
 
 
-def joint_surrogate(delta, adv):
+def joint_surrogate(delta, adv, clip_ratio=.2):
     ratio = delta.clamp(-15., 15.).exp()
-    return -torch.minimum(ratio*adv, ratio.clamp(.8, 1.2)*adv)
+    return -torch.minimum(ratio*adv, ratio.clamp(1.-clip_ratio, 1.+clip_ratio)*adv)
 
 
 def policy_stats(lp, b, opt, n):
@@ -154,33 +157,36 @@ def ev_sums(logits, targets, mask):
     return torch.stack((mask.float().sum(), y.sum(), y.square().sum(), error.sum(), error.square().sum()))
 
 
-def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0., use_action_prior=True,
-             leak_weight=.06, gate_entropy_beta=0., opt_entropy_beta=0., actor_value_distill=True,
+def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0., clip_ratio=.2,
+             full_elixir_leak_weight=.06, full_elixir_threshold=9.5, mana_play_probs=MANA_PLAY_PROBS,
+             ppo_value_weight=.08, ppo_z_weight=.001, gate_entropy_beta=0., opt_entropy_beta=0.,
              use_opt_entropy=None, opt_entropy_mode='legacy'):
     opt, tile = legal_masks(b['packed'])
     valid, free, play, card = masks(b, opt)
     lp = logps(out, opt, tile)
     delta, k3 = policy_stats(lp, b, opt, n)
     adv = torch.where(free, b['adv'].detach(), 0.)
-    pg = mean(joint_surrogate(delta, adv), free, n[FREE])
-    if use_action_prior:
-        q, hq = mana_prior_7way(b['packed'], opt)
+    pg = mean(joint_surrogate(delta, adv, clip_ratio), free, n[FREE])
+    prior = leak = pg.new_zeros(())
+    # Captured scalars vary on replay. A disabled schedule always passes a Python zero.
+    if isinstance(beta_prior, torch.Tensor) or beta_prior:
+        q, hq = mana_prior_7way(b['packed'], opt, mana_play_probs)
         prior = mean((-(q*lp[0]).sum(-1)-hq).clamp_min(0.), free, n[FREE])
-        leak = mean(full_mana_leak_kl(lp[0], b['packed'], opt), free, n[FREE])
-    else:
-        prior = leak = pg.new_zeros(())
-        beta_prior = leak_weight = 0.
+    if full_elixir_leak_weight:
+        leak = mean(full_mana_leak_kl(lp[0], b['packed'], opt, full_elixir_threshold, mana_play_probs),
+                    free, n[FREE])
     w = tile_weights(lp[0], opt, tile)
     ht = entropy(lp[1], tile)
     multi = tile.sum(-1) >= 2
     chain = mean((w*ht*multi).sum(-1), free, n[FREE])
-    z = z_loss(out, w, free, n[FREE])
-    if actor_value_distill:
+    z = z_loss(out, w, free, n[FREE]) if ppo_z_weight else pg.new_zeros(())
+    if ppo_value_weight:
         value = mean(cross_entropy(out.aux_val[..., :51], hl_targets(torch.where(valid, b['g'], 0.))),
                      valid, n[VALID])
     else:
         value = pg.new_zeros(())
-    loss = pg+beta_prior*prior+leak_weight*leak-beta_tile*chain+.001*z+.08*value
+    loss = (pg + beta_prior*prior + full_elixir_leak_weight*leak - beta_tile*chain
+            + ppo_z_weight*z + ppo_value_weight*value)
     terms = dict(pg=pg, prior=prior, leak=leak, tile_entropy=chain, z=z, value=value)
     # Average over all free decisions, independent of the sampled WAIT/ACT outcome.
     if gate_entropy_beta:
@@ -205,7 +211,7 @@ def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0., use_action
         gate = -(wait*wait.log()+(1-wait)*(1-wait).log())/math.log(2.)
         options = entropy(_logp(lp[0][..., 1:], opt), opt)
         hand = (b['actions'][..., 0]-1).clamp(0, 3)
-        if actor_value_distill:
+        if ppo_value_weight:
             terms['ev_sums'] = ev_sums(out.aux_val[..., :51], b['g'], valid)
         terms.update(
                      h_gate=mean(gate, free, n[FREE]),
@@ -221,7 +227,7 @@ def critic_counts(b):
     return counts(lm, sm, wm, lm & ~rep, lm & rep, wm & ~rep, wm & rep)
 
 
-def critic_loss(out, b, n):
+def critic_loss(out, b, n, *, critic_long_weight=1., critic_short_weight=.4, critic_wdl_weight=.3):
     lm = b['valid']
     sm, wm, rep = lm & b['short_valid'], lm & b['wdl_valid'], b['is_replay']
     yl = hl_targets(torch.where(lm, b['y'], 0.))
@@ -231,7 +237,8 @@ def critic_loss(out, b, n):
     long = mean(cl, lm, n[0])
     short = mean(cross_entropy(out.short_51, ys), sm, n[1])
     wdl = mean(cw, wm, n[2])
-    return long+.4*short+.3*wdl, dict(long=long, short=short, wdl=wdl,
+    loss = critic_long_weight*long + critic_short_weight*short + critic_wdl_weight*wdl
+    return loss, dict(long=long, short=short, wdl=wdl,
         ev_sums=ev_sums(out.long_51, b['y'], lm & ~rep),
         online_long=mean(cl, lm & ~rep, n[3]), replay_long=mean(cl, lm & rep, n[4]),
         online_wdl=mean(cw, wm & ~rep, n[5]), replay_wdl=mean(cw, wm & rep, n[6]))

@@ -9,7 +9,7 @@ from torch.nn import functional as F
 
 from ..env.schema import ACTOR, WEIGHTS, CONTRACT, Observation
 from .symmetry import canonical, restore, sanitize_public_obs
-from ._parameters import AUX_KEYS, ApexConfig, _actor_parameters
+from ._parameters import AUX_KEYS, ApexConfig, WAIT_BIAS_INIT, _actor_parameters
 from .apex_deploy import _geo, _pair, _xy, EVEN_OK, load_static_table
 from .primitives import (BF16, COMPENSATED, attention, centered_soft_cap, conv, even_pool_2d,
                          expand, grid_block, precision, project, rms, smooth_tanh, sym_sum_576)
@@ -33,13 +33,13 @@ class ApexActor(nn.Module):
 
     def __init__(self, cfg=ApexConfig(), *, seed=0, mode=BF16, command_delay_ticks=20,
                  use_oracle=True, use_phys_ghost=True, use_observer_ledger=True,
-                 reaction_delay_ticks=0, strict_human_obs=False, use_action_prior=True):
+                 reaction_delay_ticks=0, strict_human_obs=False, wait_bias_init=WAIT_BIAS_INIT):
         super().__init__()
         self.cfg = ApexConfig(cfg) if isinstance(cfg, str) else cfg
         self.mode = mode
         self.observation = Observation(command_delay_ticks, use_oracle, use_phys_ghost, use_observer_ledger,
                                        reaction_delay_ticks, strict_human_obs)
-        weights = _actor_parameters(self.cfg, np.random.default_rng(seed), use_action_prior=use_action_prior)
+        weights = _actor_parameters(self.cfg, np.random.default_rng(seed), wait_bias_init=wait_bias_init)
         self.p = nn.ParameterDict({k: nn.Parameter(torch.from_numpy(v)) for k, v in weights.items()})
         tab = torch.from_numpy(load_static_table(WEIGHTS/"static_tab_v4.npy", CONTRACT["static_tab_sha256"]))
         self.register_buffer('static', tab.clamp(-4, 4).bfloat16().float())

@@ -16,7 +16,7 @@ from crrlv2.models.primitives import BF16, COMPENSATED, FP32
 from crrlv2.models.recurrent_state import mirror_grid
 from crrlv2.models.symmetry import mirror_public, mirror_tiles, even_hands
 from crrlv2.profiles import load_profile
-from crrlv2.provenance import effective_config, identity, validate_identity
+from crrlv2.provenance import effective_config, identity
 from crrlv2.publication import policy, publish
 from crrlv2.training import Collector, Learner, TerminalReplay, checkpoint, learner, prepare_targets, sequences
 from crrlv2.training.schedules import option_entropy
@@ -29,7 +29,6 @@ from test_wave4_anci_rnad import frame, deterministic
 from test_wave5_eval_knobs_arena import opening
 
 NAME = rs_loop.PROFILE
-RECIPE = ROOT/'configs/wave9/recipe_w9_v1.cfg'
 DEPTHS = (1,2,3,4,6,8)
 
 
@@ -150,35 +149,18 @@ def test_one_based_schedule(u,expected):
 
 
 def test_recipe_identity_and_validation():
-    cfg = load_profile(RECIPE)
+    cfg = replace(load_profile(ROOT/'configs/human_s0_smoke'),profile=NAME,
+                  think_loops_max=3,think_loops_eval=3,opt_entropy_beta=.0015,
+                  opt_entropy_floor=.00025,opt_entropy_decay_start=350,opt_entropy_decay_end=850)
     direct = type(cfg)(profile=NAME,**asdict(reg.A1))
     assert direct.think_loops_max==direct.think_loops_eval==3
     variable = type(cfg)(profile=NAME,think_loops_mode='curriculum',**asdict(reg.A1))
     assert (variable.think_loops_max,variable.think_loops_eval)==(4,3)
-    assert cfg == load_profile(ROOT/'configs/exp_w9_rs_loop_l3_5090_10m')
-    assert cfg.think_loops_max==cfg.think_loops_eval==3 and cfg.actor_value_distill
-    assert cfg.aux_mode=='spr_self' and cfg.updates==900
-    assert replace(cfg,lr_scale=1.)==load_profile(ROOT/'configs/exp_w9_rs_loop_l3_lr1_5090_10m')
-    small = replace(cfg,actor_micro=128,critic_micro=192,value_micro=192)
-    assert replace(small,think_loops_max=1,think_loops_eval=1)==load_profile(ROOT/'configs/exp_w9_rs_loop_l1_5080_10m')
-    assert replace(small,opt_entropy_decay_start=0,opt_entropy_decay_end=0,opt_entropy_floor=0.)==load_profile(
-        ROOT/'configs/exp_w9_rs_loop_l3_const_5080_10m')
     for kw in (dict(opt_entropy_floor=-.1),dict(opt_entropy_floor=.002),dict(opt_entropy_floor=float('nan')),
                dict(opt_entropy_decay_start=850),dict(opt_entropy_decay_end=-1),dict(opt_entropy_decay_start=3.5)):
         with pytest.raises(ValueError):
             replace(cfg,**kw)
-    for name in ('exp_s2_anci_spr_vd_rnad_10m','exp_s3_anci_v2_champ_10m','exp_w8_anci_loop_5090_10m'):
-        old = load_profile(ROOT/'configs'/name)
-        wire = asdict(old)
-        for k in ('opt_entropy_floor','opt_entropy_decay_start','opt_entropy_decay_end',
-                  'legacy_belief_aux','eval_heuristic','belief_label_clock','opt_entropy_mode','opponent_sampling'):
-            del wire[k]
-        assert effective_config(old)==effective_config(old,wire)==identity(old,{},None,[])['config']==wire
-        manifest = ROOT/'data'/name/'config.json'
-        if manifest.is_file():
-            doc = json.loads(manifest.read_bytes())
-            assert validate_identity(manifest,type(old)(**doc['config']),doc['hashes'])==doc
-            assert reg.layout_digest(old.profile)==doc['hashes']['policy_layout']
+    assert effective_config(cfg) == identity(cfg,{},None,[])['config'] == asdict(cfg)
 
 
 @torch.inference_mode()
@@ -275,7 +257,7 @@ def test_cuda_graph_depth_cache_and_duel(actor,frame,tmp_path):
 
 
 def gpu_cfg(scheduled=True,mode='legacy'):
-    return replace(w4.learner_config(mode,'rnad',True),profile=NAME,ticks=96,actor_value_distill=True,
+    return replace(w4.learner_config(mode,'rnad',True),profile=NAME,ticks=96,ppo_value_weight=.08,ppg_value_weight=1.,
                    opt_entropy_beta=.0015,opt_entropy_floor=.00025 if scheduled else 0.,
                    opt_entropy_decay_start=1 if scheduled else 0,opt_entropy_decay_end=3 if scheduled else 0,
                    think_loops_max=3,think_loops_eval=3)
@@ -367,7 +349,7 @@ def test_cuda_resume_twins(tmp_path):
     cfg = tmp_path/'run.cfg'
     cfg.write_text(f'@include "{w4.SMOKE}/run.cfg"\n[run]\nprofile={NAME}\n'
                    '[magnet]\nmode=rnad\nrefresh_updates=2\n'
-                   '[learner]\nactor_micro=96\nppg_every=1\naux_mode=spr_self\nactor_value_distill=true\n'
+                   '[learner]\nactor_micro=96\nppg_every=1\naux_mode=spr_self\nppo_value_weight=.08\nppg_value_weight=1\n'
                    'opt_entropy_beta=.0015\nopt_entropy_floor=.00025\n'
                    'opt_entropy_decay_start=1\nopt_entropy_decay_end=3\n'
                    '[train]\nfast_data=true\ncuda_graphs=true\nfast_embedding=true\n')

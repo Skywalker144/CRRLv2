@@ -44,14 +44,14 @@ def test_legacy_defaults_and_config(tmp_path):
     wire = asdict(cfg)
     for field,value in DEFAULTS.items():
         assert wire.pop(field)==value
-    assert effective_config(cfg,wire)==wire
+    assert effective_config(cfg) == asdict(cfg) != wire
     path = tmp_path/'settings.cfg'
     path.write_text(f'@include "{SMOKE}/run.cfg"\n[learner]\nreplay_mix_frac=.13\n'
                     'gae_lambda_policy=1\ngae_lambda_value=0\n[rollout]\ncritic_ghost_horizon=37\n')
     current = load_profile(path)
     assert current.rollout().critic_ghost_horizon==37
     assert current.gae_lambda_policy==1 and current.gae_lambda_value==0 and current.replay_mix_frac==.13
-    assert effective_config(current,wire)!=wire
+    assert effective_config(current) != effective_config(cfg)
     report = json.loads(subprocess.check_output(['bash','scripts/run.sh','check-config','--config',path],cwd=ROOT))
     assert report['config']==asdict(current)
 

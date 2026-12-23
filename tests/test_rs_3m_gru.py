@@ -37,7 +37,7 @@ def single_thread():
 
 @pytest.fixture(scope='module')
 def actor():
-    return reg.build(NAME,seed=642,use_action_prior=False).eval()
+    return reg.build(NAME,seed=642,wait_bias_init=0.).eval()
 
 
 def test_dimensions_and_init(actor):
@@ -53,7 +53,7 @@ def test_dimensions_and_init(actor):
     assert s.g_ema_slow.shape==s.g_ema_fast.shape==s.g_prev.shape==(2,32,18,24)
     assert not actor.p['gru/planner'].count_nonzero() and not actor.p['4_heads/wait_bias'].item()
     assert reg.build(NAME).p['4_heads/wait_bias'].item()==2.75
-    expected = _actor_parameters(c,np.random.default_rng(642),use_action_prior=False)
+    expected = _actor_parameters(c,np.random.default_rng(642),wait_bias_init=0.)
     for key in expected.keys() & actor.p.keys():
         assert torch.equal(torch.from_numpy(expected[key]),actor.p[key]),key
     cfg = replace(load_profile(base.BASE2),profile=NAME,pool='fixed',deck='xbow')

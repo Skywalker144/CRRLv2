@@ -67,8 +67,8 @@ def equal_logits(a,b):
 
 def test_01_parent_identity_and_learning(profile,packet):
     parent = profile.replace('_mem','_full')
-    base = reg.build(parent,seed=642,use_action_prior=False).eval()
-    actor = reg.build(profile,seed=642,use_action_prior=False).eval()
+    base = reg.build(parent,seed=642,wait_bias_init=0.).eval()
+    actor = reg.build(profile,seed=642,wait_bias_init=0.).eval()
     assert reg.state_schema(actor)==dict(reg.state_schema(base),mem=[8,32,32])
     assert reg.initial_state(base,2).mem is None and 'mem' not in vars(reg.initial_state(base,2))
     assert reg.layout_digest(actor)!=reg.layout_digest(base)
@@ -465,7 +465,7 @@ def test_18_native_optimizer_ppo_ppg_and_rollback(profile,batch,mode,monkeypatch
     monkeypatch.setattr(learner,'restore_random',torch.set_rng_state)
     cfg = replace(load_profile(ROOT/'configs/human_s0_smoke'),profile=profile,
                   aux_mode=mode,actor_micro=96,fast_data=True,fast_embedding=True,
-                  actor_value_distill=False,ppg_every=1)
+                  ppo_value_weight=0.,ppg_value_weight=0.,ppg_every=1)
     actor = active(profile).train()
     trainer = Learner(actor,DualLaneCritic(seed=8),**cfg.learner())
     data = targets(training_table(batch,profile),trainer)
@@ -581,14 +581,10 @@ def test_matrix_intervention_and_belief_probe(model,packet,tmp_path):
         assert np.isfinite(linear[key]['elixir']['mae'])
 
 
-def test_wave6_configs_and_legacy_wire():
+def test_memory_profiles_and_state():
     for name,mode in [('rs_10m_mem','spr_self'),('anci_10m_mem','spr_self'),('anci_10m_mem','hybrid')]:
-        cfg = load_profile(ROOT/f'configs/wave6/{name}_{mode}.cfg')
-        assert cfg.profile==name and cfg.aux_mode==mode and cfg.observation==reg.A1
-        assert cfg.cuda_graphs and cfg.fast_data and cfg.seq_len==16 and not cfg.actor_value_distill
-    cfg = load_profile(ROOT/'configs/exp_s1_w4_anci_hybrid_10m')
-    assert cfg.profile=='anci_10m_full' and cfg.aux_mode=='hybrid' and not cfg.actor_value_distill
-    assert (cfg.seed,cfg.updates,cfg.checkpoint_every)==(642,300,25)
+        cfg = replace(load_profile(ROOT/'configs/human_s0_smoke'),profile=name,aux_mode=mode)
+        assert cfg.observation==reg.A1 and cfg.learner()['aux_mode']==mode
     for name in set(reg.PROFILES)-set(mem.PROFILES):
         state = reg.initial_state(name,2)
         assert 'mem' not in reg.state_schema(name) and state.mem is None

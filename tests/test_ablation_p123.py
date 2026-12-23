@@ -31,7 +31,7 @@ from crrlv2.training.collector import Collector
 from crrlv2.training.replay import TerminalReplay
 from crrlv2.training.returns import prepare_targets
 
-EXP = ROOT/"configs/exp1_trick_ablation"
+
 
 
 @pytest.fixture
@@ -101,7 +101,9 @@ def test_d25_fork():
 
 def test_smoke_resume(folder):
     cfg, run = folder/'smoke.cfg', folder/'run'
-    cfg.write_text(f'@include "{EXP}/a3_human_s0.cfg"\n[rollout]\nenvs_per_chip=4\nticks=48\nworkers=3\n'
+    cfg.write_text(f'@include "{ROOT}/configs/smoke/run.cfg"\n[run]\nprofile=apex_10m\n'
+                   '[rollout]\ncommand_delay_ticks=25\nuse_oracle=false\n'
+                   'use_phys_ghost=false\nuse_observer_ledger=false\n'
                    '[learner]\nactor_micro=12\ncritic_micro=16\nppg_every=2\n[logging]\nauto_plot=false\n')
     cmd = ['bash','scripts/run.sh','run','--config',cfg,'--run-dir',run,'--publish-history','--updates','1']
     for u in (1,2):
@@ -254,16 +256,17 @@ def test_delay_and_clone():
 
 
 def configs():
-    plan = experiment_plan(EXP/'exp_joint.cfg')
-    assert list(plan['groups']) == ['apex_10m'] and plan['updates']==300
-    return [load_profile(a['profile']) for a in plan['arms']]
+    base = load_profile(ROOT/'configs/smoke')
+    return [replace(base, profile='apex_10m', command_delay_ticks=25,
+                    use_oracle=i==0, use_phys_ghost=i<2, use_observer_ledger=i<3)
+            for i in range(4)]
 
 
 def test_joint_budget_override(folder):
     profile = folder/'exp.cfg'
-    profile.write_text(f'@include "{EXP}/exp_joint.cfg"\n[experiment]\nupdates=500\n')
+    profile.write_text(f'@include "{ROOT}/configs/exp_smoke/exp.cfg"\n[experiment]\nupdates=500\n')
     plan = experiment_plan(profile, folder/'override')
-    assert list(plan['groups']) == ['apex_10m'] and plan['updates'] == 500
+    assert list(plan['groups']) == ['apex_6m'] and plan['updates'] == 500
 
 
 def test_shared_publication_and_repair(folder):
@@ -341,6 +344,11 @@ def test_legacy_identity_and_guards(folder):
     doc = dict(config=old, hashes={}, origin={})
     doc['run_id'] = sha256(cp.canonical(doc)).hexdigest()
     path = folder/'config.json'
+    path.write_bytes(cp.canonical(doc))
+    with pytest.raises(ValueError, match='identity'):
+        validate_identity(path,cfg,{})
+    doc = dict(config=asdict(cfg), hashes={}, origin={})
+    doc['run_id'] = sha256(cp.canonical(doc)).hexdigest()
     path.write_bytes(cp.canonical(doc))
     assert validate_identity(path,cfg,{}) == doc
     for change in (dict(command_delay_ticks=25),dict(use_oracle=False)):

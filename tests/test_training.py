@@ -114,6 +114,8 @@ def test_replay_boundary_and_isolation(real):
     assert not critic['short_valid'][rep].any() and critic['wdl_valid'][rep].all()
     assert (critic['u'][rep] == 55).all()
     assert torch.allclose(critic['y'][rep], torch.full_like(critic['y'][rep], -(.9998**10)))
+    _, custom, _ = prepare_targets(batch, ring, seed=9, need_aux=False, gamma=.95)
+    assert torch.allclose(custom['y'][rep], torch.full_like(custom['y'][rep], -(.95**10)))
     assert torch.equal(actor['packed'], original[:, :, :6])
     assert torch.equal(batch.packed, original)
     assert 'is_replay' not in actor and 'opp_hand' not in actor
@@ -215,7 +217,7 @@ def test_schedule():
     assert training_schedule(0, 0, 10)['lr'] == pytest.approx(1.e-6)
     assert s(1_200_000_000)['lr'] == pytest.approx(1.5e-4)
     assert s(6_000_000_000)['lr'] == pytest.approx(1.5e-5)
-    assert [s(f*10**6)['beta_prior'] for f in [60, 250, 1500, 3000]] == pytest.approx([.04, .004, .0005, 0])
+    assert [s(f*10**6)['beta_prior'] for f in [60, 1530, 3000]] == pytest.approx([.04, .02, 0])
     assert [s(f*10**6)['beta_tile'] for f in [100, 600, 2500]] == pytest.approx([.008, .002, .0005])
     assert [s(f)['ppg_every'] for f in (0, 800_000_000, 5_100_000_000)] == [8, 8, 16]
 

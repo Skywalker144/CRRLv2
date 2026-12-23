@@ -18,7 +18,7 @@ from .publication import depth_options, observation_from_manifest, split_depth
 from .models.registry import PROFILES, profile_name
 from .models.apex_deploy import ACTOR_FORMAT, temperatures
 from .profiles import output_dir, read_sections
-from .provenance import effective_config, fingerprints, lease
+from .provenance import fingerprints, lease
 from .solvers import bradley_terry_elo, solve_projected_replicator_dynamics, solve_symmetric_nash
 from .training import checkpoint as cp
 
@@ -120,10 +120,7 @@ def _history(arm):
     if sha256(cp.canonical(body)).hexdigest()!=doc['run_id']:
         raise ValueError('Arm configuration mismatch')
     if doc['config'] != arm['config']:
-        # A previously pending arm may have been launched from a pre-extension plan.
-        from .config import TrainConfig
-        if effective_config(TrainConfig(**doc['config']), arm['config']) != arm['config']:
-            raise ValueError('Arm configuration mismatch')
+        raise ValueError('Arm configuration mismatch')
     _, head = cp.load(folder/'checkpoints', config=doc['config'],
                       hashes=dict(doc['hashes'],run_id=doc['run_id']), verify_only=True)
     times = {0:0.}

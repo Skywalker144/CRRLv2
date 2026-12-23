@@ -212,20 +212,20 @@ class Learner:
                  critic_micro=512, magnet='none', alpha=.01, decay=.99, compile=False,
                  cuda_graphs=False, fast_embedding=False, refresh_updates=50,
                  think_loops_mode='fixed', think_loops_max=None, think_loops_eval=None,
-                 aux_mode='legacy', aux_phase='ppg', actor_value_distill=True, legacy_belief_aux=True,
+                 aux_mode='legacy', aux_phase='ppg',
                  spr_ema_decay=.99, spr_weight=.25, pub_spatial_weight=.20,
                  pub_hp_weight=.10, belief_v2_weight=1.,
-                 seq_len=16, warmup_updates=150, schedule_frames=0, prior_decay_start=60_000_000,
-                 prior_decay_end=3_000_000_000, tile_decay_start=100_000_000, tile_decay_end=2_500_000_000,
-                 use_action_prior=True, leak_weight=.06, gate_entropy_beta=0., opt_entropy_beta=0.,
+                 seq_len=16, schedule_options=None, ppo_options=None, ppg_options=None,
+                 critic_options=None, ppo_limits=ppo.KL_LIMITS, ppg_limits=ppg.KL_LIMITS,
+                 critic_lr_mult=2., ppo_aux_weight=.1, gate_entropy_beta=0., opt_entropy_beta=0.,
                  opt_entropy_floor=0., opt_entropy_decay_start=0, opt_entropy_decay_end=0,
                  opt_entropy_mode='legacy'):
-        self.schedule_options = dict(warmup_updates=warmup_updates, schedule_frames=schedule_frames,
-                                     prior_decay_start=prior_decay_start, prior_decay_end=prior_decay_end,
-                                     tile_decay_start=tile_decay_start, tile_decay_end=tile_decay_end,
-                                     use_action_prior=use_action_prior)
+        self.schedule_options = schedule_options or {}
+        self.ppo_limits, self.ppg_limits = ppo_limits, ppg_limits
+        self.critic_lr_mult, self.ppo_aux_weight = critic_lr_mult, ppo_aux_weight
+        self.critic_options = critic_options or {}
+        self.ppg_options = ppg_options or {}
         self.aux_mode, self.aux_phase = aux_mode, aux_phase
-        self.legacy_belief_aux = legacy_belief_aux
         self.aux_weights = dict(spr_weight=spr_weight, pub_spatial_weight=pub_spatial_weight,
                                 pub_hp_weight=pub_hp_weight, belief_v2_weight=belief_v2_weight)
         self.spr_decay, self.spr_ema = spr_ema_decay, None
@@ -235,7 +235,7 @@ class Learner:
             self.spr_ema = {k:actor.p[k].detach().clone() for k in wm.TEACHER}
         self.opt_schedule = (opt_entropy_beta,opt_entropy_floor,opt_entropy_decay_start,opt_entropy_decay_end)
         self.scheduled_opt = opt_entropy_decay_end > 0
-        self.loss_options = dict(actor_value_distill=actor_value_distill,use_action_prior=use_action_prior, leak_weight=leak_weight,
+        self.loss_options = dict(ppo_options or {},
                                  gate_entropy_beta=gate_entropy_beta, opt_entropy_beta=opt_entropy_beta,
                                  opt_entropy_mode=opt_entropy_mode)
         self.actor, self.critic = actor, critic
@@ -273,6 +273,8 @@ class Learner:
         self.rollbacks = dict(ppo=0, ppg=0, critic=0, nonfinite=0)
         if magnet not in ('none', 'emagnet_fwd', 'rnad') or type(refresh_updates) is not int or refresh_updates < 1:
             raise ValueError('Invalid magnet or refresh period')
+        if not alpha:
+            magnet = 'none'
         self.magnet, self.refresh_updates = magnet, refresh_updates
         self.ema = None if magnet == 'none' else deepcopy(actor).eval().requires_grad_(False)
         self.alpha, self.decay = alpha, decay
@@ -309,7 +311,12 @@ class Learner:
         return sch
 
     def need_aux(self):
-        return (self.update_index+1) % self.schedule()['ppg_every'] == 0
+        if (self.update_index+1) % self.schedule()['ppg_every']:
+            return False
+        # A zero loss would still advance AdamW and decay the policy.
+        if self.aux_mode == 'legacy' and self.ppg_options:
+            return any(v for k, v in self.ppg_options.items() if not k.endswith('_pos_weight'))
+        return True
 
     def state_dict(self):
         state = dict(actor=self.actor_ppo_opt.state_dict(), critic=self.critic_opt.state_dict(),
@@ -391,7 +398,7 @@ class Learner:
     def _backward(self, phase, b, n, beta_prior, beta_tile, anchor, beta_opt=None):
         if phase == 'critic':
             out = self.train_critic(b['u'])
-            loss, terms = ppo.critic_loss(out, b, n)
+            loss, terms = ppo.critic_loss(out, b, n, **self.critic_options)
             tensors = [out.long_51, out.short_51, out.wdl]
         else:
             out = sequences.forward(self.train_actor,b,True)
@@ -401,20 +408,21 @@ class Learner:
                 options = self.loss_options
                 if self.scheduled_opt:
                     options = dict(options,opt_entropy_beta=beta_opt,use_opt_entropy=True)
+                if not self.schedule_options.get('mana_prior_kl_weight', .04):
+                    beta_prior = 0.
                 loss, terms = ppo.ppo_loss(out, b, n, beta_prior, beta_tile,
                                            ema=ema, alpha=self.alpha, **options)
                 tensors.extend((b['old_logp'], b['adv']))
             else:
                 loss, terms = ppg.ppg_loss(out, b, n, anchor, aux_mode=self.aux_mode,
-                                           legacy_belief_aux=self.legacy_belief_aux,
-                                           actor_value_distill=self.loss_options['actor_value_distill'])
+                                           **self.ppg_options)
                 tensors.extend((out.aux_belief, out.aux_spatial, *anchor))
             if self.aux_mode != 'legacy' and self.aux_phase == phase:
                 from .auxiliary import loss as auxiliary_loss
                 base = 10 if phase=='ppg' and 'wdl_valid' in b else 7
                 extra, info = auxiliary_loss(self.actor,out,b,n[base:],self.aux_weights)
                 # PPO is deliberately lighter. The surrogate and its ratio are untouched.
-                loss = loss + extra*(.1 if phase=='ppo' else 1.)
+                loss = loss + extra*(self.ppo_aux_weight if phase=='ppo' else 1.)
                 terms.update(info,aux_loss=extra)
         ok = finite(tensors)
         loss.backward()
@@ -459,7 +467,7 @@ class Learner:
             ok &= good
             for k,x in values.items():
                 stats[k] = stats.get(k, 0.)+x
-        norm, good = opt.step(sch['lr']*(2 if phase == 'critic' else 1))
+        norm, good = opt.step(sch['lr']*(self.critic_lr_mult if phase == 'critic' else 1))
         opt.model.zero_grad(set_to_none=True)
         signal = n[ppo.VALID if phase == 'ppg' else 0] > 0
         stats.update(grad_norm=norm, counts=n)
@@ -498,7 +506,7 @@ class Learner:
                 # A forced-WAIT macro has no candidate and advances no clock.
                 continue
             k3 = np.asarray(result['k3'])
-            if np.isfinite(k3).all() and np.all(k3 <= ppo.KL_LIMITS):
+            if np.isfinite(k3).all() and np.all(k3 <= self.ppo_limits):
                 post = self._score(data,q)
             else:
                 post = None
@@ -515,7 +523,7 @@ class Learner:
                     tile_rms=float((after['tile_sq']/count).sqrt())))
             if np.isfinite(k3).all():
                 peak = np.maximum(peak, k3)
-            if not np.isfinite(k3).all() or np.any(k3 > ppo.KL_LIMITS):
+            if not np.isfinite(k3).all() or np.any(k3 > self.ppo_limits):
                 if np.isfinite(k3).all():
                     metrics['ppo_rejected_k3'] = k3.tolist()
                 tx.reject(not np.isfinite(k3).all())
@@ -566,9 +574,10 @@ class Learner:
             tx.reject(True)
             return
         metrics['ppg_kl_heads'] = kl.tolist()
-        metrics['ppg_kl'] = float(kl[0]+.5*kl[1])
+        metrics['ppg_kl'] = float(self.ppg_options.get('ppg_action_kl_weight', 1.)*kl[0]
+                                  + self.ppg_options.get('ppg_tile_kl_weight', .5)*kl[1])
         metrics['ppg'] = _records(records)
-        if np.any(kl > ppg.KL_LIMITS):
+        if np.any(kl > self.ppg_limits):
             tx.reject(False)
             return
         metrics['ppg_steps'] = len(records)
@@ -641,13 +650,15 @@ class Learner:
             self._ppg(auxiliary_data, groups, sch, metrics)
         torch.cuda.synchronize()
         second = perf_counter()
-        self._critic(critic, sch, metrics)
+        if not self.critic_options or any(self.critic_options.values()):
+            self._critic(critic, sch, metrics)
         torch.cuda.synchronize()
         if self.aux_mode != 'legacy':
             metrics.update(aux_mode=self.aux_mode,aux_phase=self.aux_phase,
                            PrivStateAux=self.aux_mode in wm.BELIEF,
                            OppActionCond=self.aux_mode=='spr_both',
-                           ActorValueDistill=self.loss_options['actor_value_distill'])
+                           ppo_value_weight=self.loss_options.get('ppo_value_weight', .08),
+                           ppg_value_weight=self.ppg_options.get('ppg_value_weight', 1.))
         metrics.update(ppo_s=first-start, ppg_s=second-first if metrics['ppg_attempted'] else 0.,
                        critic_s=perf_counter()-second)
         self.update_index += 1

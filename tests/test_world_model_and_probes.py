@@ -200,7 +200,7 @@ def test_public_physics_and_events(batch):
 
 def new_learner(mode,phase='ppg',device='cpu',graphs=False):
     cfg = replace(load_profile(ROOT/'configs/human_s0_smoke'),profile=FULL,actor_micro=96,
-                  aux_mode=mode,aux_phase=phase,actor_value_distill=False,
+                  aux_mode=mode,aux_phase=phase,ppo_value_weight=0.,ppg_value_weight=0.,
                   fast_data=True,cuda_graphs=graphs,fast_embedding=True,ppg_every=1)
     model = registry.build(FULL,seed=642).to(device)
     return cfg,Learner(model,DualLaneCritic(seed=7).to(device),**cfg.learner())
@@ -379,7 +379,7 @@ def test_cuda_new_games_teacher(tmp_path):
     cfg = tmp_path/'run.cfg'
     cfg.write_text(f'@include "{ROOT}/configs/human_s0_smoke/run.cfg"\n[run]\nprofile={FULL}\n'
                    '[train]\nfast_data=true\ncuda_graphs=true\nfast_embedding=true\n'
-                   '[learner]\nactor_micro=96\naux_mode=hybrid\nppg_every=1\nactor_value_distill=false\n')
+                   '[learner]\nactor_micro=96\naux_mode=hybrid\nppg_every=1\nppo_value_weight=0\nppg_value_weight=0\n')
     cmd = ['bash','scripts/run.sh']
     subprocess.check_output([*cmd,'check-config','--config',cfg],cwd=ROOT)
     def run(folder,*args):
@@ -473,13 +473,9 @@ def test_ppg_rollback_and_ema_disk_roundtrip(tmp_path,batch,monkeypatch,failure)
 def test_repair_and_legacy_contract(tmp_path):
     from crrlv2.experiment import _ensure_policies
     from crrlv2.provenance import effective_config
-    legacy = load_profile(ROOT/'configs/wave2_fast/rs_10m_full.cfg')
-    keys = ('aux_mode','aux_phase','spr_ema_decay','spr_weight','pub_spatial_weight',
-            'pub_hp_weight','belief_v2_weight','actor_value_distill')
-    old = {k:v for k,v in asdict(legacy).items() if k not in keys}
-    assert effective_config(legacy,old)==old
-    cfg = load_profile(ROOT/'configs/wave3/rs_10m_hybrid.cfg')
-    assert effective_config(cfg,old)!=old
+    base = load_profile(ROOT/'configs/human_s0_smoke')
+    cfg = replace(base, profile=FULL, aux_mode='hybrid')
+    assert effective_config(cfg)['aux_mode'] == 'hybrid'
     model = registry.build(FULL,seed=cfg.seed,aux_mode=cfg.aux_mode)
     _ensure_policies(tmp_path,cfg,None,{},0,host_params(model))
     with np.load(tmp_path/'policies/actor_u000000.npz') as saved:

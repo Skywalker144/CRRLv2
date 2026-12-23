@@ -37,7 +37,7 @@ def single_thread():
 @pytest.mark.parametrize('path',BASES)
 def test_config(path):
     cfg = load_profile(path)
-    assert not MODES.keys() & effective_config(cfg).keys()
+    assert MODES.keys() <= effective_config(cfg).keys()
     other = replace(cfg,**MODES)
     for key,v in MODES.items():
         assert effective_config(other)[key] == v
@@ -131,6 +131,14 @@ def test_label_reset_and_ppg_denominator():
     loss,parts = ppg.ppg_loss(out,b,counts,anchor)
     assert parts['hand'].item()==pytest.approx(np.log(2))
     assert parts['elixir'].item()==pytest.approx(np.log(16))
+    for absent, weight, active in [('opp_hand', 'opp_hand_weight', slice(256,272)),
+                                   ('opp_elx', 'opp_elixir_weight', slice(0,256))]:
+        partial = {k:v for k,v in b.items() if k != absent}
+        value, _ = ppg.ppg_loss(out, partial, counts, anchor, **{weight:0.})
+        grad, = torch.autograd.grad(value, bel)
+        assert grad[1,active].any()
+        assert bool(grad[1,:256].any()) == (absent != 'opp_hand')
+        assert bool(grad[1,256:272].any()) == (absent != 'opp_elx')
     grad, = torch.autograd.grad(loss,bel)
     assert not grad[[0,2],:272].any() and grad[1,:272].any()
     b['belief_valid'].zero_()
@@ -251,8 +259,8 @@ def _entropy(packed,raw,beta):
                        zloss_tile=raw.new_zeros(len(raw),4),act_raw=raw)
     b = dict(packed=packed,valid=mask[:,0],adv=z.detach()*0,
              actions=packed[:,:2]*0,old_logp=act[:,:2].detach()*0)
-    loss,terms = ppo.ppo_loss(out,b,ppo.actor_counts(b),0.,0.,use_action_prior=False,
-                              actor_value_distill=False,opt_entropy_mode='chain_card',
+    loss,terms = ppo.ppo_loss(out,b,ppo.actor_counts(b),0.,0.,full_elixir_leak_weight=0.,
+                              ppo_value_weight=0.,opt_entropy_mode='chain_card',
                               opt_entropy_beta=beta)
     return terms['chain_card_entropy'],loss
 

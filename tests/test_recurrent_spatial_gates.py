@@ -73,7 +73,7 @@ def packet():
 
 @pytest.fixture(scope='module', params=PROFILES)
 def model(request):
-    return reg.build(request.param,seed=642,use_action_prior=False).eval()
+    return reg.build(request.param,seed=642,wait_bias_init=0.).eval()
 
 
 def assert_state(a,b, exact=True):
@@ -128,8 +128,8 @@ def test_02_current_action_cannot_affect_current_outputs(model,packet):
 
 @torch.no_grad()
 def test_03_public_intent_echo_and_zero_residual(packet):
-    actor = reg.build(PROFILES[0],seed=32,use_action_prior=False).eval()
-    base = reg.build('apex_10m',observation=reg.A1,seed=32,use_action_prior=False).eval()
+    actor = reg.build(PROFILES[0],seed=32,wait_bias_init=0.).eval()
+    base = reg.build('apex_10m',observation=reg.A1,seed=32,wait_bias_init=0.).eval()
     assert actor.p['4_heads/wait_bias'].item() == 0.
     acts = packet.new_tensor([[4,199],[4,199],[0,0],[5,0]])
     state = reg.record_action(reg.initial_state(actor,4),packet,acts)
@@ -265,7 +265,7 @@ def test_08_cuda_cross_collect_and_sequence_replay():
 def test_09_cuda_checkpoint_new_games_and_twins(folder):
     cfg = folder/'run.cfg'
     cfg.write_text(f'@include "{PROFILE}/run.cfg"\n[run]\nprofile={FULL}\n'
-                   '[learner]\nseq_len=16\nactor_micro=96\nuse_action_prior=false\n')
+                   '[learner]\nseq_len=16\nactor_micro=96\nwait_bias_init=0\nmana_prior_kl_weight=0\nfull_elixir_leak_weight=0\n')
     cmd = ['bash','scripts/run.sh']
     subprocess.check_output([*cmd,'check-config','--config',cfg],cwd=ROOT)
     left,right = folder/'left',folder/'right'

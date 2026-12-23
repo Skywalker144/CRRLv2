@@ -65,17 +65,13 @@ def test_snapshot(folder, monkeypatch, caplog):
 
 def test_defaults_and_budget(folder):
     cfg = TrainConfig()
-    legacy = asdict(cfg)
-    for key in list(legacy)[list(legacy).index('warmup_updates'):]:
-        del legacy[key]
-    assert effective_config(cfg, legacy) == legacy
-    assert effective_config(replace(cfg, use_action_prior=False), legacy) != legacy
+    assert effective_config(cfg) == asdict(cfg)
+    assert effective_config(replace(cfg, wait_bias_init=0.)) != effective_config(cfg)
     for frames, prior, tile in [(0,.04,.008), (60_000_000,.04,.008),
-                                (250_000_000,.04*.1,.008*.25**.3),
-                                (1_500_000_000,.004*.125,.002*.25**(9/19)),
+                                (1_530_000_000,.02,.002*.25**(930/1900)),
                                 (3_000_000_000,0.,.0005)]:
         s = training_schedule(0, frames, cfg.total_frames)
-        assert (s['beta_prior'], s['beta_tile']) == (prior, tile)
+        assert (s['beta_prior'], s['beta_tile']) == pytest.approx((prior, tile))
         if frames <= 250_000_000:
             assert s['lr'] == 1.5e-4*(1/150.)
     path = folder/'run.cfg'
@@ -86,7 +82,7 @@ prior_decay_start=10
 prior_decay_end=20
 tile_decay_start=30
 tile_decay_end=40
-leak_weight=.03
+full_elixir_leak_weight=.03
 gate_entropy_beta=.02
 opt_entropy_beta=.01
 [league]
@@ -95,15 +91,15 @@ adaptive_start_frames=7
 adaptive_min_pairs=3
 """)
     cfg = load_profile(path)
-    assert cfg.adaptive_min_pairs == 3 and cfg.learner()['leak_weight'] == .03
-    opts = {k:v for k,v in cfg.learner().items() if k in training_schedule.__kwdefaults__}
+    assert cfg.adaptive_min_pairs == 3 and cfg.learner()['ppo_options']['full_elixir_leak_weight'] == .03
+    opts = cfg.learner()['schedule_options']
     def scheduled(u,f):
         return training_schedule(u, f, cfg.total_frames, **opts)
     assert scheduled(0,10)['lr'] == 1.5e-4/4 and scheduled(3,20)['lr'] == 1.5e-4
     assert scheduled(3,10)['beta_prior'] == .04 and scheduled(3,20)['beta_prior'] == 0.
     assert scheduled(3,30)['beta_tile'] == .008 and scheduled(3,40)['beta_tile'] == .0005
     assert scheduled(3,100)['lr'] == 1.5e-5 and scheduled(3,100)['total_frames'] == 6_000_000_000
-    assert training_schedule(0, 0, 100, warmup_updates=0, use_action_prior=False)['beta_prior'] == 0.
+    assert training_schedule(0, 0, 100, warmup_updates=0, mana_prior_kl_weight=0.)['beta_prior'] == 0.
     league = SimpleNamespace()
     for frames, sharp, adaptive in [(4,0.,False),(5,.35,False),(6,.35,False),(7,.35,True)]:
         _league_schedule(league, cfg, frames)
@@ -133,7 +129,7 @@ def test_adaptive_pair_threshold_and_seat_ownership():
 
 def test_prior_and_entropy(monkeypatch):
     for prior in (False, True):
-        actor = ApexActor('apex_6m', use_action_prior=prior)
+        actor = ApexActor('apex_6m', wait_bias_init=2.75 if prior else 0.)
         assert actor.p['4_heads/wait_bias'].item() == (2.75 if prior else 0.)
     u = torch.zeros(2, 3712, device='cuda', dtype=torch.int32)
     u[0, 176], u[0, 186] = 48, 100000
@@ -148,12 +144,17 @@ def test_prior_and_entropy(monkeypatch):
     assert t['prior'] > 0 and t['leak'] > 0
     expected = t['pg']+.04*t['prior']+.06*t['leak']-.008*t['tile_entropy']+.001*t['z']+.08*t['value']
     assert torch.equal(loss, expected)
+    _, leak_only = ppo.ppo_loss(*args[:3], 0., .008)
+    _, prior_only = ppo.ppo_loss(*args, full_elixir_leak_weight=0.)
+    assert leak_only['prior'] == prior_only['leak'] == 0.
+    assert leak_only['leak'] == t['leak'] and prior_only['prior'] == t['prior']
     for name in ('mana_prior_7way','full_mana_leak_kl'):
         monkeypatch.setattr(ppo, name, lambda *_:pytest.fail('prior still active'))
-    clean, t = ppo.ppo_loss(*args, use_action_prior=False, leak_weight=10.)
+    args = (*args[:3], 0., .008)
+    clean, t = ppo.ppo_loss(*args, full_elixir_leak_weight=0.)
     assert t['prior'] == t['leak'] == 0.
     for key in ('opt_entropy_beta','gate_entropy_beta'):
-        neutral, _ = ppo.ppo_loss(*args, use_action_prior=False, **{key:.01})
+        neutral, _ = ppo.ppo_loss(*args, full_elixir_leak_weight=0., **{key:.01})
         assert neutral < clean
         grad, = torch.autograd.grad(neutral, z)
         assert grad[0].abs().sum() > 0 and not grad[1].any() and torch.isfinite(grad).all()
@@ -180,14 +181,14 @@ def test_eval_override_contract(folder):
 def test_a1_cross_pool_and_suite(folder):
     profile = folder/'run.cfg'
     profile.write_text(f'@include "{ROOT}/configs/human_s0_smoke/run.cfg"\n'
-                       '[learner]\nuse_action_prior=false\ngate_entropy_beta=.01\nopt_entropy_beta=.01\n')
+                       '[learner]\nwait_bias_init=0\nmana_prior_kl_weight=0\nfull_elixir_leak_weight=0\ngate_entropy_beta=.01\nopt_entropy_beta=.01\n')
     exp = folder/'exp.cfg'
     exp.write_text('[experiment]\nupdates=1\nshared_init=true\n[arms]\nclassic=run.cfg\n')
     work = folder/'exp'
     cmd = ['bash','scripts/run.sh','experiment','--config',exp,'--work-dir',work]
     subprocess.check_output(['bash','scripts/run.sh','check-config','--config',profile], cwd=ROOT)
     plan = json.loads(subprocess.check_output([*cmd, '--dry-run'], cwd=ROOT))
-    assert plan['arms'][0]['config']['use_action_prior'] is False and not work.exists()
+    assert plan['arms'][0]['config']['wait_bias_init'] == 0. and not work.exists()
     subprocess.run(cmd, check=True, cwd=ROOT)
     run = work/'runs/classic'
     assert snapshot.verify_source(work) == snapshot.verify_source(run)
@@ -197,9 +198,11 @@ def test_a1_cross_pool_and_suite(folder):
     row = json.loads((run/'metrics.jsonl').read_text())
     assert row['learn']['beta_prior'] == 0. and row['learn']['actor_steps'] > 0
     assert row['learn']['ppo']['prior'] == row['learn']['ppo']['leak'] == 0.
-    old_arm = plan['arms'][0]
-    del old_arm['config']['warmup_updates']
-    assert len(autoelo._history(old_arm)) == 2
+    arm = plan['arms'][0]
+    assert len(autoelo._history(arm)) == 2
+    del arm['config']['warmup_updates']
+    with pytest.raises(ValueError, match='configuration mismatch'):
+        autoelo._history(arm)
     cfg = folder/'eval.cfg'
     def rate(pool):
         cfg.write_text(f'[evaluation]\neval_pool={pool}\npairs=2\nseed=8310\nbootstrap=20\nworkers=2\n'

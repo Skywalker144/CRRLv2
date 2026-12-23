@@ -6,6 +6,7 @@ from .env.decks import POOLS, CLASSIC6
 from .models.registry import A1, LOOP_DEPTHS, PROFILES, profile_name
 from .env.schema import Observation
 from .training.rollout import RolloutConfig
+from .training.returns import ShortReward
 
 
 @dataclass(frozen=True)
@@ -61,8 +62,46 @@ class TrainConfig:
     prior_decay_end: int = 3_000_000_000
     tile_decay_start: int = 100_000_000
     tile_decay_end: int = 2_500_000_000
-    use_action_prior: bool = True
-    leak_weight: float = .06
+    lr_peak: float = 1.5e-4
+    lr_floor: float = 1.5e-5
+    lr_hold_fraction: float = .2
+    critic_lr_mult: float = 2.
+    stage2_start_frames: int = 800_000_000
+    late_fraction: float = .85
+    ppg_every_early: int = 8
+    ppg_every_late: int = 16
+    wait_bias_init: float = 2.75
+    mana_prior_kl_weight: float = .04
+    mana_prior_kl_floor: float = 0.
+    full_elixir_leak_weight: float = .06
+    full_elixir_threshold: float = 9.5
+    mana_play_prob_5: float = .025
+    mana_play_prob_7: float = .04
+    mana_play_prob_9: float = .08
+    mana_play_prob_9_65: float = .25
+    mana_play_prob_10: float = .65
+    tile_entropy_weight: float = .008
+    tile_entropy_mid_ratio: float = .25
+    tile_entropy_end_ratio: float = .0625
+    tile_knot_fraction: float = 5/24
+    clip_ratio: float = .2
+    ppo_joint_kl_limit: float = .025
+    ppo_action_kl_limit: float = .025
+    ppo_tile_kl_limit: float = .090
+    ppg_action_kl_limit: float = .020
+    ppg_tile_kl_limit: float = .050
+    ppo_value_weight: float = .08
+    ppo_z_weight: float = .001
+    ppo_aux_weight: float = .1
+    critic_long_weight: float = 1.
+    critic_short_weight: float = .4
+    critic_wdl_weight: float = .3
+    gamma: float = .9998
+    short_gamma: float = .985
+    short_hp_weight: float = .65
+    short_crown_weight: float = .25
+    short_leak_weight: float = .008
+    short_hp_scale: float = 1500.
     gate_entropy_beta: float = 0.
     opt_entropy_beta: float = 0.
     sharp_start_frames: int = 800_000_000
@@ -71,7 +110,21 @@ class TrainConfig:
     seq_len: int = 16
     aux_mode: str = 'legacy'
     aux_phase: str = 'ppg'
-    actor_value_distill: bool = True
+    ppg_action_kl_weight: float = 1.
+    ppg_tile_kl_weight: float = .5
+    ppg_value_weight: float = 1.
+    ppg_z_weight: float = .001
+    ppg_wdl_weight: float = .25
+    opp_hand_weight: float = .08
+    opp_elixir_weight: float = .04
+    delta_hp_weight: float = .04
+    delta_hp_steps: int = 20
+    delta_hp_scale: int = 1500
+    spatial_near_steps: int = 4
+    spatial_far_steps: int = 8
+    spatial_weight: float = .20
+    hand_pos_weight: float = 16.
+    spatial_pos_weight: float = 12.
     spr_ema_decay: float = .99
     spr_weight: float = .25
     pub_spatial_weight: float = .20
@@ -101,11 +154,10 @@ class TrainConfig:
     br_history_frac: float = .20
     br_self_frac: float = .10
     opponent_manifest: str = ''
-    exploiter_frac: float = .15
+    exploiter_frac: float = 0.
     opt_entropy_floor: float = 0.
     opt_entropy_decay_start: int = 0
     opt_entropy_decay_end: int = 0
-    legacy_belief_aux: bool = True
     eval_heuristic: bool = False
     belief_label_clock: str = 'submit'
     opt_entropy_mode: str = 'legacy'
@@ -125,7 +177,7 @@ class TrainConfig:
         if self.opponent_sampling not in ('legacy','balanced') or (self.br_mode and self.opponent_sampling=='balanced'):
             raise ValueError('Balanced sampling requires ordinary 50% self-play')
         # Resolve omitted depths identically for Python callers and .cfg recipes.
-        # The Wave 8 curriculum always needs four static slots.
+        # The thinking curriculum needs at least four static slots.
         default = LOOP_DEPTHS.get(self.profile,4)
         if self.think_loops_max is None:
             object.__setattr__(self,'think_loops_max',4 if self.think_loops_mode=='curriculum' else default)
@@ -140,7 +192,7 @@ class TrainConfig:
         if (self.matchup_curriculum not in ('legacy','direct')
                 or type(self.br_mode) is not bool or type(self.anci_diagnostics) is not bool
                 or not isinstance(self.opponent_manifest,str)):
-            raise ValueError('Invalid Stage 3 configuration')
+            raise ValueError('Invalid matchup, opponent or diagnostic settings')
         for key, lower, upper in [('anci_lr_mult',.05,2.),('matchup_max_share',1/15,1.),
                                   ('matchup_uniform_frac',0.,1.),('exploiter_frac',0.,.5),
                                   ('br_target_frac',0.,1.),('br_history_frac',0.,1.),('br_self_frac',0.,1.)]:
@@ -155,24 +207,42 @@ class TrainConfig:
             raise ValueError('ANCI options require an ANCI profile')
         if self.br_mode and self.br_target_frac <= 0:
             raise ValueError('BR requires a positive primary target fraction')
-        for field, upper in (('replay_mix_frac', .5), ('gae_lambda_policy', 1.), ('gae_lambda_value', 1.)):
+        for field, upper in (('replay_mix_frac', .5), ('gamma', 1.), ('short_gamma', 1.),
+                             ('gae_lambda_policy', 1.), ('gae_lambda_value', 1.)):
             x = getattr(self, field)
             if type(x) not in (int, float) or not 0 <= x <= upper:
                 raise ValueError(f'{field} must be in [0, {upper}]')
         from .models.world_model import MODES
         if (self.aux_mode not in MODES or self.aux_phase not in ('ppo','ppg')
-                or not 0 <= self.spr_ema_decay < 1
-                or any(not 0 <= x < math.inf for x in (self.spr_weight,self.pub_spatial_weight,
-                                                        self.pub_hp_weight,self.belief_v2_weight))):
+                or not 0 <= self.spr_ema_decay < 1):
             raise ValueError('Invalid auxiliary configuration')
         if self.aux_mode != 'legacy' and self.profile not in PROFILES:
-            raise ValueError('Wave 3 heads require a recurrent A1 profile')
+            raise ValueError('Extended auxiliary heads require a recurrent A1 profile')
         if self.aux_mode == 'legacy' and self.aux_phase != 'ppg':
             raise ValueError('Legacy auxiliary heads belong to PPG')
-        if type(self.legacy_belief_aux) is not bool or type(self.eval_heuristic) is not bool:
-            raise ValueError('Expected boolean belief and evaluation switches')
-        if not self.legacy_belief_aux and self.aux_mode != 'legacy':
-            raise ValueError('legacy_belief_aux only controls legacy PPG')
+        if type(self.eval_heuristic) is not bool:
+            raise ValueError('Expected boolean eval_heuristic')
+        for name, value in vars(self).items():
+            if name.endswith(('_weight', '_kl_limit')) and (
+                    type(value) not in (float, int) or not 0 <= value < math.inf):
+                raise ValueError(f'{name} must be finite and nonnegative')
+        if not all(0 <= p <= 1 for p in self.mana_play_probs):
+            raise ValueError('Mana play probabilities must be in [0, 1]')
+        if (any(type(v) is not int for v in (self.spatial_near_steps, self.spatial_far_steps,
+                                            self.delta_hp_steps, self.delta_hp_scale))
+                or not 0 < self.spatial_near_steps < self.spatial_far_steps
+                or min(self.delta_hp_steps, self.delta_hp_scale) < 1):
+            raise ValueError('Expected positive auxiliary horizons and HP scale')
+        if (not math.isfinite(self.wait_bias_init) or not 0 <= self.full_elixir_threshold <= 10
+                or not 0 <= self.mana_prior_kl_floor <= self.mana_prior_kl_weight
+                or not 0 < self.tile_entropy_end_ratio <= self.tile_entropy_mid_ratio <= 1
+                or not 0 < self.tile_knot_fraction < 1 or not 0 < self.clip_ratio < 1
+                or not 0 < self.short_hp_scale < math.inf):
+            raise ValueError('Invalid prior, entropy, PPO clip or short reward scale')
+        if (not 0 <= self.lr_floor <= self.lr_peak < math.inf or not 0 < self.critic_lr_mult < math.inf
+                or not 0 <= self.lr_hold_fraction < 1 or self.stage2_start_frames < 0
+                or not 0 <= self.late_fraction <= 1 or min(self.ppg_every_early, self.ppg_every_late) < 1):
+            raise ValueError('Invalid learning rate or PPG schedule')
         if self.cuda_graphs and self.compile:
             raise ValueError('CUDA graph training requires an eager actor')
         if self.seq_len < 1:
@@ -208,7 +278,7 @@ class TrainConfig:
                 or not 0 <= self.prior_decay_start < self.prior_decay_end
                 or not 0 <= self.tile_decay_start < self.tile_decay_end
                 or any(not 0 <= x < math.inf for x in
-                       (self.leak_weight, self.gate_entropy_beta, self.opt_entropy_beta))):
+                       (self.gate_entropy_beta, self.opt_entropy_beta))):
             raise ValueError('invalid decay, league or regularization settings')
         start,end = self.opt_entropy_decay_start,self.opt_entropy_decay_end
         if (any(type(v) is not int or v < 0 for v in (start,end))
@@ -223,6 +293,24 @@ class TrainConfig:
                 or not math.isfinite(self.alpha) or self.alpha < 0):
             raise ValueError('invalid magnet settings')
 
+    @property
+    def mana_play_probs(self):
+        return (self.mana_play_prob_5, self.mana_play_prob_7, self.mana_play_prob_9,
+                self.mana_play_prob_9_65, self.mana_play_prob_10)
+
+    @property
+    def belief_targets(self):
+        if self.aux_mode != 'legacy':
+            return ()
+        return tuple(key for key, weight in (('opp_hand', self.opp_hand_weight),
+                                             ('opp_elx', self.opp_elixir_weight)) if weight)
+
+    def targets(self):
+        return dict(belief_targets=self.belief_targets,
+                    **self._options('aux_mode aux_phase fast_data replay_mix_frac gae_lambda_policy '
+                                    'gae_lambda_value gamma short_gamma delta_hp_steps delta_hp_scale '
+                                    'spatial_near_steps spatial_far_steps'))
+
     def rollout(self):
         return RolloutConfig(self.envs_per_chip, self.ticks, self.workers, self.seed, self.pool,
                              self.deck, self.exclude7, self.exclude8, oracle_mode=3 if self.use_oracle else 0,
@@ -231,7 +319,9 @@ class TrainConfig:
                              seq_len=self.sequence_length,value_micro=self.value_micro,
                              prepack=self.prepack, frozen_graph_rows=self.frozen_graph_rows,
                              critic_ghost_horizon=self.critic_ghost_horizon,
-                             belief_label_clock=self.belief_label_clock,
+                             belief_label_clock=self.belief_label_clock if self.belief_targets else 'off',
+                             short_reward=ShortReward(self.short_hp_weight, self.short_crown_weight,
+                                                      self.short_leak_weight, self.short_hp_scale),
                              self_play_frac=self.br_self_frac if self.br_mode else .5)
 
     @property
@@ -246,19 +336,32 @@ class TrainConfig:
                     think_loops_eval=self.think_loops_eval,
                     lr_scale=self.lr_scale, critic_epochs=self.critic_epochs, ppg_every=self.ppg_every,
                     actor_micro=self.actor_micro, critic_micro=self.critic_micro,
-                    warmup_updates=self.warmup_updates, schedule_frames=self.schedule_frames,
-                    prior_decay_start=self.prior_decay_start, prior_decay_end=self.prior_decay_end,
-                    tile_decay_start=self.tile_decay_start, tile_decay_end=self.tile_decay_end,
-                    use_action_prior=self.use_action_prior, leak_weight=self.leak_weight,
+                    schedule_options=self._options(
+                        'warmup_updates schedule_frames lr_peak lr_floor lr_hold_fraction '
+                        'prior_decay_start prior_decay_end mana_prior_kl_weight mana_prior_kl_floor '
+                        'tile_decay_start tile_decay_end tile_entropy_weight tile_entropy_mid_ratio '
+                        'tile_entropy_end_ratio tile_knot_fraction stage2_start_frames late_fraction '
+                        'ppg_every_early ppg_every_late'),
+                    ppo_options=dict(mana_play_probs=self.mana_play_probs, **self._options(
+                        'clip_ratio full_elixir_leak_weight full_elixir_threshold ppo_z_weight ppo_value_weight')),
+                    ppg_options=self._options(
+                        'ppg_action_kl_weight ppg_tile_kl_weight ppg_value_weight ppg_z_weight ppg_wdl_weight '
+                        'opp_hand_weight opp_elixir_weight delta_hp_weight spatial_weight hand_pos_weight spatial_pos_weight'),
+                    critic_options=self._options('critic_long_weight critic_short_weight critic_wdl_weight'),
+                    ppo_limits=(self.ppo_joint_kl_limit, self.ppo_action_kl_limit, self.ppo_tile_kl_limit),
+                    ppg_limits=(self.ppg_action_kl_limit, self.ppg_tile_kl_limit),
+                    critic_lr_mult=self.critic_lr_mult, ppo_aux_weight=self.ppo_aux_weight,
                     gate_entropy_beta=self.gate_entropy_beta, opt_entropy_beta=self.opt_entropy_beta,
                     opt_entropy_mode=self.opt_entropy_mode,
                     opt_entropy_floor=self.opt_entropy_floor, opt_entropy_decay_start=self.opt_entropy_decay_start,
                     opt_entropy_decay_end=self.opt_entropy_decay_end,
                     magnet=self.mode, alpha=self.alpha, decay=self.decay, compile=self.compile,
                     refresh_updates=self.refresh_updates,
-                    aux_mode=self.aux_mode, aux_phase=self.aux_phase, actor_value_distill=self.actor_value_distill,
-                    legacy_belief_aux=self.legacy_belief_aux,
+                    aux_mode=self.aux_mode, aux_phase=self.aux_phase,
                     spr_ema_decay=self.spr_ema_decay, spr_weight=self.spr_weight,
                     pub_spatial_weight=self.pub_spatial_weight, pub_hp_weight=self.pub_hp_weight,
                     belief_v2_weight=self.belief_v2_weight,
                     cuda_graphs=self.cuda_graphs, fast_embedding=self.fast_embedding)
+
+    def _options(self, names):
+        return {name: getattr(self, name) for name in names.split()}

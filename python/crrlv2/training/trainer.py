@@ -229,7 +229,7 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
         if not manifest.exists():
             # The initial checkpoint may have committed just before config.json.
             _, initial = cp.load(root, verify_only=True)
-            config = effective_config(cfg, initial['config'])
+            config = effective_config(cfg)
             if (initial['config'] != config or initial['update'] != 0 or
                     initial['hashes'] != dict(hashes, run_id=initial['hashes']['run_id'])):
                 raise ValueError('Missing run manifest')
@@ -260,7 +260,7 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
         if actor.cfg != ApexConfig(cfg.profile):
             raise ValueError('weights profile mismatch')
     else:
-        actor = build(cfg.profile, seed=a_seed, use_action_prior=cfg.use_action_prior, **asdict(cfg.observation))
+        actor = build(cfg.profile, seed=a_seed, wait_bias_init=cfg.wait_bias_init, **asdict(cfg.observation))
         if weights:
             imported = a1_snapshot(weights,actor)
             with torch.no_grad():
@@ -272,10 +272,10 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
         load_params(actor, shared['actor'])
         load_params(critic, shared['critic'])
         del shared
-    if not resume and not cfg.use_action_prior and (weights or shared_init):
-        # Shared and imported parameters replace the constructor's initial bias.
+    if not resume and shared_init:
+        # Shared random initialization uses this arm’s bias. Imported weights keep their learned bias.
         with torch.no_grad():
-            actor.p['4_heads/wait_bias'].zero_()
+            actor.p['4_heads/wait_bias'].fill_(cfg.wait_bias_init)
     actor.cuda()
     critic.cuda()
     learner = Learner(actor, critic, **cfg.learner())
@@ -344,10 +344,8 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
             actions = _actions(batch)
             actor_b, critic_b, targets = prepare_targets(
                 batch, replay, seed=np.random.SeedSequence([cfg.seed, learner.update_index, 0x5245]),
-                critic_k=cfg.macro_ticks//2, need_aux=learner.need_aux(), fast_data=cfg.fast_data,
-                aux_mode=cfg.aux_mode, aux_phase=cfg.aux_phase, spr_ema=learner.spr_ema,
-                replay_mix_frac=cfg.replay_mix_frac, gae_lambda_policy=cfg.gae_lambda_policy,
-                gae_lambda_value=cfg.gae_lambda_value)
+                critic_k=cfg.macro_ticks//2, need_aux=learner.need_aux(), spr_ema=learner.spr_ema,
+                **cfg.targets())
             if cfg.critic_ghost_horizon != 60:
                 targets.update(critic_ghost_horizon=cfg.critic_ghost_horizon,
                                PrivCritic='Yes' if cfg.critic_ghost_horizon else 'NoGhost')

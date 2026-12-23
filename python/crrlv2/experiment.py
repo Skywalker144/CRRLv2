@@ -42,8 +42,6 @@ def experiment_plan(config, work_dir=None):
         raise ValueError('Expected distinct local CUDA indices or UUIDs')
     shared = opts.get('shared_init', True)
     arms, groups, views = [], {}, []
-    manifest = directory/'plan.json'
-    previous = {a['name']:a['config'] for a in json.loads(manifest.read_bytes())['arms']} if manifest.exists() else {}
     for name, relative in sections['arms'].items():
         if not re.fullmatch(r'[\w][\w.-]*',name):
             raise ValueError('Invalid arm name')
@@ -55,7 +53,7 @@ def experiment_plan(config, work_dir=None):
             if key in groups and groups[key]['seed'] != cfg.seed:
                 raise ValueError('Shared initialization requires matching seeds per model geometry')
             groups[key] = dict(profile=key, seed=cfg.seed)
-        arms.append(dict(name=name, config=effective_config(cfg, previous.get(name)), profile=str(profile),
+        arms.append(dict(name=name, config=effective_config(cfg), profile=str(profile),
                          group=key if shared else None, run_dir=str(directory/'runs'/name)))
     if not arms:
         raise ValueError('Missing experiment arms')
@@ -116,15 +114,14 @@ def _ensure_policies(folder, cfg, initial, doc, update, current):
         if info['key'] != initial['key'] or info['data'] != initial['sha256']:
             raise ValueError('Shared initialization digest mismatch')
         start = state['actor']
-        if not cfg.use_action_prior:
-            start = {**start, '4_heads/wait_bias': np.zeros_like(start['4_heads/wait_bias'])}
+        start = {**start, '4_heads/wait_bias': np.full_like(start['4_heads/wait_bias'], cfg.wait_bias_init)}
     elif update == 0:
         start = current
     elif doc['origin']['weights']:
         raise ValueError('Missing original arm weights for u0')
     else:
         seed = np.random.SeedSequence(cfg.seed).spawn(2)[0]
-        start = host_params(build(profile, seed=seed, use_action_prior=cfg.use_action_prior))
+        start = host_params(build(profile, seed=seed, wait_bias_init=cfg.wait_bias_init))
 
     if update == 0 and initial and public_digest(start) != public_digest(current):
         raise ValueError('Initial arm checkpoint differs from shared initialization')
@@ -159,12 +156,10 @@ def _locked_progress(folder, arm, initial):
         if head['update'] != 0:
             raise ValueError('Missing arm manifest')
         if head['config'] != arm['config']:
-            cfg = load_profile(arm['profile'])
-            if any(effective_config(cfg, c) != c for c in (head['config'], arm['config'])):
-                raise ValueError('Missing arm manifest')
+            raise ValueError('Missing arm manifest')
         return 0, 0., 0
     cfg = load_profile(arm['profile'])
-    if effective_config(cfg, arm['config']) != arm['config']:
+    if effective_config(cfg) != arm['config']:
         raise ValueError('Arm configuration drift')
     hashes = dict(fingerprints(cfg), publish_history=True)
     if initial:

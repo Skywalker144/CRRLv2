@@ -314,25 +314,18 @@ def test_retire_pinned_and_champion_share():
     assert 2 not in outcomes and abs(.5*np.mean(np.asarray(outcomes)>0)-.15)<.012
 
 
-def test_stage3_configs_and_extension_identity(tmp_path):
+def test_league_settings(tmp_path):
     quoted = tmp_path/'quoted.cfg'
-    quoted.write_text(f'@include "{ROOT}/configs/stage3/recipe_s3_v1.cfg"\n'
+    quoted.write_text(f'@include "{ROOT}/configs/a1_baseline_10m/run.cfg"\n'
                       '[league]\nmatchup_curriculum="direct"\nopponent_manifest=""\n')
-    assert load_profile(quoted)==load_profile(ROOT/'configs/stage3/recipe_s3_v1.cfg')
-    champ,rs,br,h0,h60 = [load_profile(ROOT/f'configs/exp_s3_{name}/run.cfg') for name in
-                           ('anci_v2_champ_10m','rs_champ_10m','br_exploiter_10m',
-                            'ghost_ablation_h0','ghost_ablation_h60')]
-    assert h60==replace(h0,critic_ghost_horizon=60)
-    assert br.br_mode and br.rollout().learners==140 and br.updates==200
-    assert champ.profile==NAME and champ.lr_scale==.75 and rs.profile=='rs_10m_full'
+    champ = load_profile(quoted)
+    assert champ.matchup_curriculum == 'direct' and not champ.opponent_manifest
+    assert replace(champ,br_mode=True).rollout().learners == 140
     for extra in (dict(anci_lr_mult=.04),dict(matchup_max_share=.06),dict(br_self_frac=.05),
                   dict(matchup_curriculum='bad'),dict(exploiter_frac=.6),dict(matchup_uniform_frac=-.1)):
         with pytest.raises(ValueError):
             replace(champ,**extra)
-    base = load_profile(ROOT/'configs/exp_s2_anci_spr_vd_rnad_10m/run.cfg')
-    old = {k:v for k,v in asdict(base).items() if not k.startswith(('anci_','br_','matchup_'))
-           and k not in ('opponent_manifest','exploiter_frac')}
-    assert effective_config(base,old)==old
+    assert effective_config(champ)['matchup_curriculum'] == 'direct'
 
 
 def test_optimizer_diagnostics_and_rejection(actor,batch,monkeypatch):

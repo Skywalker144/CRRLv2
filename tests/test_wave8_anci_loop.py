@@ -197,10 +197,6 @@ def test_layout_and_legacy_identities():
     assert anci.layout(anci.V2N)==dict(anci.layout(anci.V2),card_pool='soft-norm-0.10')
     for p in PROFILES:
         assert reg.state_schema(p)==reg.state_schema(anci.V2)
-    for cfg in (ROOT/'configs').glob('exp_s[23]*/run.cfg'):
-        spec = load_profile(cfg)
-        old = {k:v for k,v in asdict(spec).items() if not k.startswith('think_loops')}
-        assert effective_config(spec,old)==old
 
 
 def test_configs_and_one_based_curriculum():
@@ -210,12 +206,9 @@ def test_configs_and_one_based_curriculum():
     assert {f(i) for i in range(301,501)}=={1,2,3,4}
     assert [f(i) for i in range(280,310)]==[f(i) for i in range(309,279,-1)][::-1]
     assert thinking_depth(642,600,'fixed',3)==3
-    p3,p4,big = [load_profile(ROOT/f'configs/exp_w8_{k}') for k in
-                 ('anci_v2n_10m','anci_loop_10m','anci_loop_5090_10m')]
-    assert replace(p3,profile=anci.LOOP,think_loops_mode='curriculum')==p4
-    assert replace(p4,updates=900,actor_micro=192,critic_micro=256,value_micro=256)==big
-    assert p4.aux_mode=='spr_self' and p4.actor_value_distill and p4.anci_diagnostics
-    assert p4.opt_entropy_beta==.0015 and p4.tile_decay_end==90_000_000
+    p4 = replace(load_profile(ROOT/'configs/human_s0_smoke'),profile=anci.LOOP,
+                 think_loops_mode='curriculum',anci_diagnostics=True)
+    assert effective_config(p4)['think_loops_mode'] == 'curriculum'
     for kw in (dict(think_loops_mode='random'),dict(think_loops_max=3),dict(think_loops_eval=0),
                dict(think_loops_eval=True),dict(profile=anci.V2)):
         with pytest.raises(ValueError):
@@ -229,7 +222,7 @@ def test_depth_replay_anchors_spr_and_transaction(batch,monkeypatch):
     monkeypatch.setattr(learner,'random_state',torch.get_rng_state)
     monkeypatch.setattr(learner,'restore_random',torch.set_rng_state)
     cfg = replace(w4.learner_config('spr_self','rnad'),profile=anci.LOOP,
-                  think_loops_mode='curriculum',think_loops_eval=6,actor_value_distill=True,
+                  think_loops_mode='curriculum',think_loops_eval=6,ppo_value_weight=.08,ppg_value_weight=1.,
                   anci_diagnostics=True)
     actor = w6.active(anci.LOOP).train()
     l = Learner(actor,DualLaneCritic(seed=7),**cfg.learner())
@@ -465,7 +458,7 @@ def test_cuda_spr_ppo_ppg_anchor_updates(profile,monkeypatch):
 @pytest.mark.cuda
 def test_cuda_curriculum_rollout_and_replay():
     cfg = replace(w4.learner_config('spr_self','rnad',True),profile=anci.LOOP,
-                  think_loops_mode='curriculum',think_loops_eval=6,actor_value_distill=True,
+                  think_loops_mode='curriculum',think_loops_eval=6,ppo_value_weight=.08,ppg_value_weight=1.,
                   ticks=96,prepack=True,value_micro=8,frozen_graph_rows=16,anci_diagnostics=True)
     l = Learner(reg.build(anci.LOOP).cuda(),DualLaneCritic(seed=19).cuda(),**cfg.learner())
     replay = TerminalReplay()

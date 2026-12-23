@@ -1,6 +1,6 @@
 """Run identities bind initialization, effective settings, learner and native ABI."""
 from contextlib import contextmanager
-from dataclasses import asdict, fields
+from dataclasses import asdict
 import fcntl
 import hashlib
 import json
@@ -17,46 +17,9 @@ from .training.checkpoint import canonical, digest, atomic
 from .training.rng import RNG_VERSION
 
 
-def effective_config(cfg, saved=None):
-    # Preserve the exact historical wire dictionary and run_id across resume.
-    current = asdict(cfg)
-    for key, default in [('legacy_belief_aux',True), ('eval_heuristic',False),
-                         ('belief_label_clock','submit'), ('opt_entropy_mode','legacy'),
-                         ('opponent_sampling','legacy')]:
-        if current[key] == default and (saved is None or key not in saved):
-            del current[key]
-    # Rebuilding an unchanged pre-schedule recipe must also reproduce the original
-    # run_id when there is no saved manifest to compare against yet.
-    if saved is None and not (cfg.opt_entropy_floor or cfg.opt_entropy_decay_start or cfg.opt_entropy_decay_end):
-        for key in ('opt_entropy_floor','opt_entropy_decay_start','opt_entropy_decay_end'):
-            del current[key]
-    if saved is not None:
-        extensions = {'anci_lr_mult','anci_diagnostics','matchup_curriculum','matchup_uniform_frac',
-                      'think_loops_mode','think_loops_max','think_loops_eval',
-                      'opt_entropy_floor','opt_entropy_decay_start','opt_entropy_decay_end',
-                      'matchup_max_share','br_mode','br_target_frac','br_history_frac','br_self_frac',
-                      'opponent_manifest','exploiter_frac','replay_mix_frac','gae_lambda_policy','gae_lambda_value','critic_ghost_horizon',
-                      'refresh_updates','aux_mode','aux_phase','actor_value_distill','spr_ema_decay','spr_weight',
-                      'pub_spatial_weight','pub_hp_weight','belief_v2_weight',
-                      'value_micro', 'prepack', 'frozen_graph_rows',
-                      'fast_data', 'cuda_graphs', 'fast_embedding', 'seq_len', 'warmup_updates', 'schedule_frames', 'prior_decay_start', 'prior_decay_end',
-                      'tile_decay_start', 'tile_decay_end', 'use_action_prior', 'leak_weight',
-                      'gate_entropy_beta', 'opt_entropy_beta', 'sharp_start_frames',
-                      'adaptive_start_frames', 'adaptive_min_pairs'}
-        for f in fields(cfg):
-            # Pre-loop manifests used the legacy depth 4 for both omitted fields.
-            default = 4 if f.name in ('think_loops_max','think_loops_eval') else f.default
-            if f.name in extensions and f.name not in saved and current[f.name] == default:
-                del current[f.name]
-    if saved is not None and not (cfg.reaction_delay_ticks or cfg.strict_human_obs):
-        prior = {k:v for k,v in current.items() if k not in ('reaction_delay_ticks', 'strict_human_obs')}
-        if prior == saved:
-            return prior
-    if saved is not None and cfg.observation == Observation():
-        legacy = {k:v for k,v in current.items() if k not in asdict(Observation())}
-        if legacy == saved:
-            return legacy
-    return current
+def effective_config(cfg):
+    """Run identity includes every training setting, including explicit zeros."""
+    return asdict(cfg)
 
 
 def fingerprints(cfg=None):
@@ -69,7 +32,7 @@ def fingerprints(cfg=None):
             versions = dict(versions, policy_layout=layout_digest(cfg.profile))
     return dict(**versions, engine=engine, contract=CONTRACT, inventory=ASSET_SHA256,
                 classic=digest(ASSET.with_name('classic6.json')), rng=RNG_VERSION,
-                torch=str(torch.__version__), algorithm='crrlv2-phase4-audit-v1')
+                torch=str(torch.__version__), algorithm='crrlv2-cosine-prior-v2')
 
 
 def identity(cfg, hashes, weights, exploiters):
@@ -81,7 +44,7 @@ def identity(cfg, hashes, weights, exploiters):
 
 def validate_identity(path, cfg, hashes):
     doc = json.loads(path.read_bytes())
-    body = dict(config=effective_config(cfg, doc['config']), hashes=hashes, origin=doc['origin'])
+    body = dict(config=effective_config(cfg), hashes=hashes, origin=doc['origin'])
     if (doc.get('run_id') != hashlib.sha256(canonical(body)).hexdigest()
             or any(doc[k] != v for k, v in body.items())):
         raise ValueError('Incompatible run identity or effective configuration')

@@ -39,24 +39,22 @@ def threads():
     torch.set_num_threads(old)
 
 
-def test_base_recipes_and_legacy_identity():
+def test_base_recipes_and_identity():
     a,b = map(load_profile,(BASE1,BASE2))
     assert a.reaction_delay_ticks == b.reaction_delay_ticks == 5
     assert a.use_oracle and a.use_phys_ghost and a.use_observer_ledger and not a.strict_human_obs
-    assert b.profile == GRU and b.observation == registry.A1 and b.legacy_belief_aux
-    assert a.eval_heuristic and b.eval_heuristic and not a.eval_opponent and b.eval_opponent
+    assert b.profile == GRU and b.observation == registry.A1 and b.opp_hand_weight and b.opp_elixir_weight
+    assert a.eval_heuristic and b.eval_heuristic and not a.eval_opponent and not b.eval_opponent
     for cfg in (a,b):
         assert cfg.eval_pairs == 24 and cfg.eval_every == 100
         assert cfg.mode == 'none' and cfg.aux_mode == 'legacy' and cfg.opt_entropy_beta == 0
-        assert cfg.schedule_frames == 120000000 and cfg.use_action_prior
+        assert cfg.schedule_frames == 120000000 and cfg.mana_prior_kl_weight
     with pytest.raises(ValueError):
         replace(a,eval_heuristic=False)
     for kw in (dict(seq_len=48),dict(seq_len=64,actor_micro=96),dict(seq_len=32,envs_per_chip=12)):
         with pytest.raises(ValueError):
             replace(b,**kw)
-    defaults = effective_config(load_profile(ROOT/'configs/human_s0_smoke'))
-    assert {'legacy_belief_aux','eval_heuristic'}.isdisjoint(defaults)
-    assert effective_config(replace(b,legacy_belief_aux=False))['legacy_belief_aux'] is False
+    assert effective_config(replace(b,opp_hand_weight=0.))['opp_hand_weight'] == 0.
 
 
 def test_enemy_deploy_pool_and_neutral_gru():
@@ -141,8 +139,12 @@ def test_belief_terms_switch():
                 g=labels.float(),spatial_valid=valid[:,None].expand(2,2),spatial=torch.zeros(2,144,8))
     args = (y,data,ppo.actor_counts(data,True),ppo.logps(y,*ppo.legal_masks(u)))
     old,terms = ppg.ppg_loss(*args)
-    assert torch.equal(old,ppg.ppg_loss(*args,legacy_belief_aux=True)[0])
-    new,off = ppg.ppg_loss(*args,legacy_belief_aux=False)
+    for key, term, weight in [('opp_hand_weight','hand',.08), ('opp_elixir_weight','elixir',.04),
+                              ('ppg_value_weight','long',1.)]:
+        partial, values = ppg.ppg_loss(*args,**{key:0.})
+        assert values[term] == 0.
+        torch.testing.assert_close(old-partial,weight*terms[term])
+    new,off = ppg.ppg_loss(*args,opp_hand_weight=0.,opp_elixir_weight=0.)
     assert off['hand']==off['elixir']==0
     torch.testing.assert_close(old-new,.08*terms['hand']+.04*terms['elixir'])
     grad, = torch.autograd.grad(new,y.aux_belief)
@@ -233,13 +235,14 @@ def test_cuda_gru_bptt64_training():
     from crrlv2.models import DualLaneCritic
     from crrlv2.training.returns import prepare_targets
     cfg = replace(load_profile(BASE2),envs_per_chip=16,seq_len=64,ppg_every=1,
-                  value_micro=32,frozen_graph_rows=32,legacy_belief_aux=False)
+                  value_micro=32,frozen_graph_rows=32,opp_hand_weight=0.,opp_elixir_weight=0.)
     actor,critic = registry.build(GRU).cuda(),DualLaneCritic().cuda()
     learner = Learner(actor,critic,**cfg.learner())
     with Collector(actor,critic,cfg.rollout()) as col:
         batch = col.collect()
     assert set(batch.sequences.starts)=={0,1}
-    data,targets,metrics = prepare_targets(batch,TerminalReplay(),seed=42,fast_data=True,need_aux=True)
+    data,targets,metrics = prepare_targets(batch,TerminalReplay(),seed=42,need_aux=True,**cfg.targets())
+    assert not {'opp_hand','opp_elx','belief_valid'}.intersection(data)
     assert not metrics['engine_faults']
     stats = learner.update(data,targets)
     assert stats['ppg_steps'] and max(stats['mb0_k3'])<1e-6 and not any(stats['rollback'].values())
@@ -249,9 +252,7 @@ def test_cuda_gru_bptt64_training():
 @pytest.mark.cuda
 def test_cuda_port_zero_web_play_and_export(tmp_path):
     from crrlv2.publication import publish
-    rs = ROOT/'data/exp_s2_rs_spr_vd_rnad_10m/policies/actor_u000900.npz'
-    if not rs.exists():
-        rs = publish(tmp_path,registry.build(GRU),0)
+    rs = publish(tmp_path,registry.build(GRU),0)
     child = subprocess.Popen(['bash','scripts/run.sh','web','--port','0','--policy',f'Official={ACTOR}',
                               '--policy',f'Human={rs}'],cwd=ROOT,stdout=subprocess.PIPE,text=True)
     try:
@@ -339,7 +340,7 @@ def test_cuda_training_anchors(tmp_path,base):
     cfg = replace(load_profile(base),eval_pairs=1)
     actor = registry.build(cfg.profile,observation=cfg.observation).cuda()
     sha = None
-    if cfg.eval_opponent:
+    if base == BASE2:  # Exercise dual anchors without an old experiment on disk.
         other = publish(tmp_path,registry.build('apex_10m',observation=registry.A1),0)
         sha = checkpoint.digest(other)
         cfg = replace(cfg,eval_opponent=str(other))

@@ -294,7 +294,7 @@ def test_fast_twins(tmp_path):
     cfg.write_text(f'@include "{PROFILE}/run.cfg"\n[run]\nprofile={FULL}\n'
                    '[train]\nfast_data=true\ncuda_graphs=true\nfast_embedding=true\n'
                    '[rollout]\nprepack=true\nfrozen_graph_rows=16\nvalue_micro=8\n'
-                   '[learner]\nseq_len=16\nactor_micro=96\nuse_action_prior=false\n')
+                   '[learner]\nseq_len=16\nactor_micro=96\nwait_bias_init=0\nmana_prior_kl_weight=0\nfull_elixir_leak_weight=0\n')
     cmd=['bash','scripts/run.sh']
     subprocess.check_output([*cmd,'check-config','--config',cfg],cwd=ROOT)
     left,right = tmp_path/'left',tmp_path/'right'

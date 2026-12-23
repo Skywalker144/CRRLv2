@@ -33,7 +33,6 @@ from test_world_model_and_probes import batch, trace
 NAME = anci.PROFILE
 BASE = 'rs_10m_full'
 SMOKE = ROOT/'configs/human_s0_smoke'
-CONFIGS = ROOT/'configs/wave4'
 
 
 @pytest.fixture(scope='module',autouse=True)
@@ -76,8 +75,8 @@ def active(seed=642,mode='legacy'):
 
 
 def test_cold_start_preserves_every_proposal_and_state(frame):
-    actor = registry.build(NAME,seed=99,use_action_prior=False)
-    base = registry.build(BASE,seed=99,use_action_prior=False)
+    actor = registry.build(NAME,seed=99,wait_bias_init=0.)
+    base = registry.build(BASE,seed=99,wait_bias_init=0.)
     assert 11_200_000<=actor.deploy_count<=11_800_000
     assert all(torch.equal(t,actor.p[k]) for k,t in base.p.items())
     assert all(not actor.p[k].any() for k in anci.ZERO)
@@ -259,7 +258,7 @@ def test_delayed_frame_and_proposal_only(frame):
 def learner_config(mode='legacy',magnet='none',graphs=False):
     return replace(load_profile(SMOKE),profile=NAME,aux_mode=mode,actor_micro=96,mode=magnet,
                    refresh_updates=2,cuda_graphs=graphs,fast_data=True,fast_embedding=True,
-                   actor_value_distill=False,ppg_every=1)
+                   ppo_value_weight=0.,ppg_value_weight=0.,ppg_every=1)
 
 
 @pytest.mark.parametrize('mode',world_model.MODES[1:])
@@ -292,16 +291,13 @@ def test_world_loss_and_public_snapshot(tmp_path,batch,frame,mode):
 
 
 def test_rnad_config_and_prior_identity():
-    cfg = load_profile(CONFIGS/'anci_10m_rnad.cfg')
+    cfg = replace(load_profile(SMOKE),profile=NAME,mode='rnad')
     assert cfg.mode=='rnad' and cfg.refresh_updates==50 and cfg.learner()['refresh_updates']==50
     for x in (0,-1,True,3.5):
         with pytest.raises(ValueError):
             replace(cfg,refresh_updates=x)
-    legacy = load_profile(ROOT/'configs/wave2_fast/rs_10m_full.cfg')
-    saved = asdict(legacy)
-    saved.pop('refresh_updates')
-    assert effective_config(legacy,saved)==saved
-    assert effective_config(replace(legacy,refresh_updates=2),saved)!=saved
+    assert effective_config(cfg)['refresh_updates'] == 50
+    assert effective_config(replace(cfg,refresh_updates=2)) != effective_config(cfg)
 
 
 def flat(model):
@@ -558,7 +554,7 @@ def test_cuda_cli_exploiter_and_reference_twins(name,tmp_path):
     cfg.write_text(f'@include "{SMOKE}/run.cfg"\n[run]\nprofile={name}\n'
                    '[magnet]\nmode=rnad\nrefresh_updates=2\n'
                    '[learner]\nactor_micro=96\nppg_every=1\n'+
-                   ('aux_mode=hybrid\nactor_value_distill=false\n[train]\nfast_data=true\n'
+                   ('aux_mode=hybrid\nppo_value_weight=0\nppg_value_weight=0\n[train]\nfast_data=true\n'
                     'cuda_graphs=true\nfast_embedding=true\n' if recurrent else ''))
     cli = ['bash','scripts/run.sh']
     subprocess.check_output([*cli,'check-config','--config',cfg],cwd=ROOT)

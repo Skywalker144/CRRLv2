@@ -65,7 +65,7 @@ ALPHA_PHYS_INIT = np.array([
     [0.4, 0.8, 0.4, 0.0, -1.0, 0.0, 1.2, 0.6, 1.0, 0.0, 0.0, -1.5, 0.4, 0.0, 0.0, 0.0],
     [6.0, 6.0, 5.0, -3.5, 1.5, 2.5, 3.5, 1.5, 2.5, 3.5, 4.5, -2.0, 0.0, -3.5, 0.0, 0.0],
 ], dtype=np.float32)
-def _actor_parameters(cfg: ApexConfig, rng: np.random.Generator | None, *, use_action_prior=True):
+def _actor_parameters(cfg: ApexConfig, rng: np.random.Generator | None, *, wait_bias_init=WAIT_BIAS_INIT):
     p: dict[str, Any] = {}
 
     def add(k: str, *shape: int, scale: float = 1.0):
@@ -166,7 +166,7 @@ def _actor_parameters(cfg: ApexConfig, rng: np.random.Generator | None, *, use_a
     add("4_heads/wait_w2", cfg.d_plan, cfg.d_plan, scale=0.5)
     add("4_heads/act_compare", 2 * cfg.d_plan, cfg.d_plan)
     add("4_heads/act_out", cfg.d_plan, 1, scale=0.25)
-    p["4_heads/wait_bias"] = (1,) if rng is None else np.array([WAIT_BIAS_INIT if use_action_prior else 0.], dtype=np.float32)
+    p["4_heads/wait_bias"] = (1,) if rng is None else np.array([wait_bias_init], dtype=np.float32)
 
     add("4_heads/aux_val", cfg.d_plan, 54, scale=0.25)
     add("4_heads/aux_belief", cfg.d_plan, 288, scale=0.25)
