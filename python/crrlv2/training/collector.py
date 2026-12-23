@@ -182,7 +182,7 @@ class _Bank:
         sp = np.arange(len(p)) % self.owner.e < self.owner.sp
         self.owner.leaks += (np.count_nonzero(clean & ~p & (blue > 0)) +
                              np.count_nonzero(clean & (sp | p) & (red > 0)))
-        short = .65*np.clip(delta/1500., -1., 1.)+.25*(crowns[:, 0]-crowns[:, 1])+.008*wasted
+        short = self.owner.cfg.short_reward(delta, crowns[:, 0]-crowns[:, 1], wasted)
         host['short_rewards'][:, t] = (sign*short).reshape(4, -1)
         if np.any((new.packed[:, 177].reshape(4, 2, -1) != m['next_tick'].reshape(4, 1, -1))
                   & (new.fault.reshape(4, 1, -1) == 0)):
