@@ -64,9 +64,12 @@ def test_stratified_decks(pairs):
         assert sorted(Counter(a for a,b in batch).values())==[2,2,2,3,3,3]
 
 
-def test_joint_fit_against_reference(monkeypatch):
+def test_joint_fit_against_reference(monkeypatch,tmp_path):
     monkeypatch.setattr(autoelo,'_history',lambda arm:[dict(update=u) for u in range(0,301,25)])
-    cfg = autoelo.load_evaluation(ROOT/'configs/exp1_trick_ablation/eval.cfg')
+    path = tmp_path/'eval.cfg'
+    path.write_text('[evaluation]\npairs=30\nstride=1\nskip_strides=1,2,4,8\n'
+                    'anchor_first=true\ncross_milestones=100,200,300\nfinal_cross=true\nbootstrap=2000\n')
+    cfg = autoelo.load_evaluation(path)
     nodes,edges,finals = autoelo.selection(dict(arms=[dict(name=k) for k in 'ABCDE']),cfg)
     assert (len(nodes),len(edges))==(65,415)
     assert all((f'A@{i}',f'B@{j}') in edges for i in (100,200,300) for j in (100,200,300))
