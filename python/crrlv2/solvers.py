@@ -104,18 +104,28 @@ def bradley_terry_elo(wins, games, *, center=1000.0, prior_games=2.0, sparse=Fal
     count = games[left, right] + prior_games
     success = wins[left, right] + prior_games / 2
 
-    def objective(ratings):
+    def objective(free):
+        ratings = np.empty(len(wins), dtype=float)
+        ratings[0] = 0.0
+        ratings[1:] = free
         diff = ratings[left] - ratings[right]
         loss = np.sum(count * np.logaddexp(0, diff) - success * diff)
         residual = count * expit(diff) - success
         gradient = (np.bincount(left, residual, minlength=len(ratings))
                     - np.bincount(right, residual, minlength=len(ratings)))
-        return loss, gradient
+        return loss, gradient[1:]
 
     if len(wins) == 1:
         return np.array([center])
-    result = minimize(objective, np.zeros(len(wins)), jac=True, method="BFGS")
+    x0 = np.zeros(len(wins) - 1, dtype=float)
+    result = minimize(objective, x0, jac=True, method="BFGS")
+    if not result.success and np.linalg.norm(result.jac, ord=np.inf) > 1e-5:
+        result = minimize(objective, result.x, jac=True, method="L-BFGS-B",
+                          options={"ftol": 0.0, "gtol": 1e-9})
     if not result.success and np.linalg.norm(result.jac, ord=np.inf) > 1e-5:
         raise RuntimeError(f"Bradley–Terry fit failed: {result.message}")
-    scores = result.x - result.x.mean()
+    scores = np.empty(len(wins), dtype=float)
+    scores[0] = 0.0
+    scores[1:] = result.x
+    scores -= scores.mean()
     return center + (400 / np.log(10)) * scores
