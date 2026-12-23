@@ -1,6 +1,7 @@
 """Four logical shards. Time t belongs to bank t%2, successor t+2."""
 from dataclasses import dataclass
 from .sequences import SequenceRollout
+from .returns import ShortReward
 
 import torch
 
@@ -35,6 +36,7 @@ class RolloutConfig:
     critic_ghost_horizon: int = 60
     self_play_frac: float = .5
     belief_label_clock: str = 'submit'
+    short_reward: ShortReward = ShortReward()
 
     def __post_init__(self):
         Observation(self.command_delay_ticks, bool(self.oracle_mode), not self.strict_human_obs,
@@ -45,7 +47,7 @@ class RolloutConfig:
             raise ValueError('Custom Critic Ghost requires a separate Strict Human-S0 Actor packet')
         if not 0 <= self.self_play_frac < 1 or self.self_play >= self.envs_per_chip:
             raise ValueError('Need a frozen pair in each shard')
-        if self.belief_label_clock not in ('submit','obs'):
+        if self.belief_label_clock not in ('submit','obs','off'):
             raise ValueError('Invalid belief label clock')
         if self.value_micro < 0 or self.frozen_graph_rows < 0:
             raise ValueError('Expected nonnegative rollout batch sizes')
