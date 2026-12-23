@@ -1,11 +1,14 @@
 # CRRLv2 方向 A 研究日志
 
-## 当前状态（2026-12-23 17:05，新会话 / `/compact` 首读）
-- **协作模式与主线**：人类主导研究模式（方向/预算/长训>1h 须人类拍板）；`codex-collab` Skill（三道隔离+`turn_id` 绑定）、`AGENTS.md`、`docs/RESEARCH_CHARTER.md` 已完成精简升级；Codex 档位 `gpt-6.3-astra max fast`。
-- **最新已验证基线代码**：`origin/main @ d8eb061`（`source_sha256 = 9579130f...`，双机已同步），落地三项底座修复：① `belief_label_clock = obs` 可见因果口径与 `obs_truth`/`visible_only` 双轨探针；② `opt_entropy_mode = chain_card` 纯 4 手牌条件熵（对 `WAIT`/`wait_bias`/技能严格零梯度）；③ `opponent_sampling = balanced`（50% 最新 SP + 4×12.5% 冻结四等份配额 + 32 对硬上限）。
-- **旧版 300u 双 Base 与强 Bot 实测**：纯公包启发式 Bot 已升级 `reactive-lane-v2`（`52286e8`，对 4 RL 均胜率 `14.1%→51.7%`）；旧 `Base1@u300`（5090, `apex_10m` 满外挂 D20+250ms）vs `reactive-lane-v2` `50.0% (24W-24L)`、`Mixed spells = 8.4%`、`stale = 204`；旧 `Base2@u300`（5080, `rs_10m_gru` Strict-S0 BPTT32, `legacy_belief_aux=true`）vs `A0_zero@u300` `52.1% (25W-23L)`、vs `reactive-lane-v2` `37.5% (18W-30L)`、`Mixed spells = 2.1%`、`stale = 60`；网页试玩两版均偏弱（300u 仅 29.5M 帧分摊 30 组 Classic6 对局 + 0 Sharp + 无弱卡组均衡 + Base2 法术塌陷）。
-- **`Base2@u300` 新双口径 Core80（96 开局）探针结论**：GRU 隐状态已展现记牌与算费容量（`visible_only.recall_remembered = 59.8%` vs `planner 27.9%`；`obs_truth` 圣水 MAE `planner 1.443 [1.386, 1.499]` 显著优于 `public_time 1.692 [1.646, 1.740]`，`hidden 1.582`；开局 `<110 tick` `hidden MAE = 0.074`），**但**该模型仍带旧 `legacy_belief_aux=true` 且 `macro` 清零对决几乎无跌幅（`50.5% vs 49.5%`, 192 局），20s/30s 回手准确率未超多数类基线。
-- **双机状态与待人类拍板项**：`sky-5090` 与 `sky-5080` 均空闲；新版候选配置 `configs/exp_base_v2_kata_10m/run.cfg` 与 `configs/exp_base_v2_human_10m/run.cfg` 待人类审查差异并拍板（① 速弩 1v1 vs Classic6；② `legacy_belief_aux`；③ `use_action_prior`；④ `opt_entropy_beta` 与 `sharp_start_frames`；⑤ 轮数），未获批准前不开长训。
+## 当前状态（2026-12-23 19:18，新会话 / `/compact` 首读）
+- **协作模式与主线**：人类主导研究模式；`codex-collab` 默认回落 `gpt-6.3-astra xhigh`、当前生效配置写入 [effort_override.md](file:///home/sky/.gemini/config/skills/codex-collab/effort_override.md)（`max fast`）；后续构想归档于 [docs/NEXT_GOALS.md](docs/NEXT_GOALS.md)。暂时搁置 CR-Kata 外挂对照，双机全投入 Strict Human-S0 单变量与规模实验。
+- **最新已验证基线代码**：`origin/main @ c826a74`（含三大底座修复 `d8eb061` + `rs_3m_gru` `3.02M` + `probes.py --pool fixed` + `play_by_card` 分卡诊断 + CUDA Graph 捕获期 GC 保护修复；双机 `source_sha256 = 11b0e566...` 逐字节一致，5090 284 项相关回归 + 5080 19 项专项测试全绿）。
+- **精确同硬件与跨卡测速（X-Bow 1v1, `256/256/256`, BPTT32, 0 回滚）**：5090 上 `rs_10m_gru = 26.755s/轮 (11.79 GiB)`、`rs_3m_gru = 21.595s/轮 (10.75 GiB)` → **同卡速度比 `R = 1.2389×`**（`10M@300u ≈ 3M@372u`）；5080 上 `rs_3m_gru = 37.921s/轮 (10.75 GiB)`（5090/5080 硬件比 `1.756×`）。
+- **当前在跑正式实验（方案 A：速弩 1v1 `10M vs 3M` 等帧数 + 等墙钟 Scaling Law）**：
+  - `sky-5090`：`data/exp_scale_xbow_10m`（`rs_10m_gru`, `300u`, ~2.25h, `eval_every=50`, `--publish-history`）；
+  - `sky-5080`：`data/exp_scale_xbow_3m`（`rs_3m_gru`, `375u`, ~4.0h, `eval_every=25`, `--publish-history`）；
+  - 统一配方：Strict Human-S0、D20+250ms、速弩 1v1、`256/256/256`、`BPTT32`、`legacy_belief_aux=true` + `belief_label_clock=obs`、`opt_entropy_mode=chain_card` (`0.006`)、`opponent_sampling=balanced`、`sharp_frac=0.0`、单锚点 `reactive-lane-v2`。
+- **完成后计划**：用发布快照直接做 **等帧数（`10M@u300 vs 3M@u300`）** 与 **等 5090 墙钟（`10M@u100/200/300 vs 3M@u125/250/375`）** 256 对换边互打 + `fixed xbow` 信念/GRU 清零探针 + 网页试玩，再按结果推进第 2 批（`legacy_belief_aux` 与 `use_action_prior` 消融）。
 
 ---
 
@@ -784,3 +787,21 @@ Codex 对全部 2,700 轮日志、缓存对局与 u900 断点进行了只读审�
 
 ### 5. 三方协作与文档系统精简升级
 - 全局 `codex-collab` Skill 升级三道隔离 + `codex_tmux.py` 修复 `request_id → turn_id` 精确绑定；仓内精简 `AGENTS.md`（22 行）、`docs/RESEARCH_CHARTER.md`（23 行，补齐路线项 4 `sub-step delay`/多牌时机与项 5 逐步去先验/日程）、标注旧自主模式文档归档头，并在本文档顶部建立 `<= 20` 行「当前状态」防压缩失忆。
+
+---
+
+## `rs_3m_gru` 落地、双机速度校准与方案 A（速弩 1v1 `10M vs 3M`）启动（2026-12-23 19:18）
+
+- **战略定调**：经人类与 Gemini/Codex 盲审一致确认，暂时搁置 CR-Kata 外挂对照，双机全投入 Strict Human-S0，先在速弩 1v1 上按**等帧数 + 等 5090 墙钟**双口径实测 `rs_10m_gru (11.14M)` vs `rs_3m_gru (3.02M)` Scaling Law，并新建 [docs/NEXT_GOALS.md](docs/NEXT_GOALS.md) 记录后续研究构想（含反事实双方停手物理辅助任务、正弦周期熵、`FirstLight-Zero` 借鉴项等）。
+- **代码交付与验收（`c826a74`，`source_sha256 = 11b0e566...`）**：
+  - 新增 `rs_3m_gru`（`d=192, ent_L=2, plan_L=2, grid32=64, gru=160, c_tile=16`，部署 `3,023,549` / 含辅助头 `3,089,469`），15/15 既有 profile 布局与输出 0 漂移；
+  - `probes.py` 新增 `--pool fixed --deck <deck>` 支持固定卡组 8 选 4 手牌循环探针与 `macro` 清零对决；`health.py` / `trainer.py` 新增轻量 `actions.play_by_card` 分卡出牌与出牌圣水统计；
+  - 同步定位并修复 `cuda_graph.py` 捕获期间 Python GC 回收旧图导致 capture invalidation 的隐藏缺陷；
+  - 验收：5090 284/284 相关回归全绿 + `verify diff_bits=0` + Gemini 独立复跑 19/19 passed + `sky-5080` 19/19 passed。
+- **双机 8 轮精确测速（速弩 1v1, `256/256/256`, BPTT32, `ppg_every=8`, 0 回滚 / 0 故障）**：
+  - `sky-5090`：`rs_10m_gru = 26.755s/轮 (3,674.2 sps, 11.79 GiB)`，`rs_3m_gru = 21.595s/轮 (4,552.1 sps, 10.75 GiB)` → **同卡速度比 `R = 1.238931×`**（反转测试顺序两次 u8 权重逐位一致、耗时差 `<= 0.12%`）；
+  - `sky-5080`：`rs_3m_gru = 37.921s/轮 (2,592.3 sps, 10.75 GiB, mb0_k3 <= 6.1e-14)` → 5090/5080 硬件速度比 `1.756×`；
+  - **等墙钟精确对齐**：`10M@u100/u200/u300` 对应 `3M@u123.9/u247.8/u371.7`，精准落入 `3M` 每 25u 发布的 `u125/u250/u375`（误差 `< 0.9%`），同时 `u300 vs u300` 覆盖严格等帧数对比。
+- **双机启动配置（三维度纯度：`人工动作先验=Yes / 特权记牌算费监督=Yes(obs时钟) / 特权Critic=Yes`）**：
+  - `sky-5090`：[configs/exp_scale_xbow_10m/run.cfg](configs/exp_scale_xbow_10m/run.cfg) → `data/exp_scale_xbow_10m`（`300u`, `eval_every=50`, 预计 ~2.25h）；
+  - `sky-5080`：[configs/exp_scale_xbow_3m/run.cfg](configs/exp_scale_xbow_3m/run.cfg) → `data/exp_scale_xbow_3m`（`375u`, `eval_every=25`, 预计 ~4.0h）。
