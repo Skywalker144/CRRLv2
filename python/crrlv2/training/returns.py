@@ -110,6 +110,13 @@ def _feature(packed, start, end, column):
     return bits.view(np.float32)
 
 
+def _hand_target(base):
+    hand = np.zeros((*base.shape[:-1], 256), np.uint8)
+    np.put_along_axis(hand, base.astype(np.int32), 1, axis=-1)
+    hand[..., 0] = 0
+    return hand
+
+
 def belief_labels(packed, valid):
     enabled = ((packed[..., 100] >> 16) & 1).astype(bool)
     if np.any(valid & ~enabled):
@@ -117,10 +124,28 @@ def belief_labels(packed, valid):
     elx = np.where(valid, _feature(packed, 100, 101, 30)[..., 0], 0)
     hand_ok = valid[..., None] & (((packed[..., 88:92] >> 16) & 1) != 0)
     base = np.where(hand_ok, _feature(packed, 88, 92, 22) * 256, 0)
-    hand = np.zeros((*valid.shape, 256), np.uint8)
-    np.put_along_axis(hand, base.astype(np.int32), 1, axis=-1)
-    hand[..., 0] = 0
-    return hand, elx.astype(np.int32)
+    return _hand_target(base), elx.astype(np.int32)
+
+
+class BeliefDelay:
+    """Private label clock parallel to Reaction. One six-byte record per learner."""
+    def __init__(self, rows):
+        self.previous = np.zeros((4,rows,6),np.uint8)
+
+    def push(self, packed, dst):
+        dst[...] = self.previous
+        u = packed.reshape(4,-1,STRIDE_U32)[:,:self.previous.shape[1]]
+        present = (u[...,88:92] & 65536) != 0
+        self.previous[...,:4] = np.where(present,_feature(u,88,92,22)*256,0)
+        self.previous[...,4] = _feature(u,100,101,30)[...,0]
+        self.previous[...,5] = (u[...,100] & 65536) != 0
+
+    def reset(self, mask):
+        # The first E logical seats and the S self-play second seats.
+        if mask.any():
+            e = mask.shape[1]
+            self.previous[:,:e][mask] = 0
+            self.previous[:,e:][mask[:,:self.previous.shape[1]-e]] = 0
 
 
 def _occupied_cells(packed):
@@ -235,8 +260,13 @@ def prepare_targets(batch, replay: TerminalReplay, *, seed, critic_k=8, need_aux
                  adv=_learners(returns.adv, True, rows).astype(np.float32),
                  g=_learners(returns.g, True, rows).astype(np.float32))
     if private:
+        delayed = getattr(batch,'obs_belief',None) if aux_mode=='legacy' else None
         actor.update(wdl=1 + _learners(returns.winner, True, rows), wdl_valid=_learners(wdl_valid,rows=rows),
-                     **auxiliary_labels(r, valid,rows=rows,legacy=aux_mode=='legacy'))
+                     **auxiliary_labels(r, valid,rows=rows,legacy=aux_mode=='legacy' and delayed is None))
+        if delayed is not None:
+            labels = delayed.numpy()
+            actor.update(opp_hand=_hand_target(labels[...,:4]),opp_elx=labels[...,4].astype(np.int32),
+                         belief_valid=_learners(valid,rows=rows) & labels[...,5].astype(bool))
     if aux_mode != 'legacy' and (need_aux or aux_phase=='ppo'):
         from . import auxiliary
         actor.update(auxiliary.labels(batch,aux_mode))

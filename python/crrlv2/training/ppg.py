@@ -3,7 +3,7 @@ import torch
 from torch.nn import functional as F
 
 from ..models.distribution import cross_entropy, hl_targets
-from .ppo import (DELTA, FREE, LEGAL_CARDS, SPATIAL, VALID, WDL, counts, exact_kl,
+from .ppo import (BELIEF, DELTA, FREE, LEGAL_CARDS, SPATIAL, VALID, WDL, counts, exact_kl,
                   legal_masks, logps, mean, tile_weights, z_loss)
 
 KL_LIMITS = (.020, .050)
@@ -44,9 +44,10 @@ def ppg_loss(out, b, n, anchor, *, actor_value_distill=True, aux_mode='legacy', 
 
     wdl = categorical(val[..., 51:54], 'wdl', valid & b['wdl_valid'], WDL)
     if aux_mode == 'legacy' and legacy_belief_aux:
-        hand = mean(bce(bel[..., :256], torch.where(valid[..., None], b['opp_hand'], 0), 16.).mean(-1),
-                    valid, n[VALID])
-        elixir = categorical(bel[..., 256:272], 'opp_elx', valid, VALID)
+        mask,index = (valid & b['belief_valid'],BELIEF) if 'belief_valid' in b else (valid,VALID)
+        hand = mean(bce(bel[..., :256], torch.where(mask[..., None], b['opp_hand'], 0), 16.).mean(-1),
+                    mask, n[index])
+        elixir = categorical(bel[..., 256:272], 'opp_elx', mask, index)
     else:
         hand = elixir = kd.new_zeros(())
     delta = categorical(bel[..., 272:288], 'delta_hp', valid & b['delta_valid'], DELTA)

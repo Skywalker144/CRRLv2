@@ -12,6 +12,7 @@ from scipy.special import softmax
 from scipy.stats import rankdata
 
 from .env._tables import load_schema_v2
+from .env import _tables
 from .env.decks import sample_pair
 from .env.engine import CrSimVecEnvV2, Engine
 from .env.reaction import Reaction
@@ -353,6 +354,26 @@ def _belief_report(records,seeds):
     result = dict(train_seeds=seeds[:split],validation_seeds=seeds[split:],
                   train_rows=int(train.sum()),validation_rows=int(val.sum()),
                   marginal=marginal,public_time=_calibration(public,truth,mana))
+    witnessed = values['seen'][val]
+    # Disappeared evidence isolates recall after the identifying entity left
+    # the public packet, as distinct from recognizing what is on screen now.
+    remembered = witnessed & ~values['on_board'][val] if 'on_board' in values else witnessed
+    # Both members of an indistinguishable WAIT / empty spell pair must get
+    # the same mask. Never use a private spend or a true hand exit to select rows.
+    certain = _public_balance_mask(values['time'][val])
+    opening_mana = values['opening_mana'][val] if 'opening_mana' in values else None
+    if opening_mana is None:
+        certain[:] = False
+    visible = dict(rows=int(val.sum()),balance_rows=int(certain.sum()),
+                   balance_coverage=float(certain.mean()),
+                   seen_rows=int(witnessed.any(1).sum()),
+                   seen_row_coverage=float(witnessed.any(1).mean()),
+                   seen_count=int(witnessed.sum()),remembered_count=int(remembered.sum()),
+                   hand_coverage=0., hand_ap=None,
+                   balance_rule='opening before earliest possible D20 execution only')
+    def balance(x):
+        return float(abs(x[certain].clip(0,10)-opening_mana[certain]).mean()) if certain.any() else None
+    visible['public_time'] = dict(elixir_mae=balance(public[:,16]))
     if len(seeds)>=24:
         games = values['game'][val]
         result['public_time']['ci95'] = _opening_ci(games,mae=abs(public[:,16].clip(0,10)-mana))
@@ -365,6 +386,9 @@ def _belief_report(records,seeds):
         actual = deck[val]
         seen = values['seen'][val] & actual
         unseen = actual & ~seen
+        visible[field] = dict(recall_seen=_ratio((pred&witnessed).sum(),witnessed.sum()),
+                              recall_remembered=_ratio((pred&remembered).sum(),remembered.sum()),
+                              elixir_mae=balance(p[:,-1]))
         hands = hand[val]
         chosen = _top(p[:,124:248],4)
         ap = _ap_rows(p[:,124:248],hands)
@@ -396,7 +420,47 @@ def _belief_report(records,seeds):
         result[field] = scores
     if 'mem' in result:
         result['gru'] = result['hidden']
+    # Keep the flat reader contract for older Arena tools.
+    result['obs_truth'] = result.copy()
+    result['visible_only'] = visible
     return result
+
+
+def _public_balance_mask(tick):
+    # The first 90 ticks are locked. Even ignoring reaction lag, nothing
+    # can execute before tick 110. Later a silent spell can change the
+    # balance without changing *any* S0 word. Certify only the safe prefix.
+    return tick < 90 + 20
+
+
+def _public_witnesses(schema):
+    """Conservative inverse of Standard card -> visible body / spell projectile.
+
+    No hidden event ledger. Ignore ambiguous bodies, indirect spawns, areas,
+    transformations and ability effects. A copied body witnesses the original
+    base card, never Mirror. This deliberately undercounts observations.
+    """
+    table = _tables._CRTBData(_tables.DEFAULT_TABLES_BIN_PATH)
+    owners = defaultdict(set)
+    for base in range(1, _tables.N_STANDARD_CARDS+1):
+        card = table.cards[schema.v2_card_to_table_card[base]]
+        for key in ('unit_id','secondary_unit_id'):
+            if card[key] >= 0:
+                owners[_tables.ENT_UNIT_OFFSET+card[key]].add(base)
+        if card['proj_id'] >= 0:
+            owners[_tables.ENT_PROJ_OFFSET+card['proj_id']].add(base)
+    for row in (*table.units,*table.projectiles,*table.area_effects):
+        for key in ('spawn_unit_id','death_spawn_unit_id','morph_unit_id'):
+            if row.get(key,-1) >= 0:
+                owners.pop(_tables.ENT_UNIT_OFFSET+row[key],None)
+        for key in ('projectile_id','spawn_proj_id','proj_id'):
+            if row.get(key,-1) >= 0:
+                owners.pop(_tables.ENT_PROJ_OFFSET+row[key],None)
+    lookup = np.zeros(256+_tables.V_ENTITY,np.uint8)
+    for entity,ids in owners.items():
+        if len(ids)==1:
+            lookup[256+entity] = next(iter(ids))
+    return lookup
 
 
 class _Beliefs:
@@ -404,24 +468,46 @@ class _Beliefs:
         from collections import deque
         self.seen = np.zeros((2*n,124),bool)
         self.previous = None
+        self.pending = self.lookup = None
         self.exits = deque(maxlen=121)
         self.records = defaultdict(list)
 
     def observe(self,packed,u,active,out,state,schema):
-        # True hand and mana are sampled at submission time, after inference.
-        # The non-strict ledger is used only to stratify scores, with a one-frame lag.
+        # _games has one fixed opening per row, no auto-reset. Carry only
+        # the preceding compact truth, never a reference to a native ring.
         raw = torch.from_numpy(packed.view(np.int32))
         n = len(raw)//2
         labels = belief_labels(raw,raw.roll(n,0))
+        old = self.pending
+        self.pending = (packed[:,177].copy(),labels,10*_f(raw,100,0).numpy())
+        if old is None:
+            self.lookup = _public_witnesses(schema)
+            return
+        tick,labels,mana = old
+        valid = active & ((u[:,0]&65536)!=0)
+        if (valid & ~labels['bv_valid'].numpy()).any():
+            raise RuntimeError('Missing opponent deck truth')
+        if np.any(valid & (tick != u[:,177])):
+            raise RuntimeError('Belief truth and consumed frame timestamps differ')
+        head = u[:,46:88]
+        own = u[:,384+46*32:384+88*32:32] & 65535
+        row,col = np.nonzero(valid[:,None] & ((head&65536)!=0) & (own==0))
+        ids = self.lookup[head[row,col]&65535]
+        present = np.zeros_like(self.seen)
+        present[row[ids>0],ids[ids>0]-1] = True
+        self.seen |= present
         hand = labels['bv_cycle'].numpy()==0
         self.exits.append((self.previous & ~hand) if self.previous is not None else np.zeros_like(hand))
         self.previous = hand
         due = np.stack([self.exits[-k-1] if len(self.exits)>k else np.zeros_like(hand)
                         for k in (40,80,120)],1)
-        valid = active & ((u[:,0]&65536)!=0) & labels['bv_valid'].numpy()
+        # Both players start with the same mana and regenerate identically
+        # before D20 can execute. Use the *public own* meter for that bound.
+        opening_mana = 10*_f(torch.from_numpy(u.view(np.int32)),0,4).numpy()
         data = dict(game=np.arange(len(raw))%n, deck=labels['bv_deck'].numpy().astype(bool),
+                    opening_mana=opening_mana,on_board=present,
                     hand=hand,bucket=labels['bv_elixir'].numpy().astype(int),
-                    elixir=10*_f(raw,100,0).numpy(),seen=self.seen,
+                    elixir=mana,seen=self.seen,
                     time=u[:,177],due=due,planner=out.features['decision'][:,0].cpu().numpy())
         if state is not None and state.h_inv.numel():
             data['hidden'] = torch.cat((state.h_inv,state.h_l,state.h_r),-1).cpu().numpy()
@@ -431,13 +517,6 @@ class _Beliefs:
             raise RuntimeError('Missing private probe label')
         for key,value in data.items():
             self.records[key].append(value[valid])
-        header = packed[:,15:23]
-        idx,slot = np.nonzero(header&65536)
-        ids = schema.v2_card_to_base[header[idx,slot]&65535]
-        form = np.stack([_f(raw,k,16).numpy() for k in range(15,23)],1)
-        ids = np.where(form[idx,slot]==.75,123,ids)
-        keep = (ids>=1)&(ids<=124)
-        self.seen[idx[keep],ids[keep]-1] = True
 
 
 def _play(actor,packets,state,rng,active,*,features=False,**options):
@@ -753,7 +832,9 @@ def _markdown(report):
     lines = ['# A1 机理探针','',f"策略 `{report['profile']}`，开发种子 {report['seeds'][0]} 至 {report['seeds'][-1]}。",
              f"每局最多 {report['steps']} 拍，记忆和 Oracle 每 {report['stride']} 拍采样。对照对局打至终局。",
              f"策略 SHA-256 为 `{report['policy_sha256']}`。", '',
-             '策略只接收延迟 Strict 公包。牌组已见分层使用延迟一拍的事件账本，仅用于离线计分。',
+             '策略只接收延迟 Strict 公包。obs_truth 对齐所读帧，包含对手真实手牌、圣水和全八卡。已见仅计严格公包可辨识的敌方实体，未见指尚无这类证据。',
+             'recall_remembered 只计曾经可辨、当前已离开可见列表的牌。未见组可能含无法唯一归属的实体。',
+             'visible_only 在相同解码器上按公开证据计分。空放法术可与 WAIT 完全同观测，圣水只认证开局前 110 tick，含双方对照一律同掩码。完整手牌不可认证，覆盖率为零。',
              'Top-5 统计前五个合法格与 Oracle 最优格集合有交集的比例。常量图单列。JS 和 NLL 使用自然对数。',
              '不同牌成功率按连续出牌中第二张被接受计，both_cards_accepted_rate 要求两张都被接受。',
              '10、20、30 秒以卡牌离开对手手牌为起点。各基础卡 ID 的样本量和准确率见 JSON。',
@@ -774,7 +855,7 @@ def _markdown(report):
                       '隐藏表示和候选表示的差值按有效 token 的 L2 范数取均值。',''])
     def add(obj,prefix=''):
         for key,v in obj.items():
-            if key in ('by_base_id','decks'):
+            if key in ('by_base_id','decks') or ('obs_truth' in obj and key not in ('obs_truth','visible_only')):
                 continue
             label = prefix+key
             if isinstance(v,dict):

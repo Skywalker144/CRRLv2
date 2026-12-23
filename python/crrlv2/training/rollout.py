@@ -34,6 +34,7 @@ class RolloutConfig:
     frozen_graph_rows: int = 0
     critic_ghost_horizon: int = 60
     self_play_frac: float = .5
+    belief_label_clock: str = 'submit'
 
     def __post_init__(self):
         Observation(self.command_delay_ticks, bool(self.oracle_mode), not self.strict_human_obs,
@@ -44,6 +45,8 @@ class RolloutConfig:
             raise ValueError('Custom Critic Ghost requires a separate Strict Human-S0 Actor packet')
         if not 0 <= self.self_play_frac < 1 or self.self_play >= self.envs_per_chip:
             raise ValueError('Need a frozen pair in each shard')
+        if self.belief_label_clock not in ('submit','obs'):
+            raise ValueError('Invalid belief label clock')
         if self.value_micro < 0 or self.frozen_graph_rows < 0:
             raise ValueError('Expected nonnegative rollout batch sizes')
         if (self.prepack or self.frozen_graph_rows) and not self.strict_human_obs:
@@ -90,12 +93,15 @@ class RolloutBatch:
     tail_v: torch.Tensor          # [4,2,E]
     tail_vs: torch.Tensor
     sequences: SequenceRollout | None = None
+    obs_belief: torch.Tensor | None = None  # CPU, [4,T,L,6] delayed labels only
 
     def __post_init__(self):
         # Legacy consumers iterate vars(batch) as a tensor-only payload. Use
         # the class default for absent metadata, retaining dataclasses.replace.
         if self.sequences is None:
             del self.sequences
+        if self.obs_belief is None:
+            del self.obs_belief
 
     @property
     def reset_before(self):
@@ -149,6 +155,8 @@ class RolloutBuffer:
     def __init__(self, cfg, device):
         e, l, t = cfg.envs_per_chip, cfg.learners, cfg.ticks
         self.sequences = None
+        self.obs_belief = (torch.empty((4,t,l,6),dtype=torch.uint8,device='cpu')
+                           if cfg.reaction_delay_ticks and cfg.belief_label_clock=='obs' else None)
 
         def alloc(*shape, dtype=torch.int32):
             return torch.empty((4, t, *shape), device=device, dtype=dtype)
@@ -182,4 +190,5 @@ class RolloutBuffer:
                             both_actions=self.both_actions, old_logp=self.old_logp, **fields,
                             valid=valid, transition_mask=valid & ~fields['dones'], free=free,
                             v=self.v, vs=self.vs, tail_packed=self.tail_packed,
-                            tail_v=self.tail_v, tail_vs=self.tail_vs, sequences=self.sequences)
+                            tail_v=self.tail_v, tail_vs=self.tail_vs, sequences=self.sequences,
+                            obs_belief=self.obs_belief)

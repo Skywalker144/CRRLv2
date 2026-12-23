@@ -178,6 +178,8 @@ def _macro(data, q, phase):
         keys = ('packed', 'actions', 'valid')
         if phase == 'ppg' and 'wdl_valid' in data:
             keys += ('wdl_valid', 'delta_valid', 'spatial_valid')
+            if 'belief_valid' in data:
+                keys += ('belief_valid',)
     idx = q.index if isinstance(q,sequences.SeatShard) else torch.as_tensor(q, device=data['valid'].device)
     b = {}
     for key in keys:
@@ -216,7 +218,8 @@ class Learner:
                  seq_len=16, warmup_updates=150, schedule_frames=0, prior_decay_start=60_000_000,
                  prior_decay_end=3_000_000_000, tile_decay_start=100_000_000, tile_decay_end=2_500_000_000,
                  use_action_prior=True, leak_weight=.06, gate_entropy_beta=0., opt_entropy_beta=0.,
-                 opt_entropy_floor=0., opt_entropy_decay_start=0, opt_entropy_decay_end=0):
+                 opt_entropy_floor=0., opt_entropy_decay_start=0, opt_entropy_decay_end=0,
+                 opt_entropy_mode='legacy'):
         self.schedule_options = dict(warmup_updates=warmup_updates, schedule_frames=schedule_frames,
                                      prior_decay_start=prior_decay_start, prior_decay_end=prior_decay_end,
                                      tile_decay_start=tile_decay_start, tile_decay_end=tile_decay_end,
@@ -233,7 +236,8 @@ class Learner:
         self.opt_schedule = (opt_entropy_beta,opt_entropy_floor,opt_entropy_decay_start,opt_entropy_decay_end)
         self.scheduled_opt = opt_entropy_decay_end > 0
         self.loss_options = dict(actor_value_distill=actor_value_distill,use_action_prior=use_action_prior, leak_weight=leak_weight,
-                                 gate_entropy_beta=gate_entropy_beta, opt_entropy_beta=opt_entropy_beta)
+                                 gate_entropy_beta=gate_entropy_beta, opt_entropy_beta=opt_entropy_beta,
+                                 opt_entropy_mode=opt_entropy_mode)
         self.actor, self.critic = actor, critic
         self.thinking = None
         if hasattr(actor,'think_loops_max'):

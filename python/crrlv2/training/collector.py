@@ -21,6 +21,7 @@ from ..models.recurrent_state import gather_rows, reset_rows, scatter_rows
 from .sequences import SequenceRollout
 from .rng import action_keys, drop_bits, first_sides, sample, sharpen
 from .rollout import RolloutBatch, RolloutBuffer, RolloutConfig
+from .returns import BeliefDelay
 
 
 def expand_h2(packed, cards):
@@ -59,6 +60,8 @@ class _Bank:
             self.active = collector.league.active[index]
             self.staged = collector.league.next[index]
         self.reaction = Reaction() if collector.cfg.reaction_delay_ticks else None
+        self.belief = (BeliefDelay(collector.l)
+                       if self.reaction and collector.cfg.belief_label_clock=='obs' else None)
         self.eligible = self.public = self.prepared = None
         self.public_ready = False
         self.current = env.pack_v4(**self.options())
@@ -109,6 +112,15 @@ class _Bank:
         ids = self.ids[:, self.owner.sp:].ravel()
         sharp = np.array([getattr(x, 'sharp', False) for x in self.active]).reshape(4, -1)
         sharp = sharp[:, self.owner.sp:].ravel()
+        self.sharp_rows = None
+        if self.owner.league is not None and self.owner.league.balanced:
+            # Batch each frozen network once. Temperatures belong to rows,
+            # not network identities or recurrent states.
+            if sharp.any():
+                self.sharp_rows = torch.from_numpy(sharp).to(self.owner.device)
+            for oid in np.unique(ids):
+                self.groups[int(oid),False] = torch.from_numpy(np.flatnonzero(ids==oid)).to(self.owner.device)
+            return
         for oid in np.unique(ids):
             for flag in np.unique(sharp[ids == oid]):
                 rows = np.flatnonzero((ids == oid) & (sharp == flag))
@@ -157,6 +169,8 @@ class _Bank:
         self._reset_states(done)
         sign = np.where(p, -1., 1.)
         host['dones'][:, t] = done.reshape(4, -1)
+        if self.belief is not None:
+            self.belief.reset(host['dones'][:,t] | (host['faults'][:,t]!=0))
         host['rewards'][:, t] = (sign*np.where(done, m['winner'], 0)).reshape(4, -1)
         hp = m['curr_towers_hp'].astype(float)-m['prev_towers_hp']
         crowns = m['curr_crowns'].astype(float)-m['prev_crowns']
@@ -268,6 +282,7 @@ class Collector:
         frozen_o = oracle[:, self.l:].flatten(0, 1)
         act = alive.act.new_empty(len(frozen_u), 7)
         tile = alive.tile.new_empty(len(frozen_u), 4, 576)
+        sharp_rows = getattr(bank,'sharp_rows',None)
         for (oid, sharp), rows in bank.groups.items():
             if oid not in self.cache:
                 if self.league is None:
@@ -292,9 +307,20 @@ class Collector:
                 bank.frozen_states[name] = scatter_rows(state,rows,sub)
             else:
                 out = model(frozen_u[rows], frozen_o[rows])
-            a, h = sharpen(out.act, out.tile, .5 if sharp else self.temperatures.get(oid, 1.))
+            temperature = .5 if sharp else self.temperatures.get(oid, 1.)
+            a, h = sharpen(out.act, out.tile, temperature)
+            if sharp_rows is not None and temperature != 1.:
+                # Sharp overrides a custom per-oid temperature, never composes with it.
+                mask = sharp_rows[rows]
+                a = torch.where(mask[:,None],out.act,a)
+                h = torch.where(mask[:,None,None],out.tile,h)
             act.index_copy_(0, rows, a)
             tile.index_copy_(0, rows, h)
+
+        if sharp_rows is not None:
+            a,h = sharpen(act,tile,.5)
+            act = torch.where(sharp_rows[:,None],a,act)
+            tile = torch.where(sharp_rows[:,None,None],h,tile)
 
         def merge(live, other):
             return torch.cat((live.unflatten(0, (4, -1)), other.unflatten(0, (4, -1))), 1).flatten(0, 1)
@@ -311,6 +337,8 @@ class Collector:
         host['pair_id'][:, t] = bank.episodes//2
         host['opponent_slots'][:, t] = bank.ids
         host['first_side'][:, t] = self.sides.reshape(4, e)
+        if bank.belief is not None:
+            bank.belief.push(batch.packed,buffer.obs_belief[:,t].numpy())
         keys = action_keys(self.cfg.seed, bank.index, bank.episodes, bank.decision,self.sp)
         u = self._upload(batch.packed).view(4, 2*e, -1)
         if not self.cfg.oracle_mode:

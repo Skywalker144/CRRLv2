@@ -4,10 +4,12 @@ import math
 import torch
 
 from ..models.distribution import cross_entropy, hl_targets
+from ..models._parameters import ApexConfig
+from ..models.primitives import centered_soft_cap
 
 KL_LIMITS = (.025, .025, .090)
 FREE, CARD, VALID, MULTI_TILE, LEGAL_CARDS, CHOSEN_MULTI, MULTI_OPT = range(7)
-WDL, DELTA, SPATIAL = range(7, 10)
+WDL, DELTA, SPATIAL, BELIEF = range(7, 11)
 
 
 def legal_masks(u):
@@ -88,6 +90,8 @@ def actor_counts(b, ppg=False):
             card & gather(multi, (b['actions'][..., 0]-1).clamp(0, 3)), play & (opt.sum(-1) >= 2)]
     if ppg:
         rows.extend((valid & b['wdl_valid'], valid & b['delta_valid'], valid[..., None] & b['spatial_valid']))
+        if 'belief_valid' in b:
+            rows.append(valid & b['belief_valid'])
     return counts(*rows)
 
 
@@ -131,6 +135,16 @@ def entropy(lp, legal):
     return -(x.exp()*x).sum(-1)/legal.sum(-1).clamp_min(2).float().log()
 
 
+def chain_card_entropy(raw, opt, weights, free, count):
+    """Same capped scores as the policy, but no gradient via WAIT/ability centering."""
+    raw = torch.cat((raw[...,:1].detach(),raw[...,1:5],raw[...,5:].detach()),-1)
+    mask = torch.cat((torch.ones_like(opt[...,:1]),opt),-1)
+    act,_ = centered_soft_cap(raw,mask,ApexConfig.cap_act,penalty=False)
+    cards = opt[...,:4]
+    h = entropy(_logp(act[...,1:5],cards),cards)
+    return mean(weights.sum(-1)*h*(cards.sum(-1)>=2),free,count)
+
+
 @torch.no_grad()
 def ev_sums(logits, targets, mask):
     centers = -1.5+.06*torch.arange(51, dtype=torch.float32, device=logits.device)
@@ -142,7 +156,7 @@ def ev_sums(logits, targets, mask):
 
 def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0., use_action_prior=True,
              leak_weight=.06, gate_entropy_beta=0., opt_entropy_beta=0., actor_value_distill=True,
-             use_opt_entropy=None):
+             use_opt_entropy=None, opt_entropy_mode='legacy'):
     opt, tile = legal_masks(b['packed'])
     valid, free, play, card = masks(b, opt)
     lp = logps(out, opt, tile)
@@ -176,7 +190,11 @@ def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0., use_action
     # Scheduled coefficients are graph input tensors. Only inspect the static switch.
     if use_opt_entropy is None:
         use_opt_entropy = isinstance(opt_entropy_beta,torch.Tensor) or bool(opt_entropy_beta)
-    if use_opt_entropy:
+    if opt_entropy_mode == 'chain_card':
+        terms['chain_card_entropy'] = chain_card_entropy(out.act_raw,opt,w,free,n[FREE])
+        if use_opt_entropy:
+            loss = loss-opt_entropy_beta*terms['chain_card_entropy']
+    elif use_opt_entropy:
         opt_h = entropy(_logp(out.act[..., 1:], opt), opt)
         loss = loss-opt_entropy_beta*mean(opt_h, free, n[FREE])
     if ema is not None:

@@ -25,6 +25,7 @@ class PolicyOutput:
     zloss_act: torch.Tensor | None = None
     zloss_tile: torch.Tensor | None = None
     features: dict | None = None
+    act_raw: torch.Tensor | None = None  # training only, before shared centering
 
 
 class ApexActor(nn.Module):
@@ -315,6 +316,7 @@ class ApexActor(nn.Module):
 
         out = PolicyOutput(act, tile)
         if auxiliary:
+            out.act_raw = act_raw
             left, right = norm.chunk(2, -1)
             out.aux_spatial = mm(.5*(left+right), p["2_grid/aux_spatial_half"].reshape(C//2, 8))
             out.aux_val = lin(dec[:, 0], "4_heads/aux_val")

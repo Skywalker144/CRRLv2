@@ -50,6 +50,7 @@ class _PendingPair:
     even: int | None = None
     odd: int | None = None
     invalid: bool = False
+    version: int | None = None
 
 
 def _snapshot(actor: dict[str, np.ndarray]):
@@ -107,7 +108,7 @@ class League:
                  max_pending_pairs_per_slot: int = 8, max_pair_age_updates: int = 64,
                  matchup_curriculum="legacy", matchup_uniform_frac=.40, matchup_max_share=.15,
                  br_mode=False, br_target_frac=.70, br_history_frac=.20, br_self_frac=.10,
-                 opponent_manifest="", exploiter_frac=.15,
+                 opponent_manifest="", exploiter_frac=.15, opponent_sampling="legacy",
                  exploiter_mode: bool = False, deck="xbow", exclude7=None, exclude8=None):
         if envs_per_chip < 4 or envs_per_chip % 4 or history_every < 1 or seed < 0:
             raise ValueError("paired play requires E%4=0, positive history_every")
@@ -142,6 +143,15 @@ class League:
         self.matchup_max_share = matchup_max_share
         self.lock = RLock()
         self.rng = np.random.default_rng(np.random.SeedSequence([self.seed, 0x4352]))
+        if opponent_sampling not in ("legacy","balanced") or (br_mode and opponent_sampling=="balanced"):
+            raise ValueError("Invalid opponent sampling mode for this league")
+        self.balanced = opponent_sampling=="balanced"
+        if self.balanced:
+            self.opp_rng = np.random.default_rng([self.seed, 0x4F505053])
+            self._quota = 0
+            self._history_cache = {}
+            self._traffic = {}
+            self._last_traffic = {}
         self._core = classic_core_80()
         self._full = load_decks() if deck_pool in ("full900", "mixed900") else None
         classic = deck_pool in ("fixed", "classic6")
@@ -348,7 +358,62 @@ class League:
     def _pick_from(self, ids):
         return int(self.rng.choice(ids, p=self.probabilities(ids)))
 
+    def _recent_two(self):
+        # An imported BR can enter history, but its version is on another clock.
+        history = (i for i in self.pool if self.snapshots[i]["kind"]=="history")
+        return sorted(history,key=lambda i:(self.snapshots[i]["version"],i),reverse=True)[:2]
+
+    def _balanced_draw(self):
+        """One draw per new frozen pair, shared across all banks and chips."""
+        if not self.pool:
+            raise RuntimeError("register initial policy before starting")
+        role = self._quota
+        self._quota = (role+1)%4
+        recent = self._recent_two()
+        if len(self.pool)<3 or len(recent)<2:
+            return int(self.opp_rng.choice(self.pool))
+        if role<2:
+            return recent[role]
+        oid,left = self._history_cache.get(role,(None,0))
+        if not left or oid not in self.snapshots or oid in recent:
+            ids = [i for i in self.pool if i not in recent]
+            weights = None
+            if role==2:
+                # Hard + variance: (1-p)^2 + p(1-p) = 1-p.
+                weights = np.array([1.-self._wr(i)[0] for i in ids])
+                weights /= weights.sum()
+            oid = int(self.opp_rng.choice(ids,p=weights))
+            left = 32
+        self._history_cache[role] = oid,left-1
+        return oid
+
+    def _record_version(self, event, oid, version):
+        # Compare to the frontier at the time of each event. Invalid or
+        # expired pairs never enter the completed denominator.
+        recent = oid in self._recent_two()
+        versions = self._traffic.setdefault(event,Counter())
+        versions[str(version)] += 1
+        self._counts[event+'_recent2'] += int(recent)
+        self._counts[event+'_total'] += 1
+        self._traffic[event+'_recent2'] = self._traffic.get(event+'_recent2',0)+int(recent)
+
+    def _freshness(self):
+        result = {}
+        for event in ('new','completed'):
+            versions = self._traffic.get(event,{})
+            n = sum(versions.values())
+            recent = self._traffic.get(event+'_recent2',0)
+            result[event+'_versions'] = dict(versions)
+            result[event+'_frozen_pairs'] = n
+            result['recent2_'+event+'_share'] = recent/n if n else None
+            result['old_'+event+'_share'] = (n-recent)/n if n else None
+            result['cum_'+event+'_pairs'] = self._counts[event+'_total']
+            result['cum_recent2_'+event+'_pairs'] = self._counts[event+'_recent2']
+        return result
+
     def _pick_opponent(self, bank: int, chip: int) -> tuple[int, bool]:
+        if self.balanced:
+            return self._balanced_draw(),bool(self.opp_rng.random() < self.sharp_frac)
         if self.br_mode:
             if not self.pool:
                 raise ValueError("BR requires an injected target")
@@ -496,6 +561,10 @@ class League:
         ).generate_state(1, dtype=np.uint64)[0]) or 1
         self._pairs[pair_id] = _PendingPair(self.update)
         if not sp:
+            if self.balanced:
+                version = self.snapshots[oid]["version"]
+                self._pairs[pair_id].version = version
+                self._record_version("new",oid,version)
             self._in_use[bank][chip][oid] += 2
         spec_a, spec_b = (a, b) if isinstance(a, DeckSpecV2) else (a.spec(STANDARD), b.spec(STANDARD))
         for leg in range(2):
@@ -567,6 +636,8 @@ class League:
         if s.sp:
             self._counts["sp_pairs"] += 1
             return
+        if self.balanced:
+            self._record_version("completed",s.oid,p.version)
         score = 0.5 + 0.25 * (p.even + p.odd)
         if s.sharp:
             if s.oid in self._sharp_stat:
@@ -604,6 +675,9 @@ class League:
 
     def commit(self, actor, update: int, frames: int):
         with self.lock:
+            if self.balanced:
+                self._last_traffic = self._freshness()
+                self._traffic.clear()
             self.update, self.frames = int(update), int(frames)
             cutoff = self.update - self.max_pair_age_updates
             for key, pair in list(self._pairs.items()):
@@ -618,6 +692,11 @@ class League:
 
     def summary(self):
         return self.metrics()
+
+    def _sampling_metrics(self):
+        if not self.balanced:
+            return {}
+        return self._freshness() if self._traffic or not self._last_traffic else self._last_traffic
 
     def metrics(self) -> dict:
         with self.lock:
@@ -656,6 +735,7 @@ class League:
                 deck_pairs={name:float(an[i]) for i,name in enumerate(CLASSIC6)}
                            if self.deck_pool=="classic6" else None,
                 **(dict(admitted_ids=[r['id'] for r in self.admissions]) if self.opponent_manifest else {}),
+                **self._sampling_metrics(),
             )
 
     def state_dict(self) -> dict:
@@ -669,6 +749,9 @@ class League:
                 update=self.update, frames=self.frames,
                 next_pair_id=self.next_pair_id, next_oid=self.next_oid,
                 rng=deepcopy(self.rng.bit_generator.state),
+                **(dict(balanced=dict(rng=deepcopy(self.opp_rng.bit_generator.state),cursor=self._quota,
+                                      cache=dict(self._history_cache),last=deepcopy(self._sampling_metrics())))
+                   if self.balanced else {}),
                 pool=list(self.pool),
                 snapshots={k: dict(v, actor=dict(v["actor"])) for k, v in self.snapshots.items()},
                 stats={k: v.copy() for k, v in self._stat.items()},
@@ -681,6 +764,8 @@ class League:
     def load_state_dict(self, state: dict):
         if state.get("schema") not in (1, 2):
             raise ValueError("incompatible league checkpoint schema")
+        if self.balanced != ('balanced' in state):
+            raise ValueError("opponent sampling mode differs from checkpoint")
         rng = np.random.default_rng(0)
         rng.bit_generator.state = state["rng"]
         with self.lock:
@@ -710,3 +795,10 @@ class League:
                 self._arch_stat = np.zeros((8, 8, 2), np.float64)
             self._counts = Counter(state["counts"])
             self.rng = rng
+            if self.balanced:
+                saved = state['balanced']
+                self.opp_rng.bit_generator.state = saved['rng']
+                self._quota = saved['cursor']
+                self._history_cache = dict(saved['cache'])
+                self._traffic.clear()
+                self._last_traffic = deepcopy(saved['last'])

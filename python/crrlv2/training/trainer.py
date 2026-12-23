@@ -275,7 +275,7 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
                     matchup_max_share=cfg.matchup_max_share, br_mode=cfg.br_mode,
                     br_target_frac=cfg.br_target_frac, br_history_frac=cfg.br_history_frac,
                     br_self_frac=cfg.br_self_frac, opponent_manifest=cfg.opponent_manifest,
-                    exploiter_frac=cfg.exploiter_frac)
+                    exploiter_frac=cfg.exploiter_frac, opponent_sampling=cfg.opponent_sampling)
     clocks = (0, 0)
     health = Health(folder)
     admissions_pending = False

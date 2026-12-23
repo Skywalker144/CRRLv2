@@ -107,6 +107,9 @@ class TrainConfig:
     opt_entropy_decay_end: int = 0
     legacy_belief_aux: bool = True
     eval_heuristic: bool = False
+    belief_label_clock: str = 'submit'
+    opt_entropy_mode: str = 'legacy'
+    opponent_sampling: str = 'legacy'
 
     @property
     def observation(self):
@@ -115,6 +118,12 @@ class TrainConfig:
 
     def __post_init__(self):
         profile_name(self.profile)
+        if self.belief_label_clock not in ('submit','obs') or self.opt_entropy_mode not in ('legacy','chain_card'):
+            raise ValueError('Invalid belief clock or option entropy mode')
+        if self.belief_label_clock=='obs' and self.aux_mode in ('belief_v2','hybrid'):
+            raise ValueError('obs aligns legacy hand and elixir labels only')
+        if self.opponent_sampling not in ('legacy','balanced') or (self.br_mode and self.opponent_sampling=='balanced'):
+            raise ValueError('Balanced sampling requires ordinary 50% self-play')
         # Resolve omitted depths identically for Python callers and .cfg recipes.
         # The Wave 8 curriculum always needs four static slots.
         default = LOOP_DEPTHS.get(self.profile,4)
@@ -222,6 +231,7 @@ class TrainConfig:
                              seq_len=self.sequence_length,value_micro=self.value_micro,
                              prepack=self.prepack, frozen_graph_rows=self.frozen_graph_rows,
                              critic_ghost_horizon=self.critic_ghost_horizon,
+                             belief_label_clock=self.belief_label_clock,
                              self_play_frac=self.br_self_frac if self.br_mode else .5)
 
     @property
@@ -241,6 +251,7 @@ class TrainConfig:
                     tile_decay_start=self.tile_decay_start, tile_decay_end=self.tile_decay_end,
                     use_action_prior=self.use_action_prior, leak_weight=self.leak_weight,
                     gate_entropy_beta=self.gate_entropy_beta, opt_entropy_beta=self.opt_entropy_beta,
+                    opt_entropy_mode=self.opt_entropy_mode,
                     opt_entropy_floor=self.opt_entropy_floor, opt_entropy_decay_start=self.opt_entropy_decay_start,
                     opt_entropy_decay_end=self.opt_entropy_decay_end,
                     magnet=self.mode, alpha=self.alpha, decay=self.decay, compile=self.compile,

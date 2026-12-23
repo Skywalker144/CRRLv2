@@ -171,7 +171,7 @@ def test_recipe_identity_and_validation():
         old = load_profile(ROOT/'configs'/name)
         wire = asdict(old)
         for k in ('opt_entropy_floor','opt_entropy_decay_start','opt_entropy_decay_end',
-                  'legacy_belief_aux','eval_heuristic'):
+                  'legacy_belief_aux','eval_heuristic','belief_label_clock','opt_entropy_mode','opponent_sampling'):
             del wire[k]
         assert effective_config(old)==effective_config(old,wire)==identity(old,{},None,[])['config']==wire
         manifest = ROOT/'data'/name/'config.json'
