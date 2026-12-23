@@ -1,6 +1,15 @@
-# CRRLv2 方向 A 研究日志（Chief Researcher: Neon）
+# CRRLv2 方向 A 研究日志
 
-> 本文档为 CRRLv2 方向 A 一周自主研发的持续研究档案，记录：独立构思、实验设计、三维度纯度标注、事前预测 vs 实际结果与偏差复盘、失败尝试、系统性能与双机资产、以及 Neon × Codex（GPT-6.3 Astra）的技术分歧与实验裁决。
+## 当前状态（2026-12-23 17:05，新会话 / `/compact` 首读）
+- **协作模式与主线**：人类主导研究模式（方向/预算/长训>1h 须人类拍板）；`codex-collab` Skill（三道隔离+`turn_id` 绑定）、`AGENTS.md`、`docs/RESEARCH_CHARTER.md` 已完成精简升级；Codex 档位 `gpt-6.3-astra max fast`。
+- **最新已验证基线代码**：`origin/main @ d8eb061`（`source_sha256 = 9579130f...`，双机已同步），落地三项底座修复：① `belief_label_clock = obs` 可见因果口径与 `obs_truth`/`visible_only` 双轨探针；② `opt_entropy_mode = chain_card` 纯 4 手牌条件熵（对 `WAIT`/`wait_bias`/技能严格零梯度）；③ `opponent_sampling = balanced`（50% 最新 SP + 4×12.5% 冻结四等份配额 + 32 对硬上限）。
+- **旧版 300u 双 Base 与强 Bot 实测**：纯公包启发式 Bot 已升级 `reactive-lane-v2`（`52286e8`，对 4 RL 均胜率 `14.1%→51.7%`）；旧 `Base1@u300`（5090, `apex_10m` 满外挂 D20+250ms）vs `reactive-lane-v2` `50.0% (24W-24L)`、`Mixed spells = 8.4%`、`stale = 204`；旧 `Base2@u300`（5080, `rs_10m_gru` Strict-S0 BPTT32, `legacy_belief_aux=true`）vs `A0_zero@u300` `52.1% (25W-23L)`、vs `reactive-lane-v2` `37.5% (18W-30L)`、`Mixed spells = 2.1%`、`stale = 60`；网页试玩两版均偏弱（300u 仅 29.5M 帧分摊 30 组 Classic6 对局 + 0 Sharp + 无弱卡组均衡 + Base2 法术塌陷）。
+- **`Base2@u300` 新双口径 Core80（96 开局）探针结论**：GRU 隐状态已展现记牌与算费容量（`visible_only.recall_remembered = 59.8%` vs `planner 27.9%`；`obs_truth` 圣水 MAE `planner 1.443 [1.386, 1.499]` 显著优于 `public_time 1.692 [1.646, 1.740]`，`hidden 1.582`；开局 `<110 tick` `hidden MAE = 0.074`），**但**该模型仍带旧 `legacy_belief_aux=true` 且 `macro` 清零对决几乎无跌幅（`50.5% vs 49.5%`, 192 局），20s/30s 回手准确率未超多数类基线。
+- **双机状态与待人类拍板项**：`sky-5090` 与 `sky-5080` 均空闲；新版候选配置 `configs/exp_base_v2_kata_10m/run.cfg` 与 `configs/exp_base_v2_human_10m/run.cfg` 待人类审查差异并拍板（① 速弩 1v1 vs Classic6；② `legacy_belief_aux`；③ `use_action_prior`；④ `opt_entropy_beta` 与 `sharp_start_frames`；⑤ 轮数），未获批准前不开长训。
+
+---
+
+> 以下为历史研究归档记录（含 Stage -1 独立思考、Wave 1–9 与研究重置全过程）。
 
 ---
 
@@ -735,3 +744,43 @@ Codex 对全部 2,700 轮日志、缓存对局与 u900 断点进行了只读审�
    - **双基础 Arm 8 轮含 PPG 真机基准（0 故障 / 0 回滚）**：
      - **Base Arm 1**（`configs/exp_base1_kata_250ms_10m`, `apex_10m`, D20+250ms, Oracle+Ghost+Ledger, CUDA Graph）：稳态 `30.29s`、u8 PPG `52.03s`、均 **`32.69s/轮`（`3,007 seats/s`）**、峰值 `19.46 GiB`、`mb0_k3 = 0`（300u 预计 **~2.75h** on 5090）；
      - **Base Arm 2**（`configs/exp_base2_human_gru_10m`, `rs_10m_gru`, D20+250ms, Strict-S0, BPTT32, CUDA Graph, 5080 微批 `128/192/192`）：稳态 `27.03s`、u8 PPG `47.69s`、均 **`29.72s/轮`（`3,307 seats/s`）**，较 eager（`64.87s/轮`）提速 **`2.182×`**，峰值仅 **`10.56 GiB`**（u8 权重与 eager 0 差异；300u 预计 **~4.2–4.8h** on 5080）。
+
+---
+
+## `reactive-lane-v2`、旧版 300u 双 Base 复盘、三项底座修复与 `Base2@u300` 双口径探针（2026-12-23 17:05）
+
+### 1. 纯公包强启发式标尺 `reactive-lane-v2`（`52286e8`）
+- 严格基于原生 Strict Human-S0 公包（校验 `w[:,178] & (1<<20)`、过滤不可见单位 `f22`、零 Oracle/Ghost/Ledger、显式按对局清零），双开发种子（`7301 + 8811`, 96 局/行, Bot 视角）胜率：对 `reactive-lane-v1` **92.7% C6 / 88.5% C80**，对 4 个历史 RL 均胜率由 **`14.1% (108/768) → 51.7% (397/768)`**，`stale_rejected` 由 `394 → 1`（`0.005%`），48 局评测均耗 **`8.05s`**。严格仅作训练外盲测标尺，严禁进入训练 PFSP 池。
+
+### 2. 旧版（修复前）Base Arm 1 & Base Arm 2 300u 实测留档
+- **Base Arm 1**（`data/exp_base1_kata_250ms_10m`, RTX 5090, `apex_10m`, D20+250ms, `strict_human_obs=false` + Oracle/Ghost/Ledger, `legacy_belief_aux=true`, `use_action_prior=true`, `opt_entropy_beta=0`, `opponent_sampling=legacy`）：
+  - 300u / 29.49M 帧，`2.86h`，峰值保留显存 `22.98 GiB`，总回滚 `ppo=3 / critic=0 / ppg=0 / nonfinite=0`；
+  - 对 `reactive-lane-v2`：`u50 33.3% (16-32) → u100 20.8% (10-38) → u200 52.1% (25-23) → u300 50.0% (24-24)`，`stale = 204`；
+  - `u300` 行为与指标：`spell_share_mixed = 8.38%`、`h_opt = 0.331`、`h_chosen = 0.707`、`evA = 0.911`、`evC = 0.950`；分卡组胜率失衡（`pekka-bridge 0.869` vs `hog-cycle 0.306`）；u296 PPG `hand = 0.2335 / elixir = 2.5577`。
+- **Base Arm 2**（`data/exp_base2_human_gru_10m`, RTX 5080, `rs_10m_gru` BPTT32, D20+250ms, `strict_human_obs=true`, `legacy_belief_aux=true`, `use_action_prior=true`, `opt_entropy_beta=0`, `opponent_sampling=legacy`）：
+  - 300u / 29.49M 帧，`3.99h`，峰值保留显存 `12.18 GiB`，总回滚 **`0/0/0/0`**；
+  - 对 `A0_zero@u300`：`u50 22.9% → u100 33.3% → u200 41.7% → u300 52.1% (25-23)`；对 `reactive-lane-v2`：`u50 12.5% → u100 18.8% → u200 25.0% → u300 37.5% (18-30)`，`stale = 60`；
+  - `u300` 行为与指标：**`spell_share_mixed = 2.11%`**（早崩于 u0→u40）、`h_opt = 0.322`、`h_chosen = 0.758`、`evA = 0.912`、`evC = 0.968`；分卡组 `pekka-bridge 0.913` vs `hog-cycle 0.338` / `xbow 0.474`；u296 PPG `hand = 0.2159 / elixir = 2.5538`。
+- **网页试玩偏弱的四重实测归因**：① 300u = 29.5M 帧（不足 CR-Kata 6B 的 0.5%）摊到 Classic6 的 30 组有序对局，每组对局不足 1M 帧；② `sharp_start_frames = 800M` 全程 0 Sharp 局；③ `adaptive_decks = false` 致快节奏操作卡组欠训；④ `Base2` 缺解耦手牌熵致法术早崩、`Base1` 无 ActionEcho 致 `stale = 204`。
+
+### 3. 三项底座修复落地与真机验收（`d8eb061`, `source_sha256 = 9579130f...`）
+1. **Fix 1（`belief_label_clock = obs` + 双口径探针）**：C++ 引擎实证 D20 提交仅预扣 `100.f2`、执行才扣 `100.f0/f30` 与换牌；新增每 Bank 6B/席 `BeliefDelay` 队列对齐 `obs_tick`、`done|fault` 与 `new-games` 清零、独立 `BELIEF` 分母；探针同时报告 `obs_truth` 与严格公开证据子集 `visible_only`（处理空法术不可区分反例）。
+2. **Fix 2（`opt_entropy_mode = chain_card`）**：基于 `out.act_raw`（detach WAIT/技能）与 `tile_weights` 计算纯 4 手牌链式条件熵，对 `WAIT`/`wait_bias`/技能严格零梯度，CUDA Graph 逐位一致。
+3. **Fix 3（`opponent_sampling = balanced`）**：50% 最新 SP + 50% 冻结按 4×12.5% 确定性配额（最新、次新、`(1-p)^2+p(1-p)=1-p` 历史、均匀历史）+ 32 对硬上限移除粘滞锁（13 快照 35% Sharp 实测最新 2 快照新对由 `0/512 → 256/512`、吞吐无退化）。
+4. **验收**：Codex 全仓 **687/687 passed** + RTX 5090 满尺寸 8u（Base1 `+0.04%` / Base2 `-0.81%`）+ 双分支续训逐位一致 + `verify diff_bits=0`；Gemini 独立复验 **37/37 passed**；同步 `sky-5080` 校验 `source_sha256` 逐字节一致。
+
+### 4. `Base2@u300` 新双口径 96 开局 Core80 探针实测（[probes.md](file:///home/sky/RL/CRRLv2/data/tmp/base2_u300_probes/probes.md)）
+- **记牌能力（Core80 零样本，64 训 / 32 验 = 48,308 验证行）**：
+  - `visible_only` 严格已见后离开棋盘的记忆召回 **`hidden.recall_remembered = 59.82%`**（79,335 样本）远超 `planner = 27.94%`；
+  - `obs_truth`：`hidden.recall_seen = 61.11%`、`recall_at_8 = 50.76% [46.1%, 55.0%]`、`hand_ap = 0.3689 [0.3255, 0.4081]`、`hand_f1 = 0.3350`（均显著高于 `planner`：`30.50% / 28.72% / 0.2648 / 0.2249`）。
+- **算费能力**：
+  - `obs_truth` 圣水 MAE：`marginal 1.724`、`public_time 1.692 [1.646, 1.740]` → **`planner 1.443 [1.386, 1.499]`**（95% CI 不重叠、严格跑赢时间基线）、`hidden 1.582 [1.495, 1.668]`；但线性探针 16 桶离散 NLL（`planner 2.588` / `hidden 2.947`）仍略逊于 `public_time 2.540`；
+  - `visible_only` 开局前 110 tick（1,408 行）：`hidden.elixir_mae = 0.074`（对比 `public_time 0.547` / `planner 0.500`）。
+- **关键反例与保留结论（严防过度解读）**：
+  1. **旧版仍开了 `legacy_belief_aux = true`**：本次只证明 `rs_10m_gru + BPTT32` 架构具备记牌算费容量，**尚未**证明关闭特权监督（`legacy_belief_aux = false`）后能否自然涌现；
+  2. **u300 期 GRU 尚未真正驱动胜率**：192 局 Core80 `macro` 周期清零对照仅 **`50.52% vs 49.48%`**（`97-95`, `score_drop = 0.0052`），`macro.top1_agree = 99.96%`；
+  3. **20s/30s 回手准确率未超多数类基线**：20s `accuracy = 78.1%`（`hand_rate = 20.0%`，恒预测 0 为 `80.0%`）；30s `accuracy = 74.0%`（`hand_rate = 24.7%`，恒预测 0 为 `75.3%`）；
+  4. **法术落点退化**：`oracle.spell.top1 = 3.68%`（随机 `3.66%`），`option_mass = 5.24`（对比单位 `326.79`），印证须启用 `chain_card` 条件手牌熵。
+
+### 5. 三方协作与文档系统精简升级
+- 全局 `codex-collab` Skill 升级三道隔离 + `codex_tmux.py` 修复 `request_id → turn_id` 精确绑定；仓内精简 `AGENTS.md`（22 行）、`docs/RESEARCH_CHARTER.md`（23 行，补齐路线项 4 `sub-step delay`/多牌时机与项 5 逐步去先验/日程）、标注旧自主模式文档归档头，并在本文档顶部建立 `<= 20` 行「当前状态」防压缩失忆。

@@ -1,4 +1,7 @@
-# 新开 Neon 对话首屏启动提示词（复制即用）
+> [!NOTE]
+> **已归档（2026-12-23）**：本文件为早期“一周全自主 LLM 研发”旧版启动词，其中关于全自主开训与禁止 Git 提交的条款已失效。当前请以 [AGENTS.md](../AGENTS.md)、[RESEARCH_CHARTER.md](RESEARCH_CHARTER.md) 与 [research_log.md](research_log.md) 顶部「当前状态」为准。
+
+# 新开 Neon 对话首屏启动提示词（历史归档）
 
 > **使用小贴士**：
 > 1. 下面代码块已经填好 `ssh sky-5080` 与 `Stage -1` 无锚点先思考顺序，直接整段复制发给新开的 Neon 对话即可启动。
