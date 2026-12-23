@@ -33,7 +33,20 @@ from .rng import RNG_VERSION
 
 def _actions(b):
     data = {k: getattr(b, k).cpu().numpy() for k in ('actions', 'accepted', 'action_info', 'hand_cost_u16')}
-    data['accepted'] = data['accepted'] | b.stale_rejected.cpu().numpy()
+    # Read f22 (base ID / 256) from the chosen delayed hand token. Transfer
+    # one byte per learner, including the second seat of self-play games.
+    slot = b.actions[...,0]
+    word = 384 + 32*slot.long().clamp(1,4) + 22//2
+    bits = b.packed[:,:,:slot.size(2)].gather(-1,word[...,None]).squeeze(-1)
+    ids = ((bits << 16).view(torch.float32)*256).to(torch.uint8).cpu().numpy()
+    accepted = data['accepted']
+    e = accepted.shape[2]
+    ids[...,:e] *= accepted[...,0]
+    ids[...,e:] *= accepted[...,:ids.shape[2]-e,1]
+    data['card_id'] = ids
+    # Existing intent metrics retain stale samples. play_by_card counts
+    # accepted card submissions only (rejected seats have ID zero).
+    data['accepted'] = accepted | b.stale_rejected.cpu().numpy()
     return opening(dict(data, fault=b.faults.cpu().numpy()))
 
 

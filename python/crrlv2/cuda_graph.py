@@ -30,23 +30,27 @@ def _lease(graph, device):
         slots = _streams.setdefault(device, {})
         # Only the small stream wrappers persist. A dead graph releases its
         # slot for reuse, so phase changes don't grow the number of streams.
+        # Cyclic GC can otherwise destroy another CUDAGraph mid-capture.
+        # Its CUDA reset invalidates the new capture even on a different stream.
+        live = [owner() for _, owner in slots.values()]
         stream = next((s for s, owner in slots.values() if owner() is None), None)
         if stream is None:
             stream = _new_stream(device, slots)
         slots[stream.cuda_stream] = stream, ref(graph)
-        return stream
+        return stream, live
 
 
 def capture(forward, *, warmup):
     """Warm and capture on a leased stream, then replay on the caller stream."""
     current = torch.cuda.current_stream()
     graph = torch.cuda.CUDAGraph()
-    stream = _lease(graph, current.device)
+    stream, live = _lease(graph, current.device)
     stream.wait_stream(current)
     with torch.cuda.stream(stream):
         for _ in range(warmup):
             forward()
         with torch.cuda.graph(graph, stream=stream):
             outputs = forward()
+    del live
     current.wait_stream(stream)
     return graph, outputs

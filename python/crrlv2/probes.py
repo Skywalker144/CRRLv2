@@ -13,7 +13,7 @@ from scipy.stats import rankdata
 
 from .env._tables import load_schema_v2
 from .env import _tables
-from .env.decks import sample_pair
+from .env.decks import CLASSIC6, sample_pair
 from .env.engine import CrSimVecEnvV2, Engine
 from .env.reaction import Reaction
 from .env.schema import ROOT
@@ -334,7 +334,7 @@ def _calibration(pred,truth,elixir):
                 nll=float(-np.log(prob[np.arange(len(prob)),truth]).mean()))
 
 
-def _belief_report(records,seeds):
+def _belief_report(records,seeds,*,fixed_ids=None):
     values = {k:np.concatenate(v,axis=0) for k,v in records.items()}
     split = max(1,min(len(seeds)-1,2*len(seeds)//3))
     train = values['game']<split
@@ -390,8 +390,14 @@ def _belief_report(records,seeds):
                               recall_remembered=_ratio((pred&remembered).sum(),remembered.sum()),
                               elixir_mae=balance(p[:,-1]))
         hands = hand[val]
-        chosen = _top(p[:,124:248],4)
-        ap = _ap_rows(p[:,124:248],hands)
+        hand_scores = p[:,124:248]
+        if fixed_ids is not None:
+            # Known matchup, not a per-frame private deck filter. Exclude
+            # constant zero columns even if a ridge prediction is negative.
+            known = np.isin(np.arange(1,125),fixed_ids)
+            hand_scores = np.where(known,hand_scores,-np.inf)
+        chosen = _top(hand_scores,4)
+        ap = _ap_rows(hand_scores,hands)
         scores = dict(recall_at_8=float((pred&actual).sum()/actual.sum()),
                       seen_count=int(seen.sum()),unseen_count=int(unseen.sum()),
                       recall_seen=_ratio(int((pred&seen).sum()),int(seen.sum())),
@@ -635,7 +641,7 @@ def _loop_report(totals):
 
 @torch.inference_mode()
 def _games(actor,openings,workers,steps,stride,belief,*,duel_every=0,part='all',selected=PROBES,multiplier=0.,
-           oracle_peers=None,loop_sweep=()):
+           oracle_peers=None,loop_sweep=(),fixed_ids=None):
     """Replay one physical table per opening, or two identical seats-swapped matchups."""
     games = [v for v in openings for _ in range(2 if duel_every else 1)]
     n = len(games)
@@ -824,7 +830,7 @@ def _games(actor,openings,workers,steps,stride,belief,*,duel_every=0,part='all',
             flip_rate=_ratio(n_decisions-changes['top1_agree'],n_decisions),
             tile_flip_rate=_ratio(changes['tile_flips'],changes['tile_count']))
     if labels is not None:
-        results['linear_belief'] = _belief_report(labels.records,[seed for seed,_ in games])
+        results['linear_belief'] = _belief_report(labels.records,[seed for seed,_ in games],fixed_ids=fixed_ids)
     return results
 
 
@@ -840,6 +846,8 @@ def _markdown(report):
              '10、20、30 秒以卡牌离开对手手牌为起点。各基础卡 ID 的样本量和准确率见 JSON。',
              '无样本时比率记为 0，须结合样本数和 applicable 解读。','']
     lines.append('Oracle 期望按标准温度落点分布计算。选项加权统计按有效手牌的实际选中概率归一化。')
+    if 'fixed' in report['pools']:
+        lines.append('固定同卡组对战的手牌评估为已知八选四，整副卡组 Recall@8 为常量，不能衡量记牌能力。')
     if report['profile'] == rs_loop.PROFILE:
         lines.append('消息干预保留记忆并逐拍关闭跨遍消息。门饱和度为绝对门值除以 0.5，饱和比例统计达到 95% 的通道。')
     if report['profile'] in anci.PROFILES:
@@ -873,7 +881,7 @@ def _markdown(report):
     return '\n'.join(lines)
 
 
-def run_probes(path,work_dir,*,pool='both',seed=7301,openings=12,steps=1200,stride=8,
+def run_probes(path,work_dir,*,pool='both',deck='xbow',seed=7301,openings=12,steps=1200,stride=8,
                workers=8,device='cuda',duel_every=0,duel_part='all',probes=None,oracle_peers=(),anci_sweep=False,
                think_loops=None,loop_sweep=None,message_duel=False):
     depths = _depths(loop_sweep)
@@ -885,7 +893,7 @@ def run_probes(path,work_dir,*,pool='both',seed=7301,openings=12,steps=1200,stri
     if (seed<0 or openings<2 or seed+openings>2**64
             or any(seed<=x<seed+openings for x in HOLDOUT_SEEDS)):
         raise ValueError('Invalid development openings or overlap with reserved holdout')
-    if (pool not in ('both','core80','classic6') or not 2<=steps<=1600
+    if (pool not in ('both','core80','classic6','fixed') or deck not in CLASSIC6 or not 2<=steps<=1600
             or min(stride,workers)<1 or duel_every<0 or duel_part not in (*PARTS,'all')):
         raise ValueError('Invalid probe configuration')
     folder = Path(work_dir).resolve()
@@ -935,9 +943,12 @@ def run_probes(path,work_dir,*,pool='both',seed=7301,openings=12,steps=1200,stri
                 info['think_loops'] = peer.model.think_loops_eval
             result['oracle_peers'][name] = info
     for name in (('classic6','core80') if pool=='both' else (pool,)):
-        games = [(k,sample_pair(name,np.random.default_rng(k))) for k in seeds]
-        data = _games(actor,games,workers,steps,stride,name=='core80',selected=selected,oracle_peers=peers,
-                      loop_sweep=depths)
+        games = [(k,sample_pair(name,np.random.default_rng(k),deck=deck)) for k in seeds]
+        fixed_ids = games[0][1][0].card_ids if name=='fixed' else None
+        data = _games(actor,games,workers,steps,stride,name in ('core80','fixed'),selected=selected,
+                      oracle_peers=peers,loop_sweep=depths,fixed_ids=fixed_ids)
+        if name=='fixed':
+            data['deck'] = deck
         data['decks'] = [[list(map(int,d.card_ids)) for d in ds] for _,ds in games]
         if message_duel:
             data['loop_messages']['duel'] = _games(actor,games,workers,steps,stride,False,
@@ -982,7 +993,8 @@ def main(argv=None):
     p.add_argument('--oracle-peer',dest='oracle_peers',action='append',default=[],metavar='NAME=POLICY.npz',
                    help='Score another A1 model on identical observations and action history. Repeatable.')
     p.add_argument('--work-dir','--output',required=True,type=Path)
-    p.add_argument('--pool',choices=('classic6','core80','both'),default='both')
+    p.add_argument('--pool',choices=('classic6','core80','both','fixed'),default='both')
+    p.add_argument('--deck',choices=tuple(CLASSIC6),default='xbow')
     p.add_argument('--device',default='cuda')
     p.add_argument('--duel-part',choices=(*PARTS,'all'),default='all')
     for name,default in dict(seed=7301,openings=12,steps=1200,stride=8,workers=8,duel_every=0).items():

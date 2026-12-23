@@ -478,7 +478,10 @@ def test_15_v4_roundtrip_and_whitelist(model,packet,folder):
         assert set(z.files) == reg.public_parameter_keys(model) and not AUX_KEYS.intersection(z.files)
     assert reg.training_parameter_keys(model)==set(model.p)
     assert len(list(model.parameters()))==len(model.p)
-    assert 9_000_000 <= model.deploy_count <= 12_000_000
+    if model.cfg.name == 'rs_3m_gru':
+        assert model.deploy_count == 3_023_549
+    else:
+        assert 9_000_000 <= model.deploy_count <= 12_000_000
     replay = policy(path,'cpu',mode=BF16).model
     replay._rollout_weights = reg.expand_frozen_weights(replay)
     s = j = None

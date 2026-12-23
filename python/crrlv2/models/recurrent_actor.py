@@ -13,7 +13,7 @@ from ._parameters import ApexConfig, _actor_parameters
 from .apex import ApexActor
 from .apex_deploy import _pair
 from .primitives import BF16, COMPENSATED, attention, expand, precision, project, rms
-from .recurrent_state import (FULL_PROFILES, GRU_PROFILE, GRU_WIDTH, LOOP_DEPTHS, G_CHANNELS, PROFILES, action_echo, choose, record_action,
+from .recurrent_state import (FULL_PROFILES, GRU_WIDTHS, LOOP_DEPTHS, G_CHANNELS, PROFILES, action_echo, choose, record_action,
                               reset_rows, zero_state)
 from .recurrent_symmetry import canonical_history, orient_state, restore_history
 from .registry import A1, reshape_output
@@ -26,6 +26,12 @@ ECHO_DIM = 80
 @dataclass(frozen=True)
 class ResearchConfig(ApexConfig):
     def __post_init__(self):
+        if self.name == 'rs_3m_gru':
+            for key,value in dict(d_ent=192,d_plan=192,ent_layers=2,plan_layers=2,
+                                  ent_heads=4,plan_heads=4,ent_ff=384,plan_ff=480,
+                                  grid_c=WIDTH,c_tile=16).items():
+                object.__setattr__(self,key,value)
+            return
         base = ApexConfig('apex_10m')
         for key in ('d_ent','d_plan','ent_ff','plan_ff','c_tile'):
             object.__setattr__(self, key, getattr(base,key))
@@ -54,9 +60,10 @@ def research_shapes(name):
         p[prefix+'down/pair'] = (2*c,c//2)
     if name in PROFILES[2:]:
         p['grid32/motion/pair'] = (3*g,c//2)
-    if name == GRU_PROFILE:
-        p.update({'gru/inv/x':(3*d,3*GRU_WIDTH), 'gru/inv/h':(GRU_WIDTH,3*GRU_WIDTH),
-                  'gru/inv/bias':(3*GRU_WIDTH,), 'gru/planner':(GRU_WIDTH,d)})
+    if name in GRU_WIDTHS:
+        h = GRU_WIDTHS[name]
+        p.update({'gru/inv/x':(3*d,3*h), 'gru/inv/h':(h,3*h),
+                  'gru/inv/bias':(3*h,), 'gru/planner':(h,d)})
     if name in FULL_PROFILES:
         for key, inp, hidden in [('inv',2*d+c+256,256),('side',c+256,128)]:
             p['gru/'+key+'/x'] = (inp,3*hidden)
@@ -148,7 +155,10 @@ class RecurrentActor(ApexActor):
     stateful = True
 
     def __init__(self, name, *, seed=0, mode=BF16, aux_mode='legacy', **kwargs):
-        super().__init__('apex_10m', seed=seed, mode=mode, **kwargs)
+        # The parent initializes all shared layers from this configuration,
+        # including unit RMS scales and the optional action prior.
+        base = ResearchConfig(name) if name == 'rs_3m_gru' else 'apex_10m'
+        super().__init__(base, seed=seed, mode=mode, **kwargs)
         if self.observation != A1 or name not in PROFILES:
             raise ValueError('Research profiles require A1')
         self.cfg = ResearchConfig(name)
@@ -160,7 +170,7 @@ class RecurrentActor(ApexActor):
             self.think_loops_max = self.think_loops_eval = LOOP_DEPTHS[name]
         self.native = name != PROFILES[0]
         self.motion = name in PROFILES[2:]
-        self.invariant_gru = name == GRU_PROFILE
+        self.invariant_gru = name in GRU_WIDTHS
         self.memory = self.invariant_gru or name in FULL_PROFILES
         self.associative = name in associative_memory.PROFILES
         rng = np.random.Generator(np.random.PCG64(seed).jumped())

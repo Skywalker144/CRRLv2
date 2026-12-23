@@ -9,6 +9,8 @@ from pathlib import Path
 
 import numpy as np
 
+from ..env._tables import load_schema_v2
+
 WINDOW = 16
 MAX_FAULT_RATE = 0.001
 
@@ -80,6 +82,16 @@ def opening(rollout):
     unit_tiles = ctile[~spell]
     hist = np.bincount(unit_tiles, minlength=576)
 
+    by_card = {}
+    if len(idx) and "card_id" in rollout:
+        ids = rollout["card_id"].reshape(-1)[idx]
+        counts = np.bincount(ids)
+        totals = np.bincount(ids, weights=mana.reshape(-1)[idx])
+        names = load_schema_v2().card_names
+        for i in np.flatnonzero(counts):
+            if i:
+                by_card[names[i]] = [int(counts[i]), float(totals[i]/counts[i]/10000)]
+
     # Actual played card cost histogram from BF16 hand_cost_u16 (cost / 10)
     by_cost = {"1_2": 0, "3_4": 0, "5_6": 0, "7p": 0}
     if len(idx) and "hand_cost_u16" in rollout:
@@ -95,7 +107,7 @@ def opening(rollout):
     return dict(
         play_rate=p/max(n, 1), full_wait_rate=(full-full_play)/max(full, 1),
         free=n, played=p, full=full, full_play=full_play,
-        play_by_mana=by_mana, play_by_cost=by_cost,
+        play_by_mana=by_mana, play_by_cost=by_cost, play_by_card=by_card,
         mixed_plays=mixed_n, mixed_spell_plays=mixed_sp,
         spell_share_mixed=mixed_sp / max(1, mixed_n),
         unit_plays=len(unit_tiles),

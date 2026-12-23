@@ -7,7 +7,7 @@ from ..env.schema import Observation
 from ._parameters import AUX_KEYS, ApexConfig, _actor_parameters
 from .apex import ApexActor, PolicyOutput
 from .primitives import expand
-from .recurrent_state import GRU_PROFILE, LOOP_DEPTHS, PROFILES, record_action, state_schema as _schema, zero_state
+from .recurrent_state import GRU_WIDTHS, LOOP_DEPTHS, PROFILES, record_action, state_schema as _schema, zero_state
 
 A1 = Observation(20,False,False,False,5,True)
 
@@ -92,7 +92,7 @@ def layout_digest(model):
     spec = dict(profile=name, public={k:v for k,v in _shapes(name).items() if k not in AUX_KEYS},
                 dtype='float32', state=state_schema(name), semantics='intent-v1-grid-v1-gru-v1')
     from . import anci, associative_memory, rs_loop
-    if name == GRU_PROFILE:
+    if name in GRU_WIDTHS:
         spec['semantics'] = 'intent-v1-grid-v1-invariant-gru-enemy-deploy-sqrt-v1'
     if name == rs_loop.PROFILE:
         spec['planner_loop'] = rs_loop.layout()
