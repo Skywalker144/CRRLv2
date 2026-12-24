@@ -1,5 +1,5 @@
 """Real CUDA inference, native auto-reset and on-disk AutoElo contracts."""
-from dataclasses import asdict, replace
+from dataclasses import asdict
 import json
 from collections import Counter
 from pathlib import Path
@@ -12,7 +12,7 @@ import torch
 from crrlv2 import autoelo, evaluation
 from crrlv2.env.decks import CLASSIC6, fixed
 from crrlv2.env.schema import ROOT, Observation
-from crrlv2.models import ApexActor
+from crrlv2.models import registry
 from crrlv2.models.apex_deploy import _splitmix64, apply_eval_temp_7way, GREEDY, init_seat_rng
 from crrlv2.profiles import load_profile
 from crrlv2.provenance import identity
@@ -47,21 +47,22 @@ def test_jump_edges_and_paired_bootstrap(monkeypatch):
     assert ci==autoelo.fit(*args)['elo_ci95'] and ci[0][0]<1000<ci[0][1]
 
 
-@pytest.mark.parametrize('pairs',[2,15,30,31,45,60])
+@pytest.mark.parametrize('pairs',[2,6,30,36,37,45,72])
 def test_stratified_decks(pairs):
     cfg = dict(autoelo.DEFAULTS,pairs=pairs)
     rules = dict(pool='classic6',deck='xbow',exclude7=False,exclude8=False)
     openings = autoelo._openings(cfg,rules)
     assert len(openings)==pairs and openings==autoelo._openings(cfg,rules)
     names = [(a.deck_id,b.deck_id) for a,b in openings]
-    assert all(a!=b and a in CLASSIC6 and b in CLASSIC6 for a,b in names)
-    for k in range(0,pairs,30):
-        batch = names[k:k+30]
+    assert all(a in CLASSIC6 and b in CLASSIC6 for a,b in names)
+    for k in range(0,pairs,36):
+        batch = names[k:k+36]
         assert len(set(batch))==len(batch)
-    for k in range(0,pairs-14,15):
-        batch = names[k:k+15]
-        assert len({frozenset(pair) for pair in batch})==15
-        assert sorted(Counter(a for a,b in batch).values())==[2,2,2,3,3,3]
+        if len(batch)==36:
+            assert sorted(Counter(a for a,b in batch).values())==[6]*6
+            assert sorted(Counter(b for a,b in batch).values())==[6]*6
+    for k in range(0,pairs-5,6):
+        assert sum(a==b for a,b in names[k:k+6])==1
 
 
 def test_joint_fit_against_reference(monkeypatch,tmp_path):
@@ -104,14 +105,13 @@ def test_cuda_sampler():
 
 
 def _entry(folder,view,update):
-    path = publish(folder,ApexActor('apex_6m',seed=update,**asdict(view)),update)
+    path = publish(folder,registry.build('rs_3m_gru',seed=update,observation=view),update)
     return dict(path=str(path),manifest=cp.digest(path.with_suffix('.json')),sha256=cp.digest(path),
                 observation=asdict(view))
 
 
-def test_d25_pool_resets_and_order(folder):
-    entries = [_entry(folder,v,i) for i,v in enumerate([Observation(25),Observation(25,False,False,False),
-                                                       Observation(25,False,True,True)])]
+def test_strict_pool_resets_and_order(folder):
+    entries = [_entry(folder,Observation(),i) for i in range(3)]
     settings = dict(autoelo.DEFAULTS,workers=3,precision='bf16_train',pool_envs=4)
     jobs = [dict(index=i,actors=(a,b) if i%2==0 else (b,a),seed=8100+i//2,
                  decks=(fixed('xbow'),fixed('hog-cycle')) if i%4<2 else (fixed('log-bait'),fixed('xbow')))
@@ -129,14 +129,14 @@ def test_d25_pool_resets_and_order(folder):
     np.random.default_rng(73).shuffle(jobs)
     assert run(12)==expected
     with pytest.raises(ValueError,match='command_delay_ticks'):
-        evaluation.play_pooled(entries+[_entry(folder,Observation(),3)],jobs,settings,None)
+        bad = dict(entries[0], observation=dict(entries[0]['observation'],command_delay_ticks=25))
+        evaluation.play_pooled(entries+[bad],jobs,settings,None)
 
 
 def test_cross_pool_weight_residency_and_eviction(folder,monkeypatch):
     # Exercise both resident and evicted policies in one process. Real native
     # steps through the first legal deployments suffice for this lifetime test.
-    views = (Observation(25),Observation(25,False),Observation(25,False,False,False))
-    entries = [_entry(folder,views[i//12],i) for i in range(36)]
+    entries = [_entry(folder,Observation(),i) for i in range(36)]
     jobs = [dict(actors=(i,i+1),seed=i,decks=(fixed('xbow'),fixed('log-bait')))
             for i in range(0,36,2)]
     real_bank,model = evaluation._bank,evaluation.InferencePool._model
@@ -148,30 +148,28 @@ def test_cross_pool_weight_residency_and_eviction(folder,monkeypatch):
             state = bank.send((yield state))
     def lookup(pool,idx):
         seen.add(idx)
-        return model(pool,idx)
+        loaded = model(pool,idx)
+        assert len(pool.cache)<=32
+        return loaded
     monkeypatch.setattr(evaluation,'_bank',short_bank)
     monkeypatch.setattr(evaluation.InferencePool,'_model',lookup)
     monkeypatch.setattr(evaluation,'MODEL_CACHE_SIZE',32)
-    cfg = dict(autoelo.DEFAULTS,pool_envs=6,workers=4,precision='bf16_train')
+    # Shortened games never drain the queue, so each bank needs an entire cohort.
+    cfg = dict(autoelo.DEFAULTS,pool_envs=evaluation.COHORT_MAX_POLICIES,workers=4,precision='bf16_train')
     evaluation.play_pooled(entries,jobs,cfg,None)
     assert seen==set(range(36))
 
 
 def _commit(run,cfg,n):
-    doc = identity(cfg,{},None,[])
+    doc = identity(cfg,{},None)
     cp.atomic(run/'config.json',cp.canonical(doc))
     cp.save(run/'checkpoints',{},update=n,hashes=dict(run_id=doc['run_id']),config=doc['config'],summary={})
     rows = [cp.canonical(dict(update=i,run_id=doc['run_id'],wall_s=12.5)) for i in range(1,n+1)]
     cp.atomic(run/'metrics.jsonl',b'\n'.join(rows)+b'\n')
 
 
-def test_partial_and_joint_histories(folder):
+def test_joint_histories(folder):
     cfg = load_profile(ROOT/'configs/smoke')
-    partial = folder/'partial'
-    _commit(partial,replace(cfg,profile='apex_18m'),3)
-    publish(partial/'pure_actor',ApexActor('apex_18m'),2)
-    plan = autoelo.run_autoelo(run_dir=partial,dry_run=True,workers=2,pool_envs=4)
-    assert plan['partial_history'] and plan['selection'][0]['partial@2']['elapsed']==25
     arms = [folder/'left',folder/'right']
     for run in arms:
         _commit(run,cfg,2)
@@ -189,8 +187,7 @@ def test_partial_and_joint_histories(folder):
 
 def test_single_history_matrix_cache(folder):
     run = folder/'run'
-    cfg = replace(load_profile(ROOT/'configs/smoke'),command_delay_ticks=25,use_oracle=False,
-                  use_phys_ghost=False,use_observer_ledger=False)
+    cfg = load_profile(ROOT/'configs/smoke')
     _commit(run,cfg,1)
     for i in (0,1):
         _entry(run/'policies',cfg.observation,i)
@@ -201,17 +198,16 @@ def test_single_history_matrix_cache(folder):
     out = folder/'out/autoelo'
     result = rate()
     assert result==json.loads((out/'results.json').read_bytes())
-    assert 'final' not in result and not result['partial_history'] and result['command_delay_ticks']==25
-    assert result['performance']['simulated_games']==34
+    assert 'final' not in result and result['command_delay_ticks']==20
+    assert result['performance']['simulated_games']==40
     assert [r['elapsed'] for r in result['timeline']]==[0.,12.5]
     assert result['elo_ci95']==[r['elo_ci95'] for r in result['timeline']]
     cells = result['deck_matrix']['run@1']['cells']
-    assert len(cells)==6 and 'N/A' in (out/'REPORT.md').read_text()
-    for i,row in enumerate(cells):
-        assert len(row)==6 and row[i] is None
-        for j,c in enumerate(row):
-            if i!=j:
-                assert c['wins']+c['draws']+c['losses']==1 and c['score']==c['wins']+.5*c['draws']
+    assert len(cells)==6
+    for row in cells:
+        assert len(row)==6
+        for c in row:
+            assert c['wins']+c['draws']+c['losses']==1 and c['score']==c['wins']+.5*c['draws']
     for plot in ('elo.png','deck_matrix.png'):
         assert (out/'plots'/plot).read_bytes().startswith(b'\x89PNG')
     cached = rate()

@@ -10,13 +10,13 @@ from pathlib import Path
 
 import numpy as np
 
-from .evaluation import (BLOCK, RECURRENT_BLOCK, RECURRENT_EXECUTOR, SAMPLER, evaluate,
+from .evaluation import (BLOCK, RECURRENT_BLOCK, RECURRENT_EXECUTOR, SAMPLER,
                          play_pooled, summary_counts)
 from .env.decks import CLASSIC6, POOLS, fixed, sample_pair
 from .env.schema import Observation, match_protocol
-from .publication import depth_options, observation_from_manifest, split_depth
-from .models.registry import PROFILES, profile_name
-from .models.apex_deploy import ACTOR_FORMAT, temperatures
+from .publication import observation_from_manifest
+from .models.registry import profile_name
+from .models.apex_deploy import temperatures
 from .profiles import output_dir, read_sections
 from .provenance import fingerprints, lease
 from .solvers import bradley_terry_elo, solve_projected_replicator_dynamics, solve_symmetric_nash
@@ -94,7 +94,7 @@ def _validate(cfg):
         if value and value not in choices:
             raise ValueError(f'Invalid {key}')
         cfg[key] = value
-    if (not 0<=cfg['seed']<=2**64-max(cfg['pairs'],30*cfg['deck_matrix_pairs'])
+    if (not 0<=cfg['seed']<=2**64-max(cfg['pairs'],36*cfg['deck_matrix_pairs'])
             or min(cfg['pairs'],cfg['stride'],cfg['pool_envs'],cfg['workers'])<1
             or cfg['workers']>128 or min(cfg['bootstrap'],cfg['deck_matrix_pairs'],cfg['neighbors'])<0
             or cfg['precision'] not in ('bf16_train','bf16_compensated')
@@ -148,8 +148,7 @@ def _history(arm):
     if len(times) != head['update'] + 1:
         raise ValueError('Missing committed training rows')
     entries = []
-    partial = arm.get('partial_history', False)
-    directory = folder/('pure_actor' if partial else 'policies')
+    directory = folder/'policies'
     expected = Observation(**{k:doc['config'][k] for k in asdict(Observation()) if k in doc['config']})
     files = {p.with_suffix('.json') for p in directory.glob('actor_u*') if p.suffix in ('.json','.npz')}
     for file in files:
@@ -163,27 +162,25 @@ def _history(arm):
         meta = json.loads(raw)
         obs = observation_from_manifest(meta)
         if (obs != expected or meta['profile'] != profile_name(doc['config']['profile']) or
-                (partial and meta['format']!=ACTOR_FORMAT) or type(meta['update']) is not int or
+                type(meta['update']) is not int or
                 meta['update'] != u or meta['npz_sha256'] != cp.digest(path) or u not in times):
             raise ValueError(f'Invalid published policy {path}')
         entries.append(dict(arm=arm['name'], update=u, elapsed=times[u], frames=frames[u], gpu=gpu, path=str(path),
                             sha256=meta['npz_sha256'], manifest=sha256(raw).hexdigest(), observation=asdict(obs),
-                            architecture=meta['profile'], layout_sha256=meta.get('layout_sha256'),
-                            **depth_options(meta,arm.get('think_loops'))))
+                            architecture=meta['profile'], layout_sha256=meta['layout_sha256']))
     entries.sort(key=lambda e:e['update'])
     updates = {e['update'] for e in entries}
     if len(updates) != len(entries):
         raise ValueError('Duplicate published update')
     if not entries:
         raise ValueError('No committed policies')
-    if not partial:
-        expected = {0,head['update']}
-        for field in ('snapshot_every','checkpoint_every','export_every','eval_every'):
-            step = arm['config'].get(field)
-            if step:
-                expected.update(range(step,head['update'],step))
-        if expected-updates:
-            raise ValueError(f'Missing published updates {sorted(expected-updates)}')
+    expected = {0,head['update']}
+    for field in ('snapshot_every','checkpoint_every','eval_every'):
+        step = arm['config'].get(field)
+        if step:
+            expected.update(range(step,head['update'],step))
+    if expected-updates:
+        raise ValueError(f'Missing published updates {sorted(expected-updates)}')
     return entries
 
 
@@ -426,51 +423,55 @@ def _openings(cfg,rules):
     decks = [fixed(name,exclude7=rules['exclude7'],exclude8=rules['exclude8']) for name in CLASSIC6]
     rows = []
     while len(rows)<count:
-        # Orient the ring at distances 1 and 2, then split the three diameters.
-        # Every first half has blue counts 3,3,3,2,2,2 and covers all matchups.
-        d = [decks[i] for i in rng.permutation(6)]
-        half = [(d[i],d[(i+k)%6]) for k in (1,2,3) for i in range(3 if k==3 else 6)]
-        rng.shuffle(half)
-        rows.extend(half)
-        rng.shuffle(half)
-        rows.extend((b,a) for a,b in half)
+        # Stratify evaluation by all 36 ordered pairs. Every six openings
+        # include one mirror, matching the independent training marginals.
+        cross = [(a,b) for a in decks for b in decks if a is not b]
+        rng.shuffle(cross)
+        for i, j in enumerate(rng.permutation(len(decks))):
+            block = cross[i*5:i*5+5] + [(decks[j],decks[j])]
+            rng.shuffle(block)
+            rows.extend(block)
     return rows[:count]
 
 
-def _matches(folder,entries,edges,finals,cfg,rules,stopping):
+def _matches(folder,entries,edges,finals,cfg,rules,stopping,*,edge_pairs=None):
     from .env.engine import library
+    from .eval_suite import check_seeds
+    # Variable edge budgets share opening prefixes and one pooled GPU launch.
+    if edge_pairs is not None and (set(edge_pairs)!=set(edges) or any(
+            type(n) is not int or not 1<=n<=cfg['pairs'] for n in edge_pairs.values())):
+        raise ValueError('Invalid per-edge match budget')
+    sweep = 36*cfg['deck_matrix_pairs'] if rules['pool']=='classic6' and finals else 0
+    check_seeds(cfg['seed'], max(cfg['pairs'],sweep), allow_holdout=cfg.get('holdout_evaluation',False))
     names = list(entries)
     ids = {name:i for i,name in enumerate(names)}
     views = [Observation(**e['observation']) for e in entries.values()]
     protocol = match_protocol(views)
-    common = dict(diagnostics_version=1, abi=fingerprints(), engine=cp.digest(library()), **views[0].versions, **protocol, rules=rules,
+    common = dict(diagnostics_version=2, abi=fingerprints(), engine=cp.digest(library()), **views[0].versions, **protocol, rules=rules,
                   seed=cfg['seed'], temperature=cfg['temperature'], precision=cfg['precision'],
                   sampler=SAMPLER, block=BLOCK, stratified_decks=cfg['stratified_decks'])
     def identity(name):
         item = {k:entries[name].get(k) for k in
                 ('sha256','manifest','observation','architecture','layout_sha256')}
-        if 'think_loops' in entries[name]:
-            item['think_loops'] = entries[name]['think_loops']
-        if item['architecture'] in PROFILES:
-            item['recurrent_block'] = RECURRENT_BLOCK
-            # Retain the old eager cache. Never mix full-block graph sampling
-            # with eager subset sampling, even on devices where they agree.
-            if cfg.get('recurrent_cuda_graphs',True):
-                item['recurrent_executor'] = RECURRENT_EXECUTOR
+        item['recurrent_block'] = RECURRENT_BLOCK
+        item['recurrent_executor'] = RECURRENT_EXECUTOR if cfg.get('recurrent_cuda_graphs',True) else 'eager'
         return item
     openings = _openings(cfg,rules)
     paired = [(i,1-i,cfg['seed']+k,d) for k,d in enumerate(openings) for i in (0,1)]
     count = cfg['deck_matrix_pairs'] if rules['pool']=='classic6' else 0
     decks = [fixed(name, exclude7=rules['exclude7'], exclude8=rules['exclude8'])
              for name in CLASSIC6] if count else []
-    ordered = ((i,j) for i in range(6) for j in range(6) if i!=j for _ in range(count))
+    ordered = ((i,j) for i in range(6) for j in range(6) for _ in range(count))
     sweep = [(i,j,cfg['seed']+k,(decks[i],decks[j])) for k,(i,j) in enumerate(ordered)]
     tasks = [(a,b) for a,b in edges]+([(a,) for a in finals] if count else [])
     pending, done, jobs = {}, {}, []
     for task in tasks:
         edge = len(task)==2
-        specs = paired if edge else sweep
-        key = dict(common, kind='edge' if edge else 'deck_matrix', pairs=cfg['pairs'] if edge else count,
+        pairs = cfg['pairs'] if edge else count
+        if edge and edge_pairs is not None:
+            pairs = edge_pairs[task]
+        specs = paired[:2*pairs] if edge else sweep
+        key = dict(common, kind='edge' if edge else 'deck_matrix', pairs=pairs,
                    identity=[identity(n) for n in task],
                    openings=sha256(cp.canonical([[s,*[list(d.card_ids) for d in ds]] for _,_,s,ds in specs])).hexdigest())
         cached = None if cfg.get('force_recompute') else _compare(folder,key,specs)
@@ -507,43 +508,39 @@ def _matches(folder,entries,edges,finals,cfg,rules,stopping):
 def run_autoelo(work_dir=None, config=None, dry_run=False, *, plan=None, stopping=None,
                 run_dir=None, pool_envs=None, workers=None):
     from .plotting import plot_autoelo
-    partial = False
     if run_dir is not None:
         paths = run_dir if isinstance(run_dir,(list,tuple)) else [run_dir]
-        specs = [split_depth(p) for p in paths]
-        if any(path.endswith('.npz') for path,_ in specs):
+        specs = [str(p) for p in paths]
+        if any(path.endswith('.npz') for path in specs):
             # Standalone snapshots have no training history or implicit training pool.
             from .eval_suite import _entries, check_seeds
-            if not work_dir or not all(path.endswith('.npz') for path,_ in specs):
-                raise ValueError('Use only [NAME=]POLICY.npz[#L=N] and supply --work-dir')
+            if not work_dir or not all(path.endswith('.npz') for path in specs):
+                raise ValueError('Use only [NAME=]POLICY.npz and supply --work-dir')
             settings = load_evaluation(config) if config else DEFAULTS.copy()
             settings['eval_pool'] = settings['eval_pool'] or 'core80'
             for key,value in (('pool_envs',pool_envs),('workers',workers)):
                 if value is not None:
                     settings[key] = value
             _validate(settings)
-            check_seeds(settings['seed'],max(settings['pairs'],30*settings['deck_matrix_pairs']))
+            check_seeds(settings['seed'],max(settings['pairs'],36*settings['deck_matrix_pairs']))
             rules = asdict(EvalSpec.resolve(settings))
             entries = _entries(paths)
             chosen = entries,list(combinations(entries,2)),list(entries)
             if dry_run:
-                return dict(settings=settings,rules=rules,selection=chosen,partial_history=False)
+                return dict(settings=settings,rules=rules,selection=chosen)
             protocol = match_protocol(Observation(**e['observation']) for e in entries.values())
             return rate_policies(output_dir('.',work_dir)/'autoelo',*chosen,settings,rules,protocol,
                                  stopping=stopping)
-        sources = [Path(p).resolve() for p,_ in specs]
-        names = [p.name if d is None else f'{p.name}#L{d}' for p,(_,d) in zip(sources,specs)]
+        sources = [Path(p).resolve() for p in specs]
+        names = [p.name for p in sources]
         if not sources or len(set(names))!=len(sources):
             raise ValueError('Expected distinct run directory names')
         if len(sources)==1:
             source = sources[0]
-            partial = not (source/'policies').exists() and (source/'pure_actor').is_dir()
             work_dir = work_dir or source.parent/(names[0]+'_ratings')
         elif not work_dir:
             raise ValueError('Supply --work-dir for joint histories')
-        arms = [dict(name=name,run_dir=str(p),config=json.loads((p/'config.json').read_bytes())['config'],
-                     partial_history=partial,**({} if d is None else dict(think_loops=d)))
-                for name,p,(_,d) in zip(names,sources,specs)]
+        arms = [dict(name=name,run_dir=str(p),config=json.loads((p/'config.json').read_bytes())['config']) for name,p in zip(names,sources)]
         plan = dict(arms=arms,evaluation=DEFAULTS,work_dir=str(Path(work_dir).resolve()))
     elif config and (Path(config).name == 'exp.cfg' or Path(config).match('exp_*.cfg')
                      or (Path(config)/'exp.cfg').is_file()):
@@ -581,20 +578,20 @@ def run_autoelo(work_dir=None, config=None, dry_run=False, *, plan=None, stoppin
         return dict(settings=settings, rules=rules, arms=plan['arms'], work_dir=str(root))
     entries,edges,finals = selection(plan,settings)
     if dry_run:
-        return dict(settings=settings,rules=rules,selection=(entries,edges,finals),partial_history=partial)
+        return dict(settings=settings,rules=rules,selection=(entries,edges,finals))
     return rate_policies(folder, entries, edges, finals, settings, rules, protocol,
-                         partial=partial, stopping=stopping, plot=plot_autoelo)
+                         stopping=stopping, plot=plot_autoelo)
 
 
 def rate_policies(folder, entries, edges, finals, settings, rules, protocol, *,
-                  partial=False, stopping=None, plot=None):
+                  stopping=None, plot=None):
     with lease(folder):
         measured = _matches(folder,entries,edges,finals,settings,rules,stopping)
         if measured is None:
             return dict(interrupted=True)
         records,matrices,stats = measured
         result = fit(entries,records,finals,settings)
-        result.update(deck_matrix=matrices,partial_history=partial,performance=stats,rules=rules,
+        result.update(deck_matrix=matrices,performance=stats,rules=rules,
                       **_summaries(records, rules['pool'] == 'core80'), **protocol)
         if settings.get('holdout_evaluation'):
             result['holdout_evaluation'] = True
@@ -608,7 +605,7 @@ def rate_policies(folder, entries, edges, finals, settings, rules, protocol, *,
 def _report(folder,result):
     cfg = result['settings']
     perf = result['performance']
-    lines = ['# AutoElo','',f"partial_history={result['partial_history']} · D{result['command_delay_ticks']} · "
+    lines = ['# AutoElo','',f"D{result['command_delay_ticks']} · "
              f"{result['rules']['pool']} · {cfg['precision']} · {cfg['temperature']} · seed {cfg['seed']}",
              '',f"{len(result['matches'])} comparisons · {cfg['pairs']} openings each · {cfg['bootstrap']} paired bootstrap draws",
              '',f"{perf['simulated_games']} new games in {perf['seconds']:.2f} s · "
