@@ -2,9 +2,11 @@
 import subprocess
 
 from sim.crsim_vecenv_v2 import (
-    CrSimV2BattleHandle as Battle, CrSimV2TablesHandle, CrSimVecEnvV2, DEFAULT_LIB_V2_PATH,
+    CrSimV2BattleHandle as Battle, CrSimV2TablesHandle, DEFAULT_LIB_V2_PATH,
 )
-from .schema import ROOT, CONTRACT
+from .schema import ROOT, CONTRACT, OPENING_TICKS
+from .reaction import Reaction
+from .native import CrSimVecEnvV2
 
 
 def library(web=False):
@@ -31,15 +33,23 @@ class Engine(CrSimV2TablesHandle):
             raise ValueError('Observer drift')
 
 
-def vector(n, *, workers=4, seed=8100, command_delay_ticks: int = 20):
+class OpeningReaction(Reaction):
+    """Keep the real tick in the saved frame and clear only freshly reset seats."""
+
+    def push(self, packed):
+        initial = self.previous is None
+        frame = super().push(packed, None)
+        if not initial:
+            reset = packed[:, 177] == OPENING_TICKS
+            if reset.any():
+                # Delegate blanking (including the strict marker) to the frozen protocol.
+                frame.packed[reset] = Reaction().push(packed[reset], None).packed
+        return frame
+
+
+def vector(n, *, workers=4, seed=8100, command_delay_ticks: int = 20,
+           include_privileged=False, opening_ticks=OPENING_TICKS):
     return CrSimVecEnvV2(n, num_threads=workers, decision_ticks=5, seed=seed,
                          command_delay_ticks=command_delay_ticks,
-                         include_privileged=False, ghost_horizon=60, ghost_idle_mode=1,
+                         include_privileged=include_privileged, opening_ticks=opening_ticks,
                          auto_reset=False, lib_path=library())
-
-
-def public(battle: Battle, seat, horizon=60):
-    w, o, fault = battle.extract_obs_v4_public(seat, horizon, 1)
-    if fault:
-        raise RuntimeError(f'Observer fault {fault} at tick {w[177]} seat {seat}')
-    return w, o
