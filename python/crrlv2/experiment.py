@@ -1,5 +1,4 @@
 """Restartable local GPU experiment coordinator. Budgets apply independently to each arm."""
-from dataclasses import asdict
 import json
 import math
 import os
@@ -20,7 +19,7 @@ from .profiles import load_profile, output_dir, read_sections
 from .provenance import effective_config, fingerprints, lease, reconcile, validate_identity
 from .training import checkpoint as cp
 from .training.learner import host_params, load_params
-from .publication import ResearchPolicy, observation_from_manifest, policy, public_digest, publish
+from .publication import observation_from_manifest, policy, public_digest, publish
 from .training.trainer import graceful_stop
 
 SCHEMA = dict(experiment=dict(updates=int, max_hours=float, shared_init=bool, gpus=str),
@@ -79,7 +78,7 @@ def _initialize(path, group):
         if receipt.exists():
             raise ValueError('Missing committed initialization')
         a, c = np.random.SeedSequence(group['seed']).spawn(2)
-        state = dict(actor=host_params(build(group['profile'],seed=a)),
+        state = dict(actor=host_params(build(group['profile'], seed=a, enabled_aux=())),
                      critic=host_params(DualLaneCritic(seed=c)))
         cp.save(path, state, update=0, config=group, hashes=hashes, summary={})
     _, info = cp.load(path, config=group, hashes=hashes, verify_only=True)
@@ -98,9 +97,7 @@ def _published(path, update, profile, expected, observation):
             return False
         if observation_from_manifest(meta) != observation:
             return False
-        # The deployment loader verifies actor_sha256 against the unexpanded tensors.
-        actual = (public_digest(host_params(loaded.model)) if isinstance(loaded, ResearchPolicy)
-                  else meta['actor_sha256'])
+        actual = public_digest(host_params(loaded.model))
         return actual == expected
     except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError, BadZipFile):
         return False
@@ -108,20 +105,22 @@ def _published(path, update, profile, expected, observation):
 
 def _ensure_policies(folder, cfg, initial, doc, update, current):
     profile = profile_name(cfg.profile)
+    seed = np.random.SeedSequence(cfg.seed).spawn(2)[0]
+    actor = build(profile, seed=seed, wait_bias_init=cfg.wait_bias_init,
+                  observation=cfg.observation, enabled_aux=cfg.enabled_aux)
     if initial:
         state, info = cp.load(folder.parent.parent/'initialization'/profile, mapped=True,
                               config=dict(profile=profile, seed=cfg.seed), hashes=fingerprints())
         if info['key'] != initial['key'] or info['data'] != initial['sha256']:
             raise ValueError('Shared initialization digest mismatch')
-        start = state['actor']
+        start = {**host_params(actor), **state['actor']}
         start = {**start, '4_heads/wait_bias': np.full_like(start['4_heads/wait_bias'], cfg.wait_bias_init)}
     elif update == 0:
         start = current
     elif doc['origin']['weights']:
         raise ValueError('Missing original arm weights for u0')
     else:
-        seed = np.random.SeedSequence(cfg.seed).spawn(2)[0]
-        start = host_params(build(profile, seed=seed, wait_bias_init=cfg.wait_bias_init))
+        start = host_params(actor)
 
     if update == 0 and initial and public_digest(start) != public_digest(current):
         raise ValueError('Initial arm checkpoint differs from shared initialization')
@@ -130,12 +129,6 @@ def _ensure_policies(folder, cfg, initial, doc, update, current):
         expected = public_digest(params)
         if _published(path, u, profile, expected, cfg.observation):
             continue
-        actor = build(profile, **asdict(cfg.observation))
-        if hasattr(actor,'think_loops_eval'):
-            actor.think_loops_eval = cfg.think_loops_eval
-        if cfg.aux_mode != 'legacy' and any(k.startswith(('aux_wm/','aux_belief_v2/')) for k in params):
-            from .models.world_model import install
-            install(actor,cfg.aux_mode,cfg.seed)
         load_params(actor, params)
         publish(path.parent, actor, u)
         if not _published(path, u, profile, expected, cfg.observation):
