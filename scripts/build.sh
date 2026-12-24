@@ -27,7 +27,8 @@ key=$({
     sha256sum scripts/build.sh sim/abi.txt sim/web_snapshot.cpp sim/src/* sim/include/crsim/*
 } | sha256sum)
 check() {
-    diff -u <({ cat sim/abi.txt; if [[ $1 == *web/* ]]; then echo crsim_web_snapshot; fi; }) \
+    diff -u <({ cat sim/abi.txt; if [[ $1 == *web/* ]]; then echo crsim_web_snapshot; fi
+ }) \
             <(nm -D --defined-only "$1" | awk '{print $NF}' | sort)
 }
 main=sim/build/libcrsim_v2.so
