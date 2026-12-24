@@ -1,0 +1,63 @@
+"""Only policy boundary shared by rollout, training, evaluation and play."""
+from dataclasses import dataclass
+
+import torch
+from .models.primitives import smooth_tanh
+
+ACTION_CAP, TILE_CAP = 8., 10.
+
+
+@dataclass
+class Policy:
+    act: torch.Tensor
+    tile: torch.Tensor
+    act_raw: torch.Tensor
+    zloss_act: torch.Tensor | None
+    zloss_tile: torch.Tensor | None
+    value_logits: torch.Tensor | None
+    opp_deck_logits: torch.Tensor | None
+    opp_cycle_logits: torch.Tensor | None
+    opp_elixir_logits: torch.Tensor | None
+
+
+def legal_masks(u):
+    shifts = torch.arange(32, dtype=torch.int32, device=u.device)
+    flags = ((u[..., 176, None] >> shifts[:16]) & 1).bool()
+    cells = ((u[..., 104:176, None] >> shifts) & 1).bool().unflatten(-2, (4, 18)).flatten(-2)
+    i = torch.arange(576, device=u.device)
+    playable = flags[..., :4] & ((u[..., 1:5] & 65536) != 0)
+    tile = cells & playable[..., None] & (~flags[..., 8:12, None] | ((i >= 18) & (i % 18 != 0)))
+    return torch.cat((tile.any(-1), flags[..., 4:6]), -1), tile
+
+
+def centered_soft_cap(logits, legal, cap, *, zloss_thresh=6., penalty=True, even=None):
+    def reduce(x):
+        if even is None:
+            return x.sum(-1)
+        # Both footprint types must have the same reduction order after reflection.
+        grid = x.unflatten(-1, (32, 18))
+        rev = grid.flip(-1)
+        mirror = torch.where(even[...,None,None], rev.roll(1,-1), rev)
+        return .5 * (grid + mirror).sum((-1,-2))
+
+    n = legal.sum(-1).clamp_min(1)
+    x = logits.masked_fill(~legal, 0.)
+    centered = (x - (reduce(x)/n)[..., None]).masked_fill(~legal, 0.)
+    capped = (cap*smooth_tanh(centered/cap)).masked_fill(~legal, -1e9)
+    loss = None
+    if penalty:
+        z = 20 * torch.relu(centered.abs()-zloss_thresh).square()
+        loss = reduce(z)/n
+    return capped, loss
+
+
+def distribution(raw, packed, *, penalty=True):
+    opt, tiles = legal_masks(packed)
+    valid = torch.cat((torch.ones_like(opt[..., :1]), opt), -1)
+    act, za = centered_soft_cap(raw.action_logits, valid, ACTION_CAP,
+                                zloss_thresh=6., penalty=penalty)
+    even = ((packed[...,176,None] >> torch.arange(8,12,device=packed.device)) & 1).bool()
+    tile, zt = centered_soft_cap(raw.tile_logits, tiles, TILE_CAP, even=even,
+                                 zloss_thresh=6.5, penalty=penalty)
+    return Policy(act, tile, raw.action_logits, za, zt, raw.value_logits, raw.opp_deck_logits,
+                  raw.opp_cycle_logits, raw.opp_elixir_logits)
