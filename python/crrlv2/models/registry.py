@@ -1,37 +1,28 @@
-"""One policy interface for training, frozen opponents, publication and evaluation."""
-from dataclasses import asdict
+"""Construction, public layout and the single-step rollout adapter."""
 from hashlib import sha256
 import json
+import torch
 
 from ..env.schema import Observation
-from ._parameters import AUX_KEYS, ApexConfig, _actor_parameters
-from .apex import ApexActor, PolicyOutput
-from .primitives import expand
-from .recurrent_state import GRU_WIDTHS, LOOP_DEPTHS, PROFILES, record_action, state_schema as _schema, zero_state
+from ._parameters import AUX_KEYS
+from .recurrent_state import (PROFILES, ECHO_WIDTH as ACTION_HISTORY_WIDTH, gather_rows, reset_rows,
+                              record_action, state_schema as _schema, zero_state)
+from .recurrent_actor import RecurrentActor, research_shapes
 
-A1 = Observation(20,False,False,False,5,True)
+A1 = Observation()
 
 
 def profile_name(profile):
-    if hasattr(profile, 'cfg'):
-        profile = profile.cfg.name
-    return profile if profile in PROFILES else ApexConfig(profile).name
-
-
-def recurrent(model):
-    return getattr(model, 'stateful', False)
+    name = profile.cfg.name if hasattr(profile, 'cfg') else profile
+    if name not in PROFILES:
+        raise ValueError(f'Unknown policy {name}')
+    return name
 
 
 def build(profile, *, observation=None, **kwargs):
-    name = profile_name(profile)
-    if observation is not None:
-        kwargs = asdict(observation) | kwargs
-    if name in PROFILES:
-        from .recurrent_actor import RecurrentActor
-        return RecurrentActor(name, **(asdict(A1) | kwargs))
-    if kwargs.pop('aux_mode','legacy') != 'legacy':
-        raise ValueError('Wave 3 heads require an A1 recurrent policy')
-    return ApexActor(name, **kwargs)
+    if observation is not None and observation != A1:
+        raise ValueError("Expected Strict Human-S0 + D20 + 5")
+    return RecurrentActor(profile_name(profile), **kwargs)
 
 
 def state_schema(model):
@@ -40,71 +31,58 @@ def state_schema(model):
 
 def initial_state(model, rows, device=None):
     if isinstance(model, str):
-        return zero_state(profile_name(model),rows,device or 'cpu')
-    if not recurrent(model):
-        return None
-    return zero_state(model.cfg.name, rows, device or next(model.parameters()).device)
+        return zero_state(profile_name(model), rows, device or 'cpu')
+    return model.initial_state(rows, device or next(model.parameters()).device)
 
 
-def step(model, packed, oracle, state=None, *, reset_before=None, **kwargs):
-    if not recurrent(model):
-        return model(packed, oracle, **kwargs), None
-    return model.step(packed, oracle, state, reset_before=reset_before, **kwargs)
+def previous_actions(state):
+    return state['echo']
 
 
-def reshape_output(out, *shape):
-    return PolicyOutput(**{key:(value.reshape(*shape,*value.shape[1:]) if value is not None else None)
-                           for key,value in vars(out).items() if key != 'features'})
+def step(model, packed, state=None, *, enabled_aux=(), reset_before=None):
+    from ..policy import distribution
+    if state is None:
+        state = initial_state(model,len(packed),packed.device)
+    if reset_before is None:
+        reset_before = packed.new_zeros(len(packed),dtype=torch.bool)
+    raw, next_state = model(packed[:,None],state,previous_actions(state)[:,None],reset_before[:,None],enabled_aux)
+    raw = raw.flatten_time()
+    return distribution(raw,packed,penalty=False),next_state
 
 
-def forward_sequence(model, packed, oracle, state=None, *, actions=None, reset_before=None,
-                     prev_actions=None, **kwargs):
-    """[B,K,...] -> output with the same leading axes, final physical state."""
-    if recurrent(model):
-        return model.forward_sequence(packed, oracle, state, actions=actions, reset_before=reset_before,
-                                      prev_actions=prev_actions, **kwargs)
-    out = model(packed.flatten(0,1), oracle.flatten(0,1), **kwargs)
-    return reshape_output(out, *packed.shape[:2]), None
+def parameter_map(model):
+    """Checkpoint names in the optimizer's iteration order, independent of the state layout."""
+    return {k.removeprefix("p."): v for k,v in model.named_parameters()}
 
 
-def _shapes(model):
-    name = profile_name(model)
-    if name in PROFILES:
-        from .recurrent_actor import research_shapes
-        return research_shapes(name)
-    return _actor_parameters(ApexConfig(name), None)
+@torch.no_grad()
+def load_parameters(model, arrays):
+    params = parameter_map(model)
+    if params.keys() != arrays.keys():
+        raise ValueError('Parameter names changed')
+    for key, p in params.items():
+        value = torch.tensor(arrays[key])
+        if value.shape != p.shape or value.dtype != p.dtype:
+            raise ValueError(f'Parameter layout changed for {key}')
+        p.copy_(value)
 
 
 def training_parameter_keys(model):
-    keys = frozenset(_shapes(model))
-    if getattr(model,'aux_mode','legacy') != 'legacy':
-        from .world_model import shapes
-        keys = keys.union(shapes(model.cfg,model.aux_mode))
-    return keys
+    return frozenset(model.p) if hasattr(model,'p') else public_parameter_keys(model)
 
 
 def public_parameter_keys(model):
-    return frozenset(_shapes(model))-AUX_KEYS
+    return frozenset(research_shapes(profile_name(model)))
 
 
 def layout_digest(model):
     name = profile_name(model)
-    spec = dict(profile=name, public={k:v for k,v in _shapes(name).items() if k not in AUX_KEYS},
-                dtype='float32', state=state_schema(name), semantics='intent-v1-grid-v1-gru-v1')
-    from . import anci, associative_memory, rs_loop
-    if name in GRU_WIDTHS:
-        spec['semantics'] = 'intent-v1-grid-v1-invariant-gru-enemy-deploy-sqrt-v1'
-    if name == rs_loop.PROFILE:
-        spec['planner_loop'] = rs_loop.layout()
-    if name in associative_memory.PROFILES:
-        spec['associative_memory'] = associative_memory.layout()
-    if name in anci.PROFILES:
-        spec['anci'] = anci.layout(name)
-    return sha256(json.dumps(spec, sort_keys=True, separators=(',',':')).encode()).hexdigest()
+    spec = dict(profile=name, public=research_shapes(name), dtype='float32',
+                state=state_schema(name), semantics='strict-d20-r5-open80-joint-v2')
+    return sha256(json.dumps(spec,sort_keys=True,separators=(',',':')).encode()).hexdigest()
 
 
 def expand_frozen_weights(model):
     if model.training or any(w.requires_grad for w in model.parameters()):
-        raise ValueError('Expected a frozen policy snapshot')
-    fn = model.expand_weight if recurrent(model) else expand
-    return {k:fn(k,w) for k,w in model.p.items()}
+        raise ValueError('Expected frozen policy')
+    return {k:model.expand_weight(k,w) for k,w in model.p.items() if k not in AUX_KEYS}
