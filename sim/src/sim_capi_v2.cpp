@@ -3405,6 +3405,13 @@ struct CrSimV2Battle {
     bool has_decks = false;
 };
 
+// Opt-in private extension of the existing sized creation request. Neither the
+// public base nor version 1 changes. Old libraries reject version 2.
+struct VecOpeningConfig {
+    CrSimV2VecEnvConfigExt ext;
+    int32_t opening_ticks;
+};
+
 struct CrSimV2VecEnv {
     enum class JobKind : int32_t {
         NONE = 0,
@@ -3424,6 +3431,8 @@ struct CrSimV2VecEnv {
     int32_t num_envs = 0;
     int32_t num_threads = 1;
     int32_t decision_ticks = 5;
+    int32_t opening_ticks = 0;
+    std::atomic<bool> opening_failed{false};
     uint64_t base_seed = 0;
     bool legacy_teacher = false;
 
@@ -3479,6 +3488,23 @@ struct CrSimV2VecEnv {
             used[cid] = 1u;
             out.card_ids[k++] = cid;
         }
+    }
+
+    // The forced opening and live steps advance identical physical and causal
+    // clocks. No observation, action or decision counter is synthesized on reset.
+    bool advance_tick(BattleEngine& eng, EnvInstanceV2& env) {
+        BattleState& st = env.state;
+        const int32_t prev_fbar = st.match.timeline.full_bar_ms;
+        const bool active_regen = !st.match.ended && st.match.tiebreak_ms == 0;
+        PublicEventsV4 events(*tables, env.causal, env.history, st, eng);
+        if (!safe_engine_step(eng, st, "vecenv_step", &events)) return false;
+        events.finish(st);
+        if (legacy_teacher) {
+            for (int s = 0; s < 2; ++s) {
+                env.legacy[s].update_after_tick(*tables, eng, st, s, prev_fbar, active_regen);
+            }
+        }
+        return true;
     }
 
     void reset_single_env(WorkerWorkspaceV2& ws, int32_t ei, bool reseed, EnvInstanceV2* trial = nullptr) {
@@ -3565,6 +3591,14 @@ struct CrSimV2VecEnv {
         for (int s = 0; s < 2; ++s) {
             env.causal[s].init(start_elx, env.state.match.max_mana);
             if (legacy_teacher) env.legacy[s].reset(start_elx);
+        }
+        for (int32_t tick = 0; tick < opening_ticks; ++tick) {
+            if (env.state.tick >= env.state.match.start_cooldown_ticks || !advance_tick(eng, env)
+                || env.state.tick != tick + 1 || env.state.match.ended) {
+                if (trial) throw std::runtime_error("Invalid forced opening");
+                opening_failed.store(true, std::memory_order_relaxed);
+                return;
+            }
         }
     }
 
@@ -3713,20 +3747,11 @@ struct CrSimV2VecEnv {
                 battle_done = true;
                 break;
             }
-            const int32_t prev_fbar = st.match.timeline.full_bar_ms;
-            const bool active_regen = (!st.match.ended && st.match.tiebreak_ms == 0);
-            PublicEventsV4 events(*tables, env.causal, env.history, st, eng);
-            if (!safe_engine_step(eng, st, "vecenv_step", &events)) {
+            if (!advance_tick(eng, env)) {
                 battle_done = true;
                 step_exc = true;
                 env.accepted[0] = env.accepted[1] = 0;
                 break;
-            }
-            events.finish(st);
-            for (int s = 0; s < 2; ++s) {
-                if (legacy_teacher) {
-                    env.legacy[s].update_after_tick(*tables, eng, st, s, prev_fbar, active_regen);
-                }
             }
             if (eng.is_over(st) || st.match.ended) {
                 battle_done = true;
@@ -3959,7 +3984,17 @@ struct CrSimV2VecEnv {
         }
     }
 
-    void dispatch_and_wait() {
+    int dispatch_and_wait() {
+        opening_failed.store(false, std::memory_order_relaxed);
+        dispatch_workers();
+        if (opening_failed.load(std::memory_order_relaxed)) {
+            set_last_error("Invalid forced opening");
+            return -4;
+        }
+        return 0;
+    }
+
+    void dispatch_workers() {
         if (num_threads <= 1) {
             WorkerWorkspaceV2& ws = workspaces[0];
             for (int32_t ei = 0; ei < num_envs; ++ei) {
@@ -4094,8 +4129,7 @@ CRSIM_V2_API int32_t crsim_v2_vecenv_legacy_teacher_obs(
     vec->job_blue_obs = blue;
     vec->job_red_obs = red;
     vec->job_meta = nullptr;
-    vec->dispatch_and_wait();
-    return 0;
+    return vec->dispatch_and_wait();
 }
 
 CRSIM_V2_API int32_t crsim_v2_vecenv_last_accepted(CrSimV2VecEnv* vec, uint8_t* both) {
@@ -4807,16 +4841,24 @@ CRSIM_V2_API CrSimV2VecEnv* crsim_v2_vecenv_create(
         set_last_error("crsim_v2_vecenv_create: tables or cfg is null");
         return nullptr;
     }
-    int32_t decision = cfg->decision_ticks, delay = COMMAND_DELAY_TICKS;
+    int32_t decision = cfg->decision_ticks, delay = COMMAND_DELAY_TICKS, opening = 0;
     if (decision == CRSIM_VEC_CONFIG_EXT_MAGIC) {
         const auto* ext = reinterpret_cast<const CrSimV2VecEnvConfigExt*>(cfg);
-        if (ext->struct_size != sizeof(*ext) || ext->version != 1 ||
-            (ext->command_delay_ticks != 20 && ext->command_delay_ticks != 25)) {
+        const bool v1 = ext->version == 1 && ext->struct_size == sizeof(*ext);
+        const bool v2 = ext->version == 2 && ext->struct_size == sizeof(VecOpeningConfig);
+        if ((!v1 && !v2) || (ext->command_delay_ticks != 20 && ext->command_delay_ticks != 25)) {
             set_last_error("crsim_v2_vecenv_create: unsupported extended config");
             return nullptr;
         }
         decision = ext->decision_ticks;
         delay = ext->command_delay_ticks;
+        if (v2) {
+            opening = reinterpret_cast<const VecOpeningConfig*>(cfg)->opening_ticks;
+            if (opening != 80 || decision != 5 || delay != 20) {
+                set_last_error("crsim_v2_vecenv_create: unsupported opening");
+                return nullptr;
+            }
+        }
     }
     if (cfg->num_envs <= 0 || decision <= 0) {
         set_last_error("crsim_v2_vecenv_create: num_envs and decision_ticks must be > 0");
@@ -4834,6 +4876,7 @@ CRSIM_V2_API CrSimV2VecEnv* crsim_v2_vecenv_create(
         vec->num_threads = std::min(cfg->num_threads, cfg->num_envs);
         vec->decision_ticks = vec->cfg.decision_ticks = decision;
         vec->command_delay_ticks = delay;
+        vec->opening_ticks = opening;
         vec->base_seed = cfg->seed;
         vec->envs.resize(static_cast<size_t>(cfg->num_envs));
         vec->clone_seen.resize(vec->envs.size());
@@ -4886,7 +4929,7 @@ CRSIM_V2_API int32_t crsim_v2_vecenv_clone_rows(
         return -2;
     }
     if (src->tables != dst->tables || src->decision_ticks != dst->decision_ticks ||
-        src->command_delay_ticks != dst->command_delay_ticks ||
+        src->command_delay_ticks != dst->command_delay_ticks || src->opening_ticks != dst->opening_ticks ||
         src->legacy_teacher != dst->legacy_teacher ||
         src->ghost_horizon != dst->ghost_horizon || src->idle_mode != dst->idle_mode ||
         src->cfg.enable_phys_ghost != dst->cfg.enable_phys_ghost ||
@@ -5042,8 +5085,7 @@ CRSIM_V2_API int32_t crsim_v2_vecenv_reset_all(
     vec->job_blue_obs = blue_obs;
     vec->job_red_obs = red_obs;
     vec->job_meta = meta;
-    vec->dispatch_and_wait();
-    return 0;
+    return vec->dispatch_and_wait();
 }
 
 CRSIM_V2_API int32_t crsim_v2_vecenv_reset_masked(
@@ -5060,8 +5102,7 @@ CRSIM_V2_API int32_t crsim_v2_vecenv_reset_masked(
     vec->job_blue_obs = blue_obs;
     vec->job_red_obs = red_obs;
     vec->job_meta = meta;
-    vec->dispatch_and_wait();
-    return 0;
+    return vec->dispatch_and_wait();
 }
 
 CRSIM_V2_API int32_t crsim_v2_vecenv_step_batch(
@@ -5083,8 +5124,7 @@ CRSIM_V2_API int32_t crsim_v2_vecenv_step_batch(
     vec->job_blue_obs = blue_obs;
     vec->job_red_obs = red_obs;
     vec->job_meta = meta;
-    vec->dispatch_and_wait();
-    return 0;
+    return vec->dispatch_and_wait();
 }
 
 CRSIM_V2_API uint64_t crsim_v2_vecenv_get_env_state_hash(

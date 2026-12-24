@@ -191,9 +191,10 @@ int dispatch_v4(CrSimV2VecEnv* vec, const CrSimV4Out* out, bool step, bool h2_on
         }
         vec->job_meta = meta;
         vec->job_v4 = out;
-        vec->dispatch_and_wait();
+        const int dispatch_rc = vec->dispatch_and_wait();
         vec->job_v4 = nullptr;
         vec->job_meta = nullptr;
+        if (dispatch_rc) return dispatch_rc;
         const int cap = out->oracle_mode == 3 ? compact_v4(*out) : 0;
         if (out->out_stats) {
             auto* stats = out->out_stats;

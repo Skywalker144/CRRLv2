@@ -141,6 +141,10 @@ class CrSimV2VecEnvConfigExt(Structure):
                 ("decision_ticks", c_int32), ("command_delay_ticks", c_int32)]
 
 
+class _VecOpeningConfig(Structure):
+    _fields_ = [("ext", CrSimV2VecEnvConfigExt), ("opening_ticks", c_int32)]
+
+
 class CrSimV2PhysGhostSummary(Structure):
     _fields_ = [
         ("num_entities", c_int32),
@@ -1213,6 +1217,7 @@ class CrSimVecEnvV2:
         *,
         decision_ticks: int = 5,
         command_delay_ticks: int = 20,
+        opening_ticks: int = 0,
         decision_hz: int | None = None,
         num_threads: int = 4,
         seed: int = 0,
@@ -1237,6 +1242,9 @@ class CrSimVecEnvV2:
         if type(command_delay_ticks) is not int or command_delay_ticks not in (20, 25):
             raise ValueError("command_delay_ticks must be 20 or 25")
         self.command_delay_ticks = command_delay_ticks
+        if type(opening_ticks) is not int or opening_ticks not in (0, 80):
+            raise ValueError("opening_ticks must be 0 or 80")
+        self.opening_ticks = opening_ticks
         if decision_hz is not None:
             hz = int(decision_hz)
             if hz not in (1, 2, 4, 5, 10, 20):
@@ -1278,7 +1286,12 @@ class CrSimVecEnvV2:
             enable_god_ghost=1 if (enable_god_ghost and self.include_privileged) else 0,
             enable_shared_ghost=1 if enable_shared_ghost else 0,
         )
-        if command_delay_ticks != 20:
+        if opening_ticks:
+            self._c_cfg.decision_ticks = -0x43525632
+            ext = CrSimV2VecEnvConfigExt(self._c_cfg, ctypes.sizeof(_VecOpeningConfig),
+                                       2, self.ticks_per_step, command_delay_ticks)
+            self._c_cfg = _VecOpeningConfig(ext, opening_ticks).ext.base
+        elif command_delay_ticks != 20:
             self._c_cfg.decision_ticks = -0x43525632
             ext = CrSimV2VecEnvConfigExt(self._c_cfg, ctypes.sizeof(CrSimV2VecEnvConfigExt),
                                        1, self.ticks_per_step, command_delay_ticks)
