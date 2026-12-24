@@ -63,7 +63,7 @@ def _residuals(x, p, mode):
 
 def differences(grid, valid, reset, state, ties=None):
     """Linear scan of only the 24-channel field. Blank delay frames do not seed motion."""
-    prev, fast, slow, ready = state.g_prev, state.g_ema_fast, state.g_ema_slow, state.g_init
+    prev, fast, slow, ready = state['g_prev'], state['g_ema_fast'], state['g_ema_slow'], state['g_init']
     history = []
     for t, current in enumerate(grid.unbind(1)):
         if ties is not None:
