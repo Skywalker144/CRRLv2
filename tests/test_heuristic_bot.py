@@ -4,17 +4,17 @@ import pytest
 
 from crrlv2 import heuristic_bot as bot
 from crrlv2.env.decks import fixed, load_decks, MODERN, STANDARD, sample_pair
-from crrlv2.env.engine import vector
-from crrlv2.env.reaction import Reaction, legal_intents
+from crrlv2.env.engine import OpeningReaction, vector
+from crrlv2.env.schema import OPENING_TICKS
+from crrlv2.env.reaction import legal_intents
 
-PUBLIC = dict(strict_human_obs=True, oracle_mode=0)
 
 
 def _wait(env, steps=60):
     zero = np.zeros(env.num_envs, np.int32)
-    batch = env.pack_v4(**PUBLIC)
+    batch = env.pack_v4()
     for _ in range(steps):
-        env.step_v4(zero, zero, zero, zero, out=batch, **PUBLIC)
+        env.step_v4(zero, zero, zero, zero, out=batch)
     return batch.packed.copy()
 
 
@@ -48,7 +48,7 @@ def test_all_training_cards_and_masks():
             if not missing:
                 break
             cycle = bot.act(w)
-            assert not env.step_v4(*cycle[:len(specs)].T, *cycle[len(specs):].T, **PUBLIC).fault.any()
+            assert not env.step_v4(*cycle[:len(specs)].T, *cycle[len(specs):].T).fault.any()
         assert not missing
 
 
@@ -62,8 +62,8 @@ def test_stream_independent_of_row_order_batch_and_forbidden_words(pool):
             decks = (next(modern), next(modern)) if pool == 'modern' else sample_pair(pool, rng)
             env.set_env_decks(i, *decks)
         env.reset()
-        batch = env.pack_v4(**PUBLIC)
-        delay = Reaction()
+        batch = env.pack_v4()
+        delay = OpeningReaction()
         rows = np.arange(2*n)
         direct, permuted = bot.DelayedLane(2*n), bot.DelayedLane(2*n)
         single = bot.DelayedLane(1)
@@ -71,13 +71,13 @@ def test_stream_independent_of_row_order_batch_and_forbidden_words(pool):
         ids = rng.permutation(rows)
         plays = 0
         for t in range(150):
-            w = delay.push(batch.packed, None).packed
+            w = delay.push(batch.packed).packed
             original = w.copy()
             moves = direct.step(w, rows)
             assert np.array_equal(w, original)
             _legal(w, moves)
             bad = w.copy()
-            # Opponent ledger, privileged tokens, ghost points and targeting words.
+            # Perturb excluded token slots, nonpublic features and targeting words.
             for start, end in ((24, 40), (88, 104)):
                 bad[:, start:end] = 0xffffffff
                 bad[:, 384+32*start:384+32*end] = 0xffffffff
@@ -87,13 +87,13 @@ def test_stream_independent_of_row_order_batch_and_forbidden_words(pool):
             order = rows[::-1] if t % 2 else rng.permutation(rows)
             assert np.array_equal(permuted.step(bad[order], ids[order]), moves[order])
             assert np.array_equal(single.step(w[:1], np.array([0])), moves[:1])
-            if t <= 1:
+            if t <= 2:
                 assert not moves.any()
             if t:
                 assert not ((moves[:, 0] > 0) & (previous > 0)).any()
             previous = moves[:, 0]
             plays += np.count_nonzero(previous)
-            env.step_v4(*moves[:n].T, *moves[n:].T, out=batch, **PUBLIC)
+            env.step_v4(*moves[:n].T, *moves[n:].T, out=batch)
             assert not batch.fault.any()
         assert plays > 2*n
 
@@ -103,7 +103,8 @@ def test_explicit_reset_and_strict_marker():
         for i in range(2):
             env.set_env_decks(i, fixed('xbow'), fixed('log-bait'))
         env.reset()
-        normal = env.pack_v4(oracle_mode=0)
+        normal = env.pack_v4()
+        normal.packed[:,178] &= np.uint32(0xffffffff ^ (1<<20))
         with pytest.raises(ValueError, match='Strict'):
             bot.act(normal.packed)
         w = _wait(env, 80)
@@ -189,12 +190,12 @@ def test_live_barrel_intercept_and_tower_finish():
             env.set_env_decks(i, fixed('log-bait'), fixed('hog-cycle'))
             env.set_env_next_seed(i, 6206)
         env.reset()
-        batch = env.pack_v4(**PUBLIC)
-        delay = Reaction()
+        batch = env.pack_v4()
+        delay = OpeningReaction()
         lane = bot.DelayedLane(1)
         intercepted = []
-        for t in range(75):
-            w = delay.push(batch.packed, None).packed
+        for t in range(OPENING_TICKS//5, 75):
+            w = delay.push(batch.packed).packed
             actions = np.zeros((4, 2), np.int32)
             if t == 19:
                 assert (w[0, 2] & 65535) == 100  # Goblin Barrel
@@ -212,7 +213,7 @@ def test_live_barrel_intercept_and_tower_finish():
                 if actions[2, 0]:
                     intercepted.append((t, int(w[2, actions[2, 0]] & 65535)))
             _legal(w, actions)
-            env.step_v4(*actions[:2].T, *actions[2:].T, out=batch, **PUBLIC)
+            env.step_v4(*actions[:2].T, *actions[2:].T, out=batch)
             assert not batch.fault.any()
         assert intercepted == [(30, 105)]  # The Log
         assert batch.packed[2, 180] == 3052 > batch.packed[3, 180]
@@ -220,7 +221,6 @@ def test_live_barrel_intercept_and_tower_finish():
 
 def test_bank_reuse_and_opposite_game_order():
     from crrlv2.evaluation import _advance, _bank
-    from crrlv2.models.registry import A1
 
     rng = np.random.default_rng(4523)
     games = [dict(actors=(0, 1), decks=sample_pair('classic6', rng), seed=4811+i)
@@ -232,13 +232,16 @@ def test_bank_reuse_and_opposite_game_order():
         def complete(job, record):
             result[job['seed']] = record
         with vector(n, workers=2) as env:
-            bank = _bank(env, jobs, 0, complete, A1)
+            bank = _bank(env, jobs, complete)
             agent = bot.DelayedLane(2*n)
             state = next(bank)
             while state is not None:
                 frame, owners, keys, _ = state
                 live = np.flatnonzero(owners >= 0)
-                agent.reset(live[keys[live, 2] == 0])
+                fresh = live[keys[live, 2] == 0]
+                assert not frame.packed[fresh, :178].any()
+                assert (frame.packed[live[keys[live, 2] == 1], 177] == OPENING_TICKS).all()
+                agent.reset(fresh)
                 moves = np.zeros((2*n, 2), np.int32)
                 moves[live] = agent.step(frame.packed[live], live)
                 for row in np.flatnonzero(owners[:n] >= 0):
