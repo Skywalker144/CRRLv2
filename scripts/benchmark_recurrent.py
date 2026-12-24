@@ -25,8 +25,8 @@ def measure(entries, jobs, settings, enabled):
     games, trace = {}, []
     original = ev.InferencePool.act
 
-    def record(self, frame, owners, keys, memory):
-        wire = original(self,frame,owners,keys,memory)
+    def record(self, frame, owners, keys, memory, **kwargs):
+        wire = original(self,frame,owners,keys,memory,**kwargs)
         # Bank owners and counters are reused after act returns. The wire is
         # fresh host memory, so tracing adds no device transfers or fences.
         trace.append((owners.copy(),keys.copy(),wire))
