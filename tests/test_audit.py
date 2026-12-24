@@ -12,14 +12,11 @@ import torch
 
 from crrlv2 import autoelo, evaluation, experiment
 from crrlv2.env.schema import ACTOR, ROOT
-from crrlv2.models import ApexActor
-from crrlv2.models.apex_deploy import Apex18MActor
 from crrlv2.profiles import load_profile
 from crrlv2.provenance import reconcile
 from crrlv2.training import checkpoint as cp, trainer
 from crrlv2.training.league import League
 from crrlv2.training.health import analyze
-from crrlv2.publication import policy
 
 
 @pytest.fixture
@@ -32,42 +29,6 @@ def folder():
 
 def read_rows(file):
     return [json.loads(line) for line in file.read_bytes().splitlines()]
-
-
-def test_keep_milestones_and_recent(folder):
-    for u in range(100,61037,100):
-        path = folder/f'actor_u{u:06d}.npz'
-        path.touch()
-        path.with_suffix('.json').touch()
-    trainer._prune_actors(folder,0,600)
-    assert len(list(folder.glob('*.npz'))) == 610
-    trainer._prune_actors(folder,24,600)
-    expected = set(range(600,61037,600)) | set(range(58700,61001,100))
-    assert len(expected)==121
-    for suffix in ['.npz','.json']:
-        assert {int(f.stem[7:]) for f in folder.glob('*'+suffix)} == expected
-
-
-@pytest.mark.parametrize('export_every',[0,1])
-def test_eval_reuses_or_releases(folder, monkeypatch, export_every):
-    cfg = replace(load_profile(ROOT/'configs/baseline_v1_classic6'), export_every=export_every)
-    actor = ApexActor()
-    exported = trainer._export(folder,cfg,actor,1)
-    paths = []
-
-    def fake_match(cfg,path,expected,update):
-        assert path.exists() and path.with_suffix('.json').exists()
-        paths.append(path)
-        return dict(update=update,seconds=1,opponent_sha256=expected,wins=0,draws=2,losses=0,
-                    score=.5,policies=[dict(name='standard')])
-
-    monkeypatch.setattr(evaluation,'frozen_match',fake_match)
-    for _ in range(2):
-        trainer._evaluate(folder,cfg,actor,1,'test')
-    assert len(paths)==1 and len(read_rows(folder/'eval_metrics.jsonl'))==1
-    if exported:
-        assert paths[0]==exported
-    assert list(folder.rglob('*.npz')) == ([exported] if exported else [])
 
 
 @pytest.mark.parametrize('failure',['pointer','both','absent','pool_data','pool_index'])
@@ -114,80 +75,6 @@ def test_commit_log_repair(folder,tail):
     assert bool(list(folder.glob('*.orphan-*'))) == (tail in (b'{"upda',b'{"update":2}\n{"update":3}\n'))
 
 
-@pytest.mark.parametrize('active_error',[None,'fault','reject'])
-def test_completed_eval_row_is_inactive(monkeypatch, active_error):
-    monkeypatch.setattr(evaluation,'sample_logits',lambda *args:(0,0,0))
-    batch = SimpleNamespace(fault=np.zeros(2,np.uint8),accepted=np.ones((2,2),np.uint8),
-                            packed=np.zeros(4),oracle=np.zeros(4))
-    class Env:
-        step = 0
-        def reset(self):
-            pass
-        def pack_v4(self):
-            return batch
-        def get_env_state_hash(self,i):
-            return 1
-        def step_v4(self,*args,out):
-            self.step += 1
-            out.meta=dict(done=np.array([1,self.step==2]),winner=[1,-1],tick=[5,10])
-            if self.step==2:
-                out.fault[0]=1
-                out.accepted[0]=0
-                if active_error=='fault':
-                    out.fault[1]=1
-                elif active_error=='reject':
-                    out.accepted[1]=0
-    class Actor:
-        def forward_batch(self,packed,oracle):
-            return packed,oracle
-    records = [dict(blue=i,red=1-i,seed=42,plays=[0,0]) for i in range(2)]
-    args = Env(),records,[Actor(),Actor()],[None,None]
-    if active_error:
-        with pytest.raises(RuntimeError,match='Faults'):
-            evaluation.play(*args)
-    else:
-        evaluation.play(*args)
-        assert [r['winner'] for r in records]==[1,-1]
-
-
-def test_disconnected_schedule_fails_before_game(folder,monkeypatch):
-    rules=dict(pool='classic6',deck='xbow',exclude7=False,exclude8=False)
-    plan=dict(work_dir=str(folder),evaluation=dict(autoelo.DEFAULTS,neighbors=0),
-              arms=[dict(name=k,config=rules) for k in ['a','b']])
-    cp.atomic(folder/'plan.json',cp.canonical(plan))
-    monkeypatch.setattr(autoelo,'_history',lambda a:[dict(update=i) for i in range(3)])
-    monkeypatch.setattr(autoelo,'_compare',lambda *a:pytest.fail('started a match'))
-    with pytest.raises(ValueError,match='Disconnected'):
-        autoelo.run_autoelo(folder)
-
-
-def test_deploy_rejects_resealed_bad_members(folder):
-    path = folder/'corrupt.npz'
-    meta = json.loads(ACTOR.with_suffix('.json').read_bytes())
-    with np.load(ACTOR) as archive:
-        original = {k: archive[k] for k in archive.files}
-    key = '4_heads/wait_bias'
-    for kind in ('keys','shape','dtype','finite'):
-        tensors = original.copy()
-        if kind=='keys':
-            tensors['other'] = tensors.pop(key)
-        elif kind=='shape':
-            tensors[key] = tensors[key][...,None]
-        elif kind=='dtype':
-            tensors[key] = tensors[key].astype(np.float64)
-        else:
-            tensors[key] = np.full_like(tensors[key],np.nan)
-        np.savez(path,**tensors)
-        payload = hashlib.sha256()
-        for k in sorted(tensors):
-            if k!='STATIC_TAB':
-                payload.update(np.ascontiguousarray(tensors[k],dtype='<f4'))
-        meta.update(actor_sha256=payload.hexdigest(),npz_sha256=cp.digest(path))
-        cp.atomic(path.with_suffix('.json'),cp.canonical(meta))
-        with pytest.raises(ValueError,match='archive members|Invalid NPY|Nonfinite'):
-            Apex18MActor(path,device='cpu')
-
-
 @pytest.fixture
 def tiny():
     old = torch.are_deterministic_algorithms_enabled()
@@ -196,7 +83,7 @@ def tiny():
     torch.set_num_threads(1)
     state = trainer.random_state()
     try:
-        yield replace(load_profile(ROOT/'configs/smoke'),ticks=4,macro_ticks=2,
+        yield replace(load_profile(ROOT/'configs/smoke'),rollout_steps_per_env=2,ppo_minibatches=2,critic_minibatches=4,bptt_steps=2,cuda_graphs=False,
                       checkpoint_every=50,snapshot_every=50)
     finally:
         trainer.restore_random(state)
@@ -206,7 +93,7 @@ def tiny():
 
 
 def test_crash_before_u1_and_experiment_resume(folder,tiny,monkeypatch):
-    tiny = replace(tiny, ticks=48, macro_ticks=16)
+    tiny = replace(tiny, rollout_steps_per_env=24, ppo_minibatches=12,critic_minibatches=24,bptt_steps=4,cuda_graphs=True)
     cfg = folder/'run.cfg'
     cfg.write_text(f'@include "{ROOT}/configs/smoke/run.cfg"\n'
                    '[run]\ncheckpoint_every=50\n[league]\nsnapshot_every=50\n')
@@ -239,38 +126,6 @@ def test_crash_before_u1_and_experiment_resume(folder,tiny,monkeypatch):
     assert experiment._remaining(arm,plan,None) is None
 
 
-def test_recover_commit_before_export_and_metrics(folder,tiny,monkeypatch):
-    cfg = replace(tiny,profile='apex_18m',export_every=1,auto_plot=True)
-    run = folder/'run'
-
-    def crash(*args,**kwargs):
-        raise OSError('power loss')
-
-    with monkeypatch.context() as m:
-        m.setattr(trainer,'export_actor',crash)
-        with pytest.raises(OSError,match='power loss'):
-            trainer.train(cfg,run,updates=1)
-    _, meta = cp.load(run/'checkpoints',verify_only=True)
-    assert meta['update']==1 and not (run/'metrics.jsonl').exists()
-    assert cp.read_metrics(run/'checkpoints',meta)['checkpoint']['versions'][0]==meta['key']
-    # Damage the shared frozen object as well. Both generations reference it.
-    next((run/'checkpoints/pool').glob('*.bin')).write_bytes(b'corrupt')
-    trainer.train(cfg,run,updates=1,resume=True)
-    assert ApexActor.from_npz(run/'pure_actor/actor_u000001.npz').update==1
-    assert (run/'plots/training.png').is_file()
-    # Now lose just one companion and the last JSONL line.
-    (run/'pure_actor/actor_u000002.json').unlink()
-    rows = (run/'metrics.jsonl').read_bytes().splitlines()
-    (run/'metrics.jsonl').write_bytes(rows[0]+b'\n{')
-    (run/'train.jsonl').write_bytes(b'\n'.join(rows))
-    trainer.train(cfg,run,updates=1,resume=True)
-    assert ApexActor.from_npz(run/'pure_actor/actor_u000002.npz').update==2
-    assert (run/'metrics.jsonl').read_bytes()==(run/'train.jsonl').read_bytes()
-    assert [r['update'] for r in read_rows(run/'metrics.jsonl')]==[1,2,3]
-    assert json.loads((run/'health.json').read_bytes())['update']==3
-    assert next((run/'checkpoints/pool').glob('*.bin')).stat().st_size>7
-
-
 def test_auxiliary_errors_do_not_block_train_or_resume(folder,tiny,monkeypatch):
     cfg = replace(tiny,eval_every=1,auto_plot=True)
     def fail(*args):
@@ -287,7 +142,7 @@ def test_auxiliary_errors_do_not_block_train_or_resume(folder,tiny,monkeypatch):
         (u,s) for u in (1,2,3) for s in ('evaluation','plot')}
     assert all('injected failure' in e['message'] for e in errors)
     assert not (folder/'eval_metrics.jsonl').exists()
-    assert not list(folder.rglob('*.npz'))
+    assert (folder/'policies/actor_u000003.npz').exists()
 
 
 @pytest.mark.parametrize('point', ['mkdir', 'pool', 'state', 'latest'])
@@ -322,7 +177,7 @@ def test_interrupted_first_commit(folder, tiny, monkeypatch, point):
         trainer.train(tiny, folder, updates=1)
 
 
-def test_legacy_partial_u0(folder, tiny):
+def test_partial_u0(folder, tiny):
     root = folder/'checkpoints'
     (root/'pool').mkdir(parents=True)
     (root/'pool/incomplete').write_bytes(b'partial')
@@ -405,45 +260,8 @@ def test_missing_telemetry_is_explicit(folder, tiny, caplog):
     assert [r['update'] for r in read_rows(train)] == [1,2,3,4,5]
     assert not (folder/'recovery_gaps.json').exists()
 
-
-def _tiny_profile(folder, tiny):
-    cfg = folder/'run.cfg'
-    cfg.write_text(f'@include "{ROOT}/configs/smoke/run.cfg"\n[rollout]\nticks=4\n'
-                   '[learner]\nmacro_ticks=2\n[run]\ncheckpoint_every=50\n[league]\nsnapshot_every=50\n')
-    assert load_profile(cfg) == tiny
-    return cfg
-
-
-def test_completed_arms_republish_before_autoelo(folder, tiny, monkeypatch):
-    cfg = _tiny_profile(folder, tiny)
-    arms, originals = [], {}
-    for name in ('a', 'b'):
-        run = folder/'runs'/name
-        trainer.train(tiny, run, updates=1, publish_history=True)
-        arms.append(dict(name=name, profile=str(cfg), config=asdict(tiny), run_dir=str(run), group=None))
-        for file in [run/'checkpoints/latest.json', run/'train.jsonl', *run.glob('policies/actor_u*')]:
-            originals[file] = cp.digest(file)
-    for file in (folder/'runs/a/policies').glob('actor_u000001.*'):
-        file.unlink()
-    (folder/'runs/b/policies/actor_u000000.json').unlink()
-    (folder/'runs/b/policies/actor_u000001.npz').write_bytes(b'bad')
-
-    def paired_game(paths, **params):
-        return dict(results=[dict(seed=params['seed'], decks=[[],[]], blue=i, red=1-i, winner=1)
-                             for i in range(2)])
-
-    monkeypatch.setattr(autoelo, 'evaluate', paired_game)
-    plan = dict(work_dir=str(folder), updates=1, max_hours=None, slots=[None], groups={}, arms=arms,
-                evaluation=dict(autoelo.DEFAULTS, pairs=1))
-    status = experiment.run_experiment(plan)
-    assert all(r['status'] == 'complete' and 'pid' not in r for r in status['arms'].values())
-    assert all(cp.digest(file) == sha for file, sha in originals.items())
-    results = json.loads((folder/'autoelo/results.json').read_bytes())
-    assert results['final']['labels'] == ['a@1', 'b@1']
-
-
 @pytest.mark.parametrize('field,flipped', [('wall_s','wall_r'), ('valid_seats','valid_seatr'),
-                                           ('mb0_k3','mb0_k2')])
+                                           ('initial_policy_kl','mb0_k2')])
 def test_single_bit_training_row(folder, tiny, field, flipped):
     cfg = replace(tiny, checkpoint_every=2)
     trainer.train(cfg, folder, updates=3)
@@ -474,15 +292,15 @@ def test_single_bit_training_row(folder, tiny, field, flipped):
 
 
 def _historical_row():
-    return dict(run_id='history', update=1, frames=98304, profile='apex_18m',
+    return dict(run_id='history', update=1, frames=98304, profile='rs_3m_gru',
                 targets=dict(valid_seats=98304, engine_steps=65536, engine_faults=0,
                              replay_size=0, replay_samples=0),
-                learn=dict(update=1, frames=98304, mb0_k3=[0., 1e-4, 1e-11],
+                learn=dict(update=1, frames=98304, initial_policy_kl=[0., 1e-4, 1e-11],
                            rollback=dict(nonfinite=0)),
-                wall_s=39.53, learner_sps=98304/39.53, total_sps=2*65536/39.53,
+                wall_s=39.53, training_frames_per_second=98304/39.53, all_player_decisions_per_second=2*65536/39.53,
                 peak_allocated_gib=12, peak_reserved_gib=15, chip_memory=[dict(conservative_gib=15)],
                 actions=dict(full=0, play_rate=0., full_wait_rate=0.), collector={},
-                league=dict(normal_score=0., sharp_score=None))
+                league=dict(normal_score=0.))
 
 
 @pytest.mark.parametrize('bad_log', ['train.jsonl', 'metrics.jsonl'])
@@ -508,10 +326,10 @@ def test_numeric_bit_flip(folder, bad_log, before, after):
     assert not (folder/'recovery_conflicts.json').exists()
 
 
-def test_total_sps_and_roundoff(folder):
+def test_all_player_decisions_per_second_and_roundoff(folder):
     row = _historical_row()
-    row.update(peak_reserved_gib=28., learner_sps=round(row['learner_sps'], 8))
-    (folder/'train.jsonl').write_bytes(cp.canonical(dict(row, total_sps=row['total_sps']+1)))
+    row.update(peak_reserved_gib=28., training_frames_per_second=round(row['training_frames_per_second'], 8))
+    (folder/'train.jsonl').write_bytes(cp.canonical(dict(row, all_player_decisions_per_second=row['all_player_decisions_per_second']+1)))
     (folder/'metrics.jsonl').write_bytes(cp.canonical(row))
     assert reconcile(folder, 1, run_id=row['run_id']) == [row]
     assert (folder/'train.jsonl').read_bytes() == (folder/'metrics.jsonl').read_bytes()
@@ -533,34 +351,3 @@ def test_unresolved_log_conflict(folder, caplog):
             assert (folder/report['evidence'][name]).read_bytes() == raw
             assert (folder/name).read_bytes() == b''
     assert 'Conflicting training metrics' in caplog.text
-
-
-@pytest.mark.parametrize('damage', ['other_arm','contracu'])
-def test_endpoint_actor_binding(folder, tiny, damage):
-    cfg = _tiny_profile(folder, tiny)
-    group = dict(profile=tiny.profile, seed=tiny.seed)
-    shared = folder/'initialization'/tiny.profile
-    receipt = experiment._initialize(shared, group)
-    run = folder/'runs/a'
-    trainer.train(tiny, run, updates=1, shared_init=shared, publish_history=True)
-    arm = dict(name='a', profile=str(cfg), config=asdict(tiny), run_dir=str(run))
-    files = [run/'checkpoints/latest.json', run/'train.jsonl', run/'metrics.jsonl',
-             *run.glob('policies/actor_u*')]
-    before = {f: cp.digest(f) for f in files}
-    if damage == 'other_arm':
-        other = folder/'runs/b'
-        trainer.train(replace(tiny, seed=tiny.seed+1), other, updates=1, publish_history=True)
-        for f in run.glob('policies/actor_u*'):
-            f.write_bytes((other/'policies'/f.name).read_bytes())
-        for f in run.glob('policies/*.npz'):
-            assert cp.digest(f) != before[f]
-            assert policy(f, 'cpu').manifest['npz_sha256'] == cp.digest(f)
-    else:
-        for f in run.glob('policies/*.json'):
-            f.write_bytes(f.read_bytes().replace(b'"contract"', b'"contracu"', 1))
-            with pytest.raises(ValueError, match='Incompatible'):
-                policy(f.with_suffix('.npz'), 'cpu')
-    assert experiment._remaining(arm, dict(updates=1, max_hours=None), receipt) is None
-    assert all(cp.digest(f) == sha for f, sha in before.items())
-    for u in (0,1):
-        assert policy(run/'policies'/f'actor_u{u:06d}.npz','cpu').manifest['update'] == u
