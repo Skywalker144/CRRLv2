@@ -7,56 +7,45 @@ import shlex
 from .config import TrainConfig
 
 SECTIONS = {
-    'run': 'profile seed checkpoint_every export_every max_pure_actors export_milestone_every updates max_hours',
+    'run': 'profile seed checkpoint_every updates max_hours',
     'train': 'compile fast_data cuda_graphs fast_embedding',
-    'evaluation': 'eval_every eval_pairs eval_opponent eval_temperature eval_seed eval_heuristic',
-    'logging': 'auto_plot',
-    'rollout': ('envs_per_chip ticks workers pool deck exclude7 exclude8 command_delay_ticks '
-                'use_oracle use_phys_ghost use_observer_ledger reaction_delay_ticks strict_human_obs '
-                'value_micro prepack frozen_graph_rows critic_ghost_horizon'),
-    'learner': ('macro_ticks seq_len actor_micro critic_micro critic_epochs ppg_every total_frames lr_scale anci_lr_mult anci_diagnostics '
-                'replay_mix_frac gae_lambda_policy gae_lambda_value think_loops_mode think_loops_max think_loops_eval '
-                'warmup_updates schedule_frames prior_decay_start prior_decay_end tile_decay_start '
-                'aux_mode aux_phase spr_ema_decay spr_weight '
-                'pub_spatial_weight pub_hp_weight belief_v2_weight '
-                'tile_decay_end wait_bias_init mana_prior_kl_weight mana_prior_kl_floor '
-                'mana_play_prob_5 mana_play_prob_7 mana_play_prob_9 mana_play_prob_9_65 mana_play_prob_10 '
-                'full_elixir_leak_weight full_elixir_threshold gate_entropy_beta opt_entropy_beta '
-                'lr_peak lr_floor lr_hold_fraction critic_lr_mult stage2_start_frames late_fraction '
-                'ppg_every_early ppg_every_late tile_entropy_weight tile_entropy_mid_ratio '
+    'evaluation': ('eval_every eval_pairs eval_opponent eval_temperature eval_seed eval_heuristic '
+                   'probe_games probe_seed elo_ladder elo_reference elo_reference_every elo_skip_pairs elo_seed elo_pairs '
+                   'elo_neighbors elo_bootstrap elo_pool_envs elo_workers'),
+    'logging': 'auto_plot equivalent_5090_factor',
+    'rollout': ('envs_per_chip rollout_steps_per_env env_workers_per_bank pool deck exclude7 exclude8 command_delay_ticks '
+                'reaction_delay_ticks strict_human_obs critic_inference_batch_size prepack frozen_graph_rows frozen_graph_budget_rows'),
+    'learner': ('ppo_minibatches critic_minibatches bptt_steps actor_microbatch_size critic_microbatch_size '
+                'critic_epochs ppg_every total_frames lr_scale '
+                'replay_mix_frac replay_capacity replay_stride replay_ramp_samples gae_lambda_policy gae_lambda_value '
+                'warmup_updates lr_schedule_frames prior_decay_start_frames prior_decay_end_frames tile_decay_start_frames '
+                'opp_deck_weight opp_deck_pos_weight opp_cycle_weight opp_elixir_weight opp_elixir_sigma aux_grad_every '
+                'max_grad_norm adam_beta1 adam_beta2 adam_epsilon adam_weight_decay ppo_log_ratio_limit '
+                'tile_decay_end_frames wait_bias_init elixir_prior_kl_weight elixir_prior_kl_floor '
+                'elixir_play_prob_5 elixir_play_prob_7 elixir_play_prob_9 elixir_play_prob_9_65 elixir_play_prob_10 '
+                'full_elixir_leak_weight full_elixir_threshold wait_entropy_weight card_entropy_weight '
+                'lr_peak lr_floor lr_hold_fraction critic_lr_mult tile_entropy_weight tile_entropy_mid_ratio '
                 'tile_entropy_end_ratio tile_knot_fraction clip_ratio ppo_joint_kl_limit '
                 'ppo_action_kl_limit ppo_tile_kl_limit ppg_action_kl_limit ppg_tile_kl_limit '
-                'ppo_value_weight ppo_z_weight ppo_aux_weight critic_long_weight critic_short_weight '
-                'critic_wdl_weight gamma short_gamma short_hp_weight short_crown_weight short_leak_weight '
-                'short_hp_scale ppg_action_kl_weight ppg_tile_kl_weight ppg_value_weight ppg_z_weight '
-                'ppg_wdl_weight opp_hand_weight opp_elixir_weight delta_hp_weight spatial_weight '
-                'hand_pos_weight spatial_pos_weight delta_hp_steps delta_hp_scale spatial_near_steps spatial_far_steps '
-                'opt_entropy_floor opt_entropy_decay_start opt_entropy_decay_end opt_entropy_mode belief_label_clock'),
-    'league': ('opponent_sampling matchup_curriculum matchup_uniform_frac matchup_max_share br_mode br_target_frac '
-               'br_history_frac br_self_frac opponent_manifest exploiter_frac snapshot_every sharp_frac adaptive_decks max_pending_pairs_per_slot max_pair_age_updates '
-               'sharp_start_frames adaptive_start_frames adaptive_min_pairs'),
-    'magnet': 'mode alpha decay refresh_updates',
+                'ppo_value_weight ppo_z_weight critic_main_weight critic_win_loss_weight critic_win_loss_floor '
+                'critic_win_loss_self_play_only gamma '
+                'ppg_action_kl_weight ppg_tile_kl_weight ppg_value_weight ppg_z_weight '
+                'ppg_opp_deck_weight ppg_opp_cycle_weight ppg_opp_elixir_weight'),
+    'league': ('self_play_frac pfsp_prior_pairs pfsp_score_decay pfsp_matchup_decay pfsp_reuse_pairs '
+               'history_limit milestone_limit milestone_every_updates snapshot_every '
+               'max_pending_pairs_per_slot max_pair_age_updates'),
+    'magnet': 'emagnet_weight emagnet_decay',
 }
 
 
 def load_profile(path):
     types = {f.name: f.type for f in fields(TrainConfig)}
-    types.update(think_loops_max=int,think_loops_eval=int)
     schema = {s: {k: types[k] for k in keys.split()} for s, keys in SECTIONS.items()}
     _, sections, _ = read_sections(path, 'run.cfg', schema)
-    if sections['evaluation'].get('eval_opponent') in ('""', "''"):
-        sections['evaluation']['eval_opponent'] = ''
-    for key in ('aux_mode','aux_phase','think_loops_mode','opt_entropy_mode','belief_label_clock'):
-        if key in sections['learner']:
-            value, = shlex.split(sections['learner'][key])
-            sections['learner'][key] = value
-    for key in ('matchup_curriculum','opponent_manifest','opponent_sampling'):
-        value = sections['league'].get(key,'')
-        if value.startswith(("'",'"')):
-            sections['league'][key], = shlex.split(value)
-    if 'mode' in sections['magnet']:
-        value, = shlex.split(sections['magnet']['mode'])
-        sections['magnet']['mode'] = value
+    for key in ('eval_opponent', 'elo_ladder', 'elo_reference'):
+        value = sections['evaluation'].get(key, '')
+        if value.startswith(('"', "'")):
+            sections['evaluation'][key], = shlex.split(value)
     return TrainConfig(**{k: v for section in sections.values() for k, v in section.items()})
 
 
@@ -75,7 +64,8 @@ def output_dir(config, explicit=None, filename='run.cfg'):
             raise ValueError('Missing output profile name')
         explicit = ROOT/'data'/rel
     output = Path(explicit).resolve()
-    if not output.is_relative_to(ROOT) or output in (ROOT, ROOT/'data'):
+    if not output.is_relative_to(ROOT) or output in (ROOT, ROOT/'data') or any(
+            output.is_relative_to(ROOT/'data'/name) for name in ('baseline_v1_classic6', 'official_weights', 'reference')):
         raise ValueError('Choose an output subdirectory inside CRRLv2')
     return output
 
