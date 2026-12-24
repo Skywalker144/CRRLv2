@@ -13,19 +13,22 @@ import torch
 
 from crrlv2 import autoelo, evaluation
 from crrlv2.env.decks import fixed
-from crrlv2.env.engine import CrSimVecEnvV2, vector
+from crrlv2.env.engine import CrSimVecEnvV2, Engine, OpeningReaction, vector
 from crrlv2.env.reaction import Reaction, legal_intents, stale_rejections
-from crrlv2.env.schema import Observation, ROOT
-from crrlv2.models import ApexActor, DualLaneCritic
-from crrlv2.models.symmetry import canonical, even_hands, mirror_public, mirror_tiles
+from crrlv2.env.schema import Observation, OPENING_TICKS, ROOT
+from crrlv2.models import DualLaneCritic, registry
+from crrlv2.models.apex_deploy import extract_legal_masks
+from crrlv2.models.symmetry import even_hands, mirror_public, mirror_tiles, sanitize_public_obs
 from crrlv2.profiles import load_profile
 from crrlv2.publication import observation_from_manifest
-from crrlv2.training import Collector, checkpoint, ppo
+from crrlv2.training import Collector, checkpoint
+from crrlv2.training.auxiliary import AUX_TASKS, BeliefDelay, belief_labels
+from crrlv2.training.rng import first_sides
 from crrlv2.training.replay import TerminalReplay
 from crrlv2.training.returns import compute_returns, host_rollout, prepare_targets
 
-VIEW = Observation(20, False, False, False, 5, True)
-STRICT = dict(strict_human_obs=True, oracle_mode=0, include_privileged=False)
+VIEW = Observation()
+STRICT = dict(strict_human_obs=True, include_privileged=False)
 PROFILE = ROOT/'configs/human_s0_smoke'
 DECK = fixed('GoblinBarrel Fireball Tesla Poison Ghost Knight Archer Skeletons'.split())
 
@@ -33,7 +36,7 @@ DECK = fixed('GoblinBarrel Fireball Tesla Poison Ghost Knight Archer Skeletons'.
 @pytest.fixture(scope='module')
 def actor():
     torch.set_num_threads(1)
-    return ApexActor('apex_6m', **asdict(VIEW)).eval().cuda()
+    return registry.build('rs_3m_gru', enabled_aux=AUX_TASKS).eval().cuda()
 
 
 @pytest.fixture(scope='module')
@@ -137,10 +140,9 @@ extern "C" int perturb(CrSimV2VecEnv* vec, int mode) {
                     '-Wno-subobject-linkage', '-fPIC', '-pthread', '-Isim/include', '-Isim/src',
                     '-shared', *objects, source, '-Wl,-z,defs', '-o', lib],
                    cwd=ROOT, check=True, env=dict(os.environ, TMPDIR=str(tmp)))
-    with CrSimVecEnvV2(2, num_threads=1, lib_path=lib, auto_reset=False) as env:
-        # Synthetic holder entries are for read-only packing. Never simulate
-        # them in a Ghost rollout or continue the game after injection.
-        env.set_ghost_options(0, god=False, ability=False, idle_mode=1)
+    with CrSimVecEnvV2(2, num_threads=1, lib_path=lib, auto_reset=False,
+                       opening_ticks=0, include_privileged=True) as env:
+        # Synthetic holder entries are for read-only packing after injection.
         env.lib.perturb.argtypes = [ctypes.c_void_p, ctypes.c_int]
         yield env
 
@@ -151,7 +153,7 @@ def ready(env, seed=3):
         env.set_env_next_seed(i, seed)
     env.reset()
     z = np.zeros(2, np.int32)
-    for _ in range(18):
+    for _ in range((90 - env.opening_ticks)//5):
         b = env.step_v4(z, z, z, z, **STRICT)
         assert b.accepted.all() and not b.fault.any()
     assert b.packed[0, 177] == 90 and b.packed[0, 176] & 15
@@ -183,8 +185,9 @@ def features(w):
 def invariant(actor, w):
     np.testing.assert_array_equal(w[0], w[1])
     u = cuda(w[:2])
-    out = actor(u, u[:, :0])
-    for x in (out.act, out.tile):
+    out, state = registry.step(actor, u, enabled_aux=AUX_TASKS)
+    for x in (out.act, out.tile, out.value_logits, out.opp_deck_logits, out.opp_cycle_logits,
+              out.opp_elixir_logits, *state.values()):
         assert torch.equal(x[0], x[1]) and torch.isfinite(x).all()
 
 
@@ -196,7 +199,7 @@ def test_hidden_selection_and_private_state(probe, actor, mode):
         ready(probe)
     assert probe.lib.perturb(probe._vec, 0) == 90
     assert probe.lib.perturb(probe._vec, mode) == 1
-    raw = probe.pack_v4(oracle_mode=0)
+    raw = probe.pack_v4(include_privileged=True)
     assert not np.array_equal(raw.packed[0], raw.packed[1])
     if mode == 1:
         assert raw.packed[1, 96] and not raw.packed[0, 96]
@@ -214,7 +217,7 @@ def test_hidden_selection_and_private_state(probe, actor, mode):
 def test_projectile_destinations(probe, actor, slot, card):
     launch(probe, slot, [199, 483], card=card)
     assert probe.lib.perturb(probe._vec, 2) == 1
-    raw = probe.pack_v4(oracle_mode=0, include_privileged=False)
+    raw = probe.pack_v4(include_privileged=True)
     f = features(raw.packed)
     assert f[0, 46, 10] and f[0, 46, 60] != f[1, 46, 60] and f[0, 46, 4] != f[1, 46, 4]
     b = probe.pack_v4(**STRICT)
@@ -228,7 +231,7 @@ def test_projectile_destinations(probe, actor, slot, card):
 def test_hidden_wave_partition(probe, actor):
     launch(probe, 3, [199, 199])
     assert probe.lib.perturb(probe._vec, 6) == 1
-    raw = probe.pack_v4(oracle_mode=0, include_privileged=False)
+    raw = probe.pack_v4(include_privileged=True)
     assert not raw.packed[0, 47] and raw.packed[1, 47]
     b = probe.pack_v4(**STRICT)
     assert b.packed[0, 47] and not b.fault.any()
@@ -255,14 +258,95 @@ def test_area_fields_and_exact_z2(probe, actor):
     assert not f[:, 0, [40,58,59,60,61,62,63]].any() and not f[:, 23, 19:32].any()
     assert not b.packed[:, 88:104].any() and not b.packed[:, 3200:].any()
     u = cuda(b.packed)
-    o = u[:, :0]
-    v, _ = mirror_public(u, o)
-    assert torch.equal(u, mirror_public(v, o)[0])
-    assert torch.equal(canonical(u, o)[0], canonical(v, o)[0])
-    a, m = (actor(w, o, exact_z2=True, auxiliary=True) for w in (u, v))
+    v = mirror_public(u)
+    assert torch.equal(u, mirror_public(v))
+    a, m = (registry.step(actor, w, enabled_aux=AUX_TASKS)[0] for w in (u, v))
     assert torch.equal(a.act, m.act)
     assert torch.equal(a.tile, mirror_tiles(m.tile, even_hands(u)))
-    assert torch.equal(a.aux_spatial, m.aux_spatial.unflatten(1, (16,9)).flip(2).flatten(1,2))
+    for head in AUX_TASKS:
+        attr = head + "_logits"
+        assert torch.equal(getattr(a, attr), getattr(m, attr))
+
+
+def test_native_view_guard(probe):
+    ready(probe)
+    raw = probe.pack_v4(include_privileged=True).packed
+    assert (raw[:, 100] & 65536).all() and not (raw[:, 178] & (1 << 20)).any()
+    # Invalid public markers must fail before transfer to a device. Deliberately
+    # firing a device-side assertion would poison every subsequent CUDA test.
+    with pytest.raises(RuntimeError, match='Strict Human-S0'):
+        sanitize_public_obs(torch.from_numpy(raw.view(np.int32)))
+    with pytest.raises(ValueError):
+        probe.pack_v4(strict_human_obs=False)
+    with pytest.raises(ValueError):
+        probe.pack_v4(strict_human_obs=True, include_privileged=True)
+    with pytest.raises(ValueError):
+        vector(2, command_delay_ticks=25)
+    with vector(2) as public:
+        with pytest.raises(ValueError):
+            public.pack_v4(include_privileged=True)
+
+
+def test_fast_opening_matches_raw_engine_and_partial_reset():
+    """Retain the raw tick-zero reference. Compare both views, clocks and reset isolation."""
+    assert OPENING_TICKS == 80
+    wait = np.zeros(4, np.int32)
+    with vector(4, workers=2, include_privileged=True) as fast, \
+            vector(4, workers=2, include_privileged=True, opening_ticks=0) as raw:
+        for env in fast, raw:
+            for i in range(4):
+                env.set_env_decks(i, DECK, fixed('hog-cycle'))
+                env.set_env_next_seed(i, 980+i, swap_player_words=bool(i%2))
+            _, _, meta = env.reset()
+            assert (meta['tick'] == env.opening_ticks).all()
+            assert (meta['next_tick'] == env.opening_ticks).all()
+        assert raw.opening_ticks == 0
+        for _ in range(16):
+            ref = raw.step_v4(wait, wait, wait, wait)
+            assert not ref.fault.any() and not (ref.packed[:, 176] & 63).any()
+        for i in range(4):
+            assert fast.get_env_state_hash(i) == raw.get_env_state_hash(i)
+        for private in False, True:
+            a, b = [env.pack_v4(include_privileged=private).packed for env in (raw, fast)]
+            np.testing.assert_array_equal(a, b)
+        delay = OpeningReaction()
+        for tick in (80, 85, 90, 95):
+            public = fast.pack_v4().packed
+            frame = delay.push(public).packed
+            assert (public[:, 177] == tick).all()
+            assert (frame[:, 177] == (0 if tick == 80 else tick-5)).all()
+            assert ((frame[:, 176] & 15 != 0) == (tick == 95)).all()
+            fast.step_v4(wait, wait, wait, wait)
+        fast.reset(env_mask=[False, True, False, False])
+        pending = fast.pack_v4().packed
+        old = delay.push(pending).packed
+        np.testing.assert_array_equal(old[[1, 5]], Reaction().push(pending[[1, 5]], None).packed)
+        np.testing.assert_array_equal(old[[0, 2, 3, 4, 6, 7]], public[[0, 2, 3, 4, 6, 7]])
+        assert (pending[[1, 5], 177] == 80).all() and pending[0, 177] == 100
+        # The blank decision did not overwrite the saved physical observation.
+        after = fast.step_v4(wait, wait, wait, wait)
+        np.testing.assert_array_equal(delay.push(after.packed).packed, pending)
+
+        # Three matches will finish together. The fourth started later.
+        for i in range(4):
+            fast.set_env_next_seed(i, 1300+i)
+            raw.set_env_next_seed(i, 1300+i)
+        raw.reset()
+        for _ in range(16):
+            raw.step_v4(wait, wait, wait, wait)
+        for _ in range(1220):
+            fast.step_v4(wait, wait, wait, wait, out=after)
+            if after.meta['done'].any():
+                break
+            delay.push(after.packed)
+        assert after.meta['done'].tolist() == [True, False, True, True]
+        assert after.meta['next_tick'][[0, 2, 3]].tolist() == [80]*3
+        previous = delay.previous.packed.copy()
+        new = delay.push(after.packed).packed
+        np.testing.assert_array_equal(new[[1, 5]], previous[[1, 5]])
+        assert not new[[0, 2, 3, 4, 6, 7], :178].any()
+        for i in (0, 2, 3):
+            assert fast.get_env_state_hash(i) == raw.get_env_state_hash(i)
 
 
 def test_reaction_causality(probe, actor):
@@ -321,10 +405,14 @@ def test_bank_links_stale_and_losses(actor):
         assert b.valid.all() and b.transition_mask.all() and not b.faults.any()
         assert torch.equal(~b.accepted, b.stale_rejected)
         assert not b.packed[:, :2, :, 104:177].any()
-        assert not b.free[:, :38].any() and b.free[:, 38].all()
+        assert b.critic_packed[:, :2, :, 177].eq(OPENING_TICKS).all()
+        assert b.packed[:, 2:4, :, 177].eq(OPENING_TICKS).all()
+        assert not b.free[:, :6].any() and b.free[:, 6:8].all()
+        assert b.critic_packed[:, 6:8, :, 177].eq(95).all()
         assert torch.equal(b.packed[:, 2:, :, 177]+5, b.critic_packed[:, 2:, :, 177])
         assert not b.packed[..., 88:104].any() and b.critic_packed[..., 100].all()
-        assert b.tail_packed[..., 177].eq(120).all()
+        next_tick = OPENING_TICKS + (cfg.ticks//2)*5
+        assert b.tail_packed[..., 177].eq(next_tick).all()
         r = host_rollout(b)
         ret = compute_returns(r)
         assert ret.valid.all()
@@ -339,49 +427,46 @@ def test_bank_links_stale_and_losses(actor):
         assert torch.equal(values['u'], b.critic_packed.unflatten(2, (2,4)).transpose(2,3))
         assert torch.equal(labels['adv'][:, :, :2], -labels['adv'][:, :, 4:])
         assert torch.equal(critic(values['u'][:,t].flatten(0,1)).value.view(4,4), b.v[:,t])
-        for t in b.stale_rejected.any((0,2,3)).nonzero().flatten().tolist():
-            u = labels['packed'][:,t].flatten(0,1)
-            out = actor(u, u[:,:0])
-            lp = ppo.selected(ppo.logps(out, *ppo.legal_masks(u)), b.actions[:,t].flatten(0,1))
-            torch.testing.assert_close(lp, b.old_logp[:,t].flatten(0,1), atol=1.e-5, rtol=1.e-5)
+        # Replay each bank from the same public inputs and intents, including
+        # server refusals. The collected log likelihood must remain reproducible.
+        for bank in range(2):
+            state = registry.initial_state(actor, 4*cfg.learners)
+            for tick in range(bank, cfg.ticks, 2):
+                u = labels['packed'][:, tick].flatten(0, 1)
+                out, state = registry.step(actor, u, state)
+                acts = b.actions[:, tick].flatten(0, 1)
+                state = registry.record_action(state, u, acts)
+                slot, tile = acts.long().unbind(-1)
+                ix = torch.arange(len(acts), device=u.device)
+                a = out.act.log_softmax(-1)[ix, slot]
+                t = out.tile.log_softmax(-1)[ix, (slot-1).clamp(0, 3), tile]
+                lp = torch.stack((a, torch.where((slot > 0) & (slot <= 4), t, 0.)), -1)
+                torch.testing.assert_close(lp, b.old_logp[:, tick].flatten(0, 1), atol=1.e-5, rtol=1.e-5)
+        assert not labels['belief_valid'][:, :2].any() and labels['belief_valid'][:, 2:].all()
+        assert not b.obs_belief[:, :2].any()
+        assert ((b.critic_packed[..., 178] & (1 << 20)) == 0).all()
+        assert ((b.packed[..., 178] & (1 << 20)) != 0).all()
+        assert not (b.critic_packed[..., 178] & ((1 << 2) | (1 << 3))).any()
         following = c.collect()
-        assert following.packed[:,:2,:,177].eq(115).all()
-        assert following.critic_packed[:,:2,:,177].eq(120).all()
+        assert following.packed[:, :2, :, 177].eq(next_tick-5).all()
+        assert following.critic_packed[:, :2, :, 177].eq(next_tick).all()
+        labels2, _, _ = prepare_targets(following, TerminalReplay(), seed=77)
+        assert labels2['belief_valid'][:, :2].all()
+        # Private t-5 labels must stay connected across a rollout boundary.
+        prior = torch.cat((b.critic_packed[:, -2:], following.critic_packed[:, :-2]), 1)
+        expected = prior[:, :, :cfg.learners, 384 + 32*100].contiguous().view(torch.bfloat16)[..., ::2]
+        assert torch.equal(labels2['opp_elixir'], expected.float() * 10)
+        assert not (labels2['opp_cycle'][~labels2['opp_deck'].bool()] != -1).any()
 
 
-@torch.no_grad()
-def test_reaction_only_h2():
-    cfg = replace(load_profile(PROFILE), strict_human_obs=False, use_phys_ghost=True,
-                  use_observer_ledger=True, use_oracle=True)
-    actor = ApexActor(cfg.profile, **asdict(cfg.observation)).cuda()
-    with Collector(actor, DualLaneCritic().cuda(), cfg.rollout()) as c:
-        b = c.collect()
-        assert b.valid.all() and c.verified_caps
-        assert b.oracle[:, 38:].any() and not b.oracle[:, :38].any()
-        assert torch.equal(b.packed[:, 2:, :, 104:187], b.critic_packed[:, :-2, :, 104:187])
-        assert not b.packed[..., 88:104].any()
-
-
-def test_contracts_and_prior_manifests():
-    with pytest.raises(ValueError):
-        replace(VIEW, command_delay_ticks=25)
-    with pytest.raises(ValueError):
-        replace(VIEW, reaction_delay_ticks=1)
-    for key in ('use_oracle','use_phys_ghost','use_observer_ledger'):
+def test_fixed_contract_and_rejected_old_manifests():
+    for changes in (dict(command_delay_ticks=25), dict(reaction_delay_ticks=1),
+                    dict(reaction_delay_ticks=0), dict(strict_human_obs=False)):
         with pytest.raises(ValueError):
-            replace(VIEW, **{key: True})
-    for key in ('reaction_delay_ticks', 'strict_human_obs'):
-        changed = replace(VIEW, **{key: getattr(Observation(), key)})
-        with pytest.raises(ValueError, match=key):
-            evaluation.play_pooled([dict(observation=asdict(v)) for v in (VIEW, changed)], [], {}, None)
-    from crrlv2.env.schema import ENGINE_VERSION, VIEW_VERSION
-    doc = dict(format='crrlv2_research_policy_v2', command_delay_ticks=25,
-               use_oracle=False, use_phys_ghost=False, use_observer_ledger=False,
-               observation_view_version=VIEW_VERSION, engine_semantics_version=ENGINE_VERSION)
-    assert observation_from_manifest(doc) == Observation(25,False,False,False)
-    doc['format'] = 'crrlv2_research_policy_v3'
-    with pytest.raises(ValueError):
-        observation_from_manifest(doc)
+            replace(VIEW, **changes)
+    for old in (1, 2, 3):
+        with pytest.raises(ValueError):
+            observation_from_manifest(dict(format=f'crrlv2_research_policy_v{old}', **asdict(VIEW)))
 
 
 def test_train_pair_and_pooled(tmp_path):
@@ -397,9 +482,10 @@ def test_train_pair_and_pooled(tmp_path):
         assert not r['targets']['engine_faults'] and not r['collector']['nonfinite']
         assert not any(r['learn']['rollback'].values())
         assert r['targets']['stale_rejected'] > 0 and r['targets']['valid_seats'] == 1152
-        print('A1 train', r['update'], r['targets'], r['learner_sps'], r['peak_reserved_gib'])
-    with pytest.raises(ValueError):
-        checkpoint.load(run/'checkpoints', config=asdict(replace(load_profile(PROFILE), reaction_delay_ticks=0)),
+        print('A1 train', r['update'], r['targets'], r['training_frames_per_second'], r['peak_reserved_gib'])
+    _, header = checkpoint.load(run/'checkpoints', verify_only=True)
+    with pytest.raises(ValueError, match='training configuration changed'):
+        checkpoint.load(run/'checkpoints', config=dict(header['config'], reaction_delay_ticks=0),
                         verify_only=True)
     paths = [run/'policies'/f'actor_u{u:06d}.npz' for u in (0,2)]
     entries = []
@@ -411,7 +497,7 @@ def test_train_pair_and_pooled(tmp_path):
                             sha256=checkpoint.digest(path), observation=asdict(VIEW)))
     args = dict(pairs=1, seed=123, pool='classic6', deck='xbow', exclude7=False, exclude8=False, device='cuda')
     entrants = [f'standard@{path}' for path in paths]
-    with pytest.raises(ValueError, match='reaction_delay_ticks'):
+    with pytest.raises(ValueError):
         evaluation.evaluate([entrants[0], 'standard'], **args)
     start = perf_counter()
     report = evaluation.evaluate(entrants, **args)
@@ -425,3 +511,88 @@ def test_train_pair_and_pooled(tmp_path):
     assert len(results)==4 and sum(r['stale_rejected'] for r in results)>0
     assert results[0]['state_hash']==results[1]['state_hash'] != results[2]['state_hash']
     print('A1 pooled', stats)
+
+
+def test_belief_delay_against_independent_engine_state():
+    """Check both roles against step()'s separate state export, not the label decoder."""
+    decks = (fixed('hog-cycle'), fixed('Mirror Fireball Archer Knight Skeletons Xbow Tesla Log'.split()))
+    sides = first_sides(4)
+    delay = BeliefDelay(6)
+    seen, truth = [], []
+    with Engine() as tables, CrSimVecEnvV2(16, tables_handle=tables, include_privileged=True,
+                                          num_threads=1, auto_reset=False) as env:
+        for i in range(16):
+            env.set_env_decks(i, *decks)
+            env.set_env_next_seed(i, 642+i)
+        blue, red, _ = env.reset()
+        for tick in range(32):
+            packet = env.pack_v4(layout=2, n_chip=4, first_side=sides, include_privileged=True)
+            old = np.empty_like(delay.previous)
+            delay.push(packet.packed, old)
+            seen.append(old)
+            states = []
+            for chip in range(4):
+                for row in range(6):
+                    i = chip*4 + row % 4
+                    side = int(sides[i]) ^ int(row >= 4)
+                    obs = (blue, red)[side]
+                    cycle = np.full(124, -1, np.int8)
+                    for label, fields in enumerate(('opp_hand', 'opp_queue')):
+                        cards, forms = obs[fields+'_ids'][i], obs[fields+'_forms'][i]
+                        for j, (cid, form) in enumerate(zip(cards, forms)):
+                            if cid:
+                                card = 123 if form == 3 else tables.schema.v2_card_to_base[cid]
+                                cycle[card-1] = (j+1) if label else 0
+                    states.append((decks[1-side].card_ids, cycle, obs['priv_global'][i, 0]))
+            truth.append(states)
+            move = np.zeros((2, 2, 16), np.int32)
+            if tick == 3:  # tick 95
+                # Force a visible cycle and a copied Mirror ID in the private queue.
+                public = env.pack_v4().packed
+                for seat in range(2):
+                    legal, tiles = extract_legal_masks(public[seat*16])
+                    slot = np.flatnonzero(legal[:4])[0]
+                    move[seat, :, 0] = (slot+1, np.flatnonzero(tiles[slot])[0])
+            blue, red, _ = env.step(*move.reshape(4, 16))
+            assert env.last_accepted().all()
+
+    buf = torch.from_numpy(np.stack(seen)).cuda()
+    valid = torch.ones(buf.shape[:-1], dtype=torch.bool, device=buf.device)
+    out = {k: t.cpu().numpy() for k, t in belief_labels(buf, valid, AUX_TASKS).items()}
+    assert not out['belief_valid'][0].any() and out['belief_valid'][1:].all()
+    assert not np.array_equal(out['opp_cycle'][8], out['opp_cycle'][9])
+    assert out['opp_cycle'][9, 0, 0, 122] == 2
+    for tick, states in enumerate(truth[:-1], 1):
+        for seat, (deck, cycle, elixir) in enumerate(states):
+            idx = (tick, *divmod(seat, 6))
+            assert set(np.flatnonzero(out['opp_deck'][idx])+1) == set(deck)
+            np.testing.assert_array_equal(out['opp_cycle'][idx], cycle)
+            # One BF16 rounding of normalized 0..1 elixir at the native boundary.
+            assert abs(out['opp_elixir'][idx] - 10*elixir) <= .02
+
+    # Row-selective reset clears both self-play roles, never adjacent matches.
+    reset = np.zeros((4, 4), bool)
+    reset[0, 1] = True
+    delay.reset(reset)
+    assert not delay.previous[0, [1, 5]].any()
+    assert delay.previous[0, [0, 2, 3, 4], 17].all()
+
+
+def test_belief_masks_and_head_selection():
+    # Missing card during draw, duplicated position, invalid deck, invalid frame.
+    buf = torch.zeros((4, BeliefDelay.WIDTH), device='cuda')
+    buf[:, :8] = buf[:, 8:16] = torch.arange(1, 9, device=buf.device)
+    buf[:, 16:] = buf.new_tensor([8.25, 1.])
+    buf[0, 8] = 0
+    buf[1, 12] = 2
+    buf[2, 2] = 1
+    valid = torch.tensor([True, True, True, False], device=buf.device)
+    out = belief_labels(buf, valid, {'opp_cycle'})
+    assert set(out) == {'opp_cycle', 'belief_valid'}
+    assert out['belief_valid'].tolist() == [True, True, False, False]
+    assert out['opp_cycle'][0, :8].tolist() == [-1, 0, 0, 0, 1, 2, 3, 4]
+    assert out['opp_cycle'][1, :8].tolist() == [0, -1, 0, 0, -1, 2, 3, 4]
+    assert (out['opp_cycle'][2:] == -1).all()
+    elixir = belief_labels(buf, valid, {'opp_elixir'})
+    assert set(elixir) == {'opp_elixir', 'belief_valid'}
+    assert elixir['opp_elixir'].tolist() == [8.25, 8.25, 8.25, 0.]
