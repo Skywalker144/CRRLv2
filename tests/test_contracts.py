@@ -5,17 +5,17 @@ import torch
 from crrlv2.env.coordinates import from_world, mirror, mirror_world, tile_and_world, to_world, ui_mask
 from crrlv2.env.decks import (CLASSIC6, POOLS, assert_generated_deck, classic_core_80, fixed,
                               load_decks, sample_pair)
-from crrlv2.env.engine import Battle, Engine, public
+from crrlv2.env.engine import Battle, Engine
 from crrlv2.models.apex_deploy import (apply_eval_temp_7way, extract_legal_masks, temperatures)
-from crrlv2.verify import verify
+from crrlv2.env.schema import verify_files, Observation
 from web.cr.play_server import View
 
 
 def test_release():
-    result = verify()
-    assert len(result['plays']) == 8 and result['diff_bits'] == 0
-    assert result['reference']['cuda']['bf16_layers'] == 49
-    assert result['oracle_cards'] == [0, 64, 64, 62]
+    assert verify_files()
+    for bad in [dict(command_delay_ticks=25),dict(reaction_delay_ticks=0),dict(strict_human_obs=False)]:
+        with pytest.raises(ValueError):
+            Observation(**bad)
 
 
 def test_pools():
@@ -80,7 +80,7 @@ def test_every_legal_command(name, seat):
         for seed in range(30):
             battle.init_paired_deck(pair_seed=seed, blue_deck=deck, red_deck=deck)
             battle.step(120)
-            w, _ = public(battle, seat)
+            w = view.strict(battle, seat)
             hand = list(w[1:5] & 65535)
             if cid in hand:
                 break
