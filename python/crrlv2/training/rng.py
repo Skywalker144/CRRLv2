@@ -6,8 +6,6 @@ import torch
 
 RNG_VERSION = "splitmix64-physical-seat-v1"
 _ACTION = 0x414354
-_DROP = 0x44524F50
-_PROBE = 0x50524F4245
 _U = np.uint64
 
 
@@ -36,12 +34,6 @@ def first_sides(e, self_play=None):
     return np.tile(np.where(j < s, 0, (j - s) & 1).astype(np.uint8), 4)
 
 
-def card_caps(e):
-    if e <= 0 or e % 2:
-        raise ValueError("E must be positive and even")
-    return tuple(sorted({max(1, 8 * e // d) for d in (16, 8, 4, 2, 1)}))
-
-
 def _base(seed, bank, e, purpose, self_play=None):
     # [chip, logical side, row]. The random field itself uses physical side.
     side = first_sides(e,self_play).reshape(4, 1, e) ^ np.arange(2, dtype=_U)[None, :, None]
@@ -60,27 +52,6 @@ def action_keys(seed, bank, episode, decision, self_play=None):
 
 def _unit(words):
     return (words >> _U(11)).astype(np.float64) * (2.0 ** -53)
-
-
-def drop_bits(seed, bank, e, clock, rate, self_play=None):
-    """The next observation's episode is unknown until step returns.
-
-    Its persisted monotone clock is known in advance, even for auto-resets.
-    """
-    if clock < 0 or not 0 <= rate <= 1:
-        raise ValueError("invalid clock or drop rate")
-    logical = _unit(_mix(_base(seed, bank, e, _DROP,self_play) ^ _U(clock))) < rate
-    logical[:, 1, (e//2 if self_play is None else self_play):] = False
-    p = first_sides(e,self_play)
-    mask = logical.swapaxes(1, 2).reshape(-1, 2)
-    return np.where(p[:, None], mask[:, ::-1], mask).astype(np.uint8)
-
-
-def probe_keys(seed, bank, episode, decision):
-    e = episode.shape[-1]
-    x = _mix(_base(seed, bank, e, _PROBE) ^ np.asarray(episode[:, None], _U))
-    x = _mix(x ^ np.asarray(decision[:, None], _U))
-    return _unit(_mix(x[..., None] ^ np.arange(3, dtype=_U))).reshape(4, 2 * e, 3)
 
 
 def threefry(keys, n):
@@ -104,20 +75,8 @@ def _categorical(keys, lp):
     return (lp+gumbel).argmax(-1)
 
 
-def sharpen(act, tile, temperature):
-    if temperature == 1.:
-        return act, tile
-    if temperature <= 0:
-        raise ValueError(temperature)
-    opt = act[:, 1:]
-    scaled = opt/temperature
-    shifted = scaled-scaled.logsumexp(-1, True)+opt.logsumexp(-1, True)
-    return (torch.cat((act[:, :1], torch.where(opt > -1.e8, shifted, -1.e9)), -1),
-            torch.where(tile > -1.e8, tile/temperature, -1.e9))
-
-
 def sample(act, tile, keys):
-    """Apex already masked illegal logits and installed the all-invalid dummy."""
+    """Only reachable conditional rows are sampled. WAIT is always legal."""
     lp = act.float().log_softmax(-1)
     slot = _categorical(keys[:, 0], lp)
     rows = torch.arange(len(slot), device=slot.device)
