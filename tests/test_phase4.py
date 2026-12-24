@@ -11,10 +11,12 @@ import pytest
 import torch
 
 from crrlv2.autoelo import DEFAULTS, run_autoelo, selection
-from crrlv2.env.schema import ROOT, ACTOR
+from crrlv2.env.schema import ROOT
+from crrlv2.env.engine import vector
+from crrlv2.env.decks import fixed
 from crrlv2.evaluation import summary_counts
 from crrlv2.experiment import experiment_plan
-from crrlv2.models import ApexActor
+from crrlv2.models import registry
 from crrlv2.profiles import load_profile, output_dir
 from crrlv2.publication import policy, publish
 from crrlv2.solvers import bradley_terry_elo
@@ -34,25 +36,23 @@ def folder():
 
 
 def test_profiles_and_dry_run(folder):
-    classic = CONFIG/'baseline_v1_classic6'
+    classic = CONFIG/'baseline_classic6'
     cfg = load_profile(classic)
-    assert cfg.eval_every == 100 and cfg.eval_pairs == 24 and cfg.auto_plot
-    assert not cfg.compile and not cfg.updates and not cfg.max_hours
-    assert cfg.checkpoint_every == cfg.snapshot_every == 50
-    assert (cfg.export_every, cfg.max_pure_actors, cfg.export_milestone_every) == (100,24,600)
+    assert cfg.eval_every == 50 and cfg.eval_pairs == 24 and cfg.auto_plot
+    assert not cfg.compile and not cfg.updates and cfg.max_hours == 9
+    assert cfg.checkpoint_every == 25 and cfg.snapshot_every == 50
     assert output_dir(classic) == ROOT/'data'/classic.name
-    assert not load_profile(CONFIG/'baseline_v1_xbow').exclude7
-    for pool in ('core80', 'mixed900'):
-        base = load_profile(CONFIG/('baseline_v1_'+pool))
-        assert base.exclude7 and base.pool == pool
+    for name in ('baseline_v1_classic6', 'reference', 'official_weights'):
+        with pytest.raises(ValueError):
+            output_dir(classic, ROOT/'data'/name/'nested')
     scale_cfg = folder/'scale.cfg'
-    scale_cfg.write_text(f'[experiment]\nupdates=2\n[arms]\na={CONFIG}/smoke\n'
-                         f'b={CONFIG}/baseline\nc={CONFIG}/baseline_v1_xbow\n')
+    (folder/'ten.cfg').write_text(f'@include "{CONFIG}/smoke"\n[run]\nprofile=rs_10m_gru\n')
+    scale_cfg.write_text(f'[experiment]\nupdates=2\n[arms]\na={CONFIG}/smoke\nb=ten.cfg\n')
     scale = experiment_plan(scale_cfg, folder/'plan')
-    assert len(scale['groups']) == len(scale['arms']) == 3
+    assert set(scale['groups']) == {'rs_10m_gru', 'rs_3m_gru'}
     smoke = run_autoelo(folder/'plan', CONFIG/'exp_smoke', dry_run=True)
     assert smoke['settings']['pairs'] == 1 and not (folder/'plan').exists()
-    assert {a['group'] for a in smoke['arms']} == {'apex_6m'}
+    assert {a['group'] for a in smoke['arms']} == {'rs_3m_gru'}
     ext = folder/'exp.cfg'
     ext.write_text(f'[experiment]\nmax_hours=.01\ngpus=0,1\n[arms]\na={CONFIG}/smoke\n')
     with pytest.raises(ValueError, match='explicit'):
@@ -62,6 +62,23 @@ def test_profiles_and_dry_run(folder):
     ext.write_text(ext.read_text().replace('0,1','0,0'))
     with pytest.raises(ValueError, match='distinct'):
         experiment_plan(ext, folder/'plan')
+
+
+def test_calibration_plan_requires_new_distinct_policies(folder):
+    from crrlv2.global_elo import calibrate
+    cfg = load_profile(CONFIG/'baseline_classic6')
+    paths = [publish(folder/'policies', registry.build(cfg.profile, seed=i), i) for i in (0, 1)]
+    options = dict(seed=17301, pairs=48, dry_run=True, work_dir=folder/'ladder')
+    plan = calibrate(cfg, paths, **options)
+    assert plan['protocol']['rules']['pool'] == 'classic6'
+    assert plan['protocol']['classic6_mirrors']
+    assert plan['edges'] == [('anchor0', 'anchor1')] and plan['games'] == 96
+    assert not (folder/'ladder').exists()
+    with pytest.raises(ValueError, match='distinct'):
+        calibrate(cfg, [paths[0], paths[0]], **options)
+    for seed in (cfg.elo_seed, cfg.elo_seed+47, cfg.eval_seed, cfg.probe_seed):
+        with pytest.raises(ValueError, match='openings overlap'):
+            calibrate(cfg, paths, **dict(options, seed=seed))
 
 
 def test_scheduled_pairs_and_sparse_prior(monkeypatch):
@@ -82,49 +99,55 @@ def test_scheduled_pairs_and_sparse_prior(monkeypatch):
     assert scores == dict(wins=2,draws=1,losses=1,pair_scores=[1.,.25],score=.625)
 
 
+@pytest.mark.cuda
 def test_frozen_snapshot_cache_and_integrity(folder):
-    model = ApexActor('apex_6m', seed=7).cuda()
+    model = registry.build('rs_3m_gru', seed=7, enabled_aux=()).cuda()
     with pytest.raises(ValueError, match='frozen'):
         _cache_expanded(model)
     frozen = deepcopy(model).requires_grad_(False).eval()
-    u = torch.zeros((4,3712), dtype=torch.int32, device='cuda')
-    o = torch.zeros((4,4,576,4), dtype=torch.int32, device='cuda')
-    expected = frozen(u,o)
+    with vector(2, workers=1) as env:
+        for i in range(2):
+            env.set_env_decks(i, fixed('xbow'), fixed('hog-cycle'))
+        env.reset()
+        u = torch.from_numpy(env.pack_v4().packed.copy()).view(torch.int32).cuda()
+    expected, _ = registry.step(frozen, u)
     _cache_expanded(frozen)
-    actual = frozen(u,o)
+    actual, _ = registry.step(frozen, u)
     assert torch.equal(actual.act,expected.act) and torch.equal(actual.tile,expected.tile)
     assert not hasattr(model, '_rollout_weights')
     file = publish(folder, model, 3)
     assert policy(file,'cuda').manifest['update'] == 3
     with file.open('ab') as f:
         f.write(b'changed')
-    with pytest.raises(ValueError,match='digest'):
+    with pytest.raises(ValueError,match='SHA-256'):
         policy(file,'cuda')
 
 
+@pytest.mark.cuda
 def test_frozen_isolation(folder):
     from dataclasses import replace
     cfg = replace(load_profile(CONFIG/'smoke'), eval_every=1, eval_pairs=1)
-    model = ApexActor(cfg.profile, seed=cfg.seed).cuda()
+    model = registry.build(cfg.profile, seed=cfg.seed, enabled_aux=cfg.enabled_aux).cuda()
     params = [x.detach().clone() for x in model.parameters()]
     before = random_state()
-    _evaluate(folder, cfg, model, 1, cp.digest(ACTOR))
-    _evaluate(folder, cfg, model, 1, cp.digest(ACTOR))
+    _evaluate(folder, cfg, model, 1, None)
+    _evaluate(folder, cfg, model, 1, None)
     after = random_state()
     assert before[0] == after[0]
     np.testing.assert_equal(before[1], after[1])
     assert all(torch.equal(x,y) for x,y in zip(before[2:],after[2:]))
     assert model.training and all(torch.equal(v,p) for v,p in zip(params,model.parameters()))
     result = json.loads((folder/'eval_metrics.jsonl').read_bytes())
-    assert result['opponent_sha256'] == cp.digest(ACTOR)
+    assert result['anchor'] == 'heuristic' and result['policies'][1]['strict_human_obs']
     a,b = result['results']
     assert a['seed'] == b['seed'] == cfg.eval_seed and a['decks'] == b['decks']
     assert a['blue'] == b['red'] and a['red'] == b['blue']
 
 
+@pytest.mark.cuda
 def test_sigint_checkpoint_and_auto_plot(folder):
     cfg = folder/'run.cfg'
-    cfg.write_text(f'@include "{CONFIG}/smoke/run.cfg"\n[run]\nprofile=apex_18m\nexport_every=1\ncheckpoint_every=50\n'
+    cfg.write_text(f'@include "{CONFIG}/smoke/run.cfg"\n[run]\ncheckpoint_every=50\n'
                    '[logging]\nauto_plot=true\n')
     run = folder/'run'
     with subprocess.Popen(['bash','scripts/run.sh','run','--config',cfg,'--run-dir',run,
@@ -138,6 +161,9 @@ def test_sigint_checkpoint_and_auto_plot(folder):
         assert child.returncode == 0, out
     _, saved = cp.load(run/'checkpoints', verify_only=True)
     assert saved['update'] == 1
-    exported = run/'pure_actor/actor_u000001.npz'
+    exported = run/'policies/actor_u000001.npz'
     assert policy(exported,'cpu').manifest['update'] == 1
-    assert {p.name for p in (run/'plots').glob('*.png')} == {'training.png','health.png'}
+    expected = {'behavior.png', 'belief.png', 'strength.png', 'value.png',
+                'performance.png', 'optimization.png'}
+    assert expected <= {p.name for p in (run/'plots').glob('*.png')}
+    assert (run/'analysis_heads'/exported.name).is_file()
