@@ -1,84 +1,24 @@
 """Immutable, physical-seat state. No module or cached weight owns episode data."""
-from dataclasses import dataclass, replace
-
 import torch
-
-from . import associative_memory as associative
-from .anci import PROFILE as ANCI, SMOOTH, LOOP
-from .rs_loop import PROFILE as RS_LOOP
-
-LOOP_DEPTHS = {LOOP:4, RS_LOOP:3}
 
 G_CHANNELS = 24
 GRU_PROFILE = 'rs_10m_gru'
 GRU_WIDTH = 384
 GRU_WIDTHS = {GRU_PROFILE: GRU_WIDTH, 'rs_3m_gru': 160}
 ECHO_WIDTH = 7  # slot, tile, public id, cost, form, even, submitted (WAIT included)
-# Keep the established full baseline last for callers selecting PROFILES[-1].
-FULL_PROFILES = (ANCI, *SMOOTH, *associative.PROFILES, RS_LOOP, 'rs_10m_full')
-PROFILES = ('apex_10m_echo', 'rs_10m_grid32', 'rs_10m_ema', *GRU_WIDTHS, *FULL_PROFILES)
-
-
-@dataclass(frozen=True)
-class State:
-    h_inv: torch.Tensor
-    h_l: torch.Tensor
-    h_r: torch.Tensor
-    g_prev: torch.Tensor
-    g_ema_fast: torch.Tensor
-    g_ema_slow: torch.Tensor
-    g_init: torch.Tensor
-    echo: torch.Tensor
-    orientation: torch.Tensor
-    mem: torch.Tensor | None = None
-
-    def __post_init__(self):
-        # vars(state) is the tensor-only wire format for rollout and graphs.
-        # Absent optional fields resolve to their class default without a slot.
-        if self.mem is None:
-            object.__delattr__(self, 'mem')
-
-    def gather_into(self, rows, dst, previously_used):
-        """Stage inference rows into fixed graph slots, clearing unused tails."""
-        n = len(rows)
-        for name, x in vars(self).items():
-            if x.numel():
-                slot = getattr(dst,name)
-                if n < previously_used:
-                    slot[n:previously_used].zero_()
-                torch.index_select(x,0,rows,out=slot[:n])
-
-    def scatter_from(self, rows, src):
-        """Inference only. The caller owns unique physical rows in this bank."""
-        for name, x in vars(self).items():
-            if x.numel():
-                x.index_copy_(0,rows,getattr(src,name)[:len(rows)])
-
-    def map(self, fn):
-        return State(**{k:fn(x) for k,x in vars(self).items()})
+PROFILES = tuple(GRU_WIDTHS)
 
 
 def state_schema(profile):
-    if profile not in PROFILES:
-        return {}
-    full = profile in FULL_PROFILES
-    grid = [32,18,G_CHANNELS] if profile in PROFILES[2:] else [0]
-    schema = dict(h_inv=[256 if full else 0], h_l=[128 if full else 0], h_r=[128 if full else 0],
-                g_prev=grid, g_ema_fast=grid, g_ema_slow=grid, g_init=[], echo=[ECHO_WIDTH], orientation=[])
-    if profile in GRU_WIDTHS:
-        schema['h_inv'] = [GRU_WIDTHS[profile]]
-    if profile in associative.PROFILES:
-        schema['mem'] = list(associative.SHAPE)
-    return schema
+    grid = [32,18,G_CHANNELS]
+    return dict(h_inv=[GRU_WIDTHS[profile]], g_prev=grid, g_ema_fast=grid, g_ema_slow=grid,
+                g_init=[], echo=[ECHO_WIDTH], orientation=[])
 
 
 def zero_state(profile, rows, device):
-    schema = state_schema(profile)
-    if not schema:
-        return None
     types = dict(g_init=torch.bool, echo=torch.int32, orientation=torch.int32)
-    return State(**{key:torch.zeros((rows,*shape), device=device, dtype=types.get(key, torch.float32))
-                    for key, shape in schema.items()})
+    return {key:torch.zeros((rows,*shape), device=device, dtype=types.get(key,torch.float32))
+            for key,shape in state_schema(profile).items()}
 
 
 def choose(mask, yes, no):
@@ -88,17 +28,15 @@ def choose(mask, yes, no):
 def reset_rows(state, mask):
     if state is None or mask is None:
         return state
-    return state.map(lambda x:choose(mask, x.new_zeros(()).expand_as(x), x))
+    return {k:choose(mask, torch.zeros_like(x), x) for k,x in state.items()}
 
 
 def gather_rows(state, rows):
-    return None if state is None else state.map(lambda x:x[rows])
+    return {k:x[rows] for k,x in state.items()}
 
 
 def scatter_rows(state, rows, update):
-    if state is None:
-        return None
-    return State(**{k:torch.index_copy(x,0,rows,getattr(update,k)) for k,x in vars(state).items()})
+    return {k:torch.index_copy(x,0,rows,update[k]) for k,x in state.items()}
 
 
 def mirror_echo(echo):
@@ -119,10 +57,10 @@ def mirror_grid(grid):
 def mirror_state(state):
     if state is None:
         return None
-    return replace(state, h_l=state.h_r, h_r=state.h_l, orientation=-state.orientation,
-                   g_prev=mirror_grid(state.g_prev), g_ema_fast=mirror_grid(state.g_ema_fast),
-                   g_ema_slow=mirror_grid(state.g_ema_slow), echo=mirror_echo(state.echo),
-                   mem=None if state.mem is None else associative.mirror(state.mem))
+    result = dict(state, orientation=-state['orientation'], echo=mirror_echo(state['echo']))
+    for key in ('g_prev','g_ema_fast','g_ema_slow'):
+        result[key] = mirror_grid(state[key])
+    return result
 
 
 def action_echo(packed, actions):
@@ -150,4 +88,4 @@ def record_action(state, packed, actions):
         return None
     echo = action_echo(packed, actions)
     direction = (mirror_echo(echo)[...,1]-echo[...,1]).sign()
-    return replace(state, echo=echo, orientation=torch.where(state.orientation == 0, direction, state.orientation))
+    return dict(state, echo=echo, orientation=torch.where(state['orientation'] == 0, direction, state['orientation']))
