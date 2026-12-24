@@ -11,7 +11,7 @@ from . import autoelo
 from .env.schema import Observation, match_protocol
 from .models.registry import A1
 from .profiles import output_dir
-from .publication import depth_options, observation_from_manifest, split_depth
+from .publication import observation_from_manifest
 from .training import checkpoint as cp
 
 HOLDOUT_SEEDS = (97301, 98301)
@@ -20,12 +20,10 @@ HOLDOUT_SEEDS = (97301, 98301)
 def _entries(policies):
     entries = {}
     for arg in policies:
-        source,depth = split_depth(arg)
+        source = str(arg)
         alias, sep, raw = source.partition('=')
         path = Path(raw if sep else alias).resolve()
         name = alias if sep else path.stem
-        if not sep and depth is not None:
-            name += f'#L{depth}'
         if not sep:
             for parent in path.parents:
                 if name not in entries:
@@ -42,7 +40,7 @@ def _entries(policies):
         entries[name] = dict(arm=name, update=doc['update'], elapsed=0., frames=None, gpu=None,
                              path=str(path), sha256=doc['npz_sha256'], manifest=cp.digest(meta),
                              observation=asdict(A1), architecture=doc['profile'],
-                             layout_sha256=doc.get('layout_sha256'),**depth_options(doc,depth))
+                             layout_sha256=doc['layout_sha256'])
     if len(entries) < 2:
         raise ValueError('At least two policies required')
     return entries
@@ -64,7 +62,7 @@ def run_suite(policies, work_dir, *, pool='core80', pairs=8, seed=7301, bootstra
     settings = autoelo._validate(dict(autoelo.DEFAULTS, eval_pool=pool, pairs=pairs, seed=seed,
         bootstrap=bootstrap, pool_envs=pool_envs, workers=workers, precision=precision,
         temperature=temperature, deck_matrix_pairs=sweep, recurrent_cuda_graphs=recurrent_cuda_graphs))
-    check_seeds(seed,max(pairs,30*sweep),allow_holdout=allow_holdout)
+    check_seeds(seed,max(pairs,36*sweep),allow_holdout=allow_holdout)
     if allow_holdout:
         settings['holdout_evaluation'] = True
     entries = _entries(policies)
@@ -81,7 +79,7 @@ def main(argv=None, *, final_freeze=False):
         parser.add_argument('--allow-final-holdout-freeze',action='store_true',dest='allow_holdout',
                             help='Final frozen evaluation only. Marks the entire result as holdout.')
     parser.add_argument('--no-recurrent-cuda-graphs',action='store_false',dest='recurrent_cuda_graphs')
-    parser.add_argument('policies', nargs='+', metavar='[NAME=]POLICY.npz[#L=N]')
+    parser.add_argument('policies', nargs='+', metavar='[NAME=]POLICY.npz')
     parser.add_argument('--work-dir', '--output', required=True, type=Path)
     parser.add_argument('--pool', choices=('classic6','core80'), default='core80')
     parser.add_argument('--deck-matrix-pairs', type=int, default=1)
