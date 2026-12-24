@@ -2,8 +2,8 @@
 import numpy as np
 import pytest
 
-from crrlv2.models import ApexActor, DualLaneCritic
-from crrlv2.training import Collector, RolloutConfig, collector
+from crrlv2.models import registry, DualLaneCritic
+from crrlv2.training import Collector, RolloutConfig
 from crrlv2.training.league import League
 from crrlv2.training.learner import host_params
 
@@ -30,37 +30,25 @@ def test_pairing_and_decayed_statistics():
     league._close(0, 2, c, 1)
     assert league.metrics()['sp_pairs'] == league.metrics()['pfsp_pairs'] == 1
     np.testing.assert_array_equal(league._stat[oid], [1, 1])
-    np.testing.assert_array_equal(league._arch_stat[d.arch_b, d.arch_a], [1, 1])
+    n = 1.995 if d.arch_a == d.arch_b else 1.
+    np.testing.assert_allclose(league._arch_stat[d.arch_b, d.arch_a], [n, n])
     for row, win in [(2, -1), (3, 1)]:
         league._close(0, row, league.matchmaker(0, row), win)
     np.testing.assert_allclose(league._stat[oid], [1.99, .99])
     assert not league._pins()
-    league._sharp_stat[oid][:] = [4, 1]
-    assert league._wr(oid) == pytest.approx(((1.99+4)/(5.99+8), 5.99))
-    other = league.register(_weights(2))
-    league._stat[other][:] = [20, 19]
-    n, s = np.array([5.99, 20]), np.array([1.99, 19])
-    m = (1-(s+4)/(n+8))**2.5+.08/np.sqrt(n+1)
-    np.testing.assert_allclose(league.probabilities(league.pool), .9*m/m.sum()+.05, rtol=1.e-14)
+    assert league._wr(oid) == pytest.approx(((.99+4)/(1.99+8), 1.99))
 
 
-def test_league_native_sharp_and_fault(monkeypatch):
-    league = League(642, 4, deck_pool='classic6', sharp_frac=1.)
-    a, c = ApexActor('apex_6m').cuda(), DualLaneCritic().cuda()
+@pytest.mark.cuda
+def test_league_native_and_fault():
+    league = League(642, 4, deck_pool='classic6')
+    a, c = registry.build('rs_3m_gru', enabled_aux=()).cuda(), DualLaneCritic().cuda()
     oid = league.register(host_params(a))
-    temperatures = []
-    original = collector.sharpen
-
-    def observe(act, tile, temperature):
-        temperatures.append(temperature)
-        return original(act, tile, temperature)
-
-    monkeypatch.setattr(collector, 'sharpen', observe)
-    with Collector(a, c, RolloutConfig(4, 4, workers=2), league=league) as col:
+    rollout = RolloutConfig(4, 4, workers=2, bptt_steps=2, enabled_aux=frozenset())
+    with Collector(a, c, rollout, league=league) as col:
         batch = col.collect()
-        assert batch.valid.all() and set(temperatures) == {.5}
+        assert batch.valid.all()
         assert sum(s.sp for s in league.active[0]) == league.n//2
-        assert all(s.sharp != s.sp for s in league.active[0])
         env = col.banks[0].env
         # Inject a fault before either leg ends, plus a rejected action in another pair.
         done, winner, fault = np.zeros((3, league.n), np.int32)
@@ -76,10 +64,9 @@ def test_league_native_sharp_and_fault(monkeypatch):
         league.advance(0, env, done, winner, fault, accepted)
         assert league.metrics()['fault_pairs'] == 2
         assert league.metrics()['pfsp_pairs'] == 1
-        np.testing.assert_array_equal(league._sharp_stat[oid], [1., .5])
-        assert not league._stat[oid].any()
+        np.testing.assert_array_equal(league._stat[oid], [1., .5])
         saved = league.state_dict()
-        fresh = League(642, 4, deck_pool='classic6', sharp_frac=1.)
+        fresh = League(642, 4, deck_pool='classic6')
         fresh.load_state_dict(saved)
         # New-games recovery intentionally discards all in-flight legs.
         assert fresh.metrics() == dict(league.metrics(), max_fifo_len=0, pending_pairs=0, oldest_pair_age=0)
@@ -111,102 +98,52 @@ def test_pool_limits_and_pinning():
     league._in_use[1][0].clear()
     league.register(_weights(41), 6800)
     assert league.metrics()['milestone_count'] == 8 and len(league.pool) == 40
-    exploiters = [league.register(_weights(100+i), i, kind='exploiter') for i in range(8)]
-    league._stat[exploiters[4]][:] = [100, 99]
-    league.register(_weights(108), kind='exploiter')
-    assert exploiters[4] not in league.pool and len(league.pool) == 48
-    assert league.metrics()['exploiter_count'] == 8
     league._in_use[0][1].update(league.pool)
-    assert league.register(_weights(109), kind='exploiter') == -1
     assert league.register(_weights(110)) == -1
 
 
-def test_hard_and_sharp_branches(monkeypatch):
-    league = League(16, 4, sharp_frac=.35)
-    hist = league.register(_weights(0), 5000)
-    hard = league.register(_weights(1), kind='exploiter')
-    easy = league.register(_weights(2), kind='exploiter')
-    league._stat[easy][:] = [100, 99]
-    candidates = []
-    pick = league._pick_from
-
-    def observe(ids):
-        candidates.append(tuple(ids))
-        return pick(ids)
-
-    monkeypatch.setattr(league, '_pick_from', observe)
-    sharp = 0
-    for _ in range(4000):
-        league._shards.clear()
-        sharp += league._pick_opponent(0, 0)[1]
-    assert set(candidates) == {(hard,), (hist, hard, easy)}
-    assert abs(candidates.count((hard,))/4000-.25) < .03
-    assert abs(sharp/4000-.35) < .03
-    league.exploiter_mode = True
-    candidates.clear()
-    for _ in range(100):
-        league._shards.clear()
-        league._pick_opponent(1, 0)
-    assert set(candidates) == {tuple(league.pool)}
+def test_balanced_quota_hard_and_uniform():
+    league = League(16, 4, pfsp_reuse_pairs=1)
+    hard, easy, previous, latest = [league.register(_weights(i), i) for i in range(4)]
+    league._stat[easy][:] = [1000, 999]
+    league._stat[hard][:] = [1000, 1]
+    rounds = np.array([league._balanced_draw() for _ in range(8000)]).reshape(-1, 4)
+    assert (rounds[:, :2] == [latest, previous]).all()
+    assert set(rounds[:, 2:].ravel()) == {hard, easy}
+    assert (rounds[:, 2] == hard).mean() > .98
+    assert (rounds[:, 3] == hard).mean() == pytest.approx(.50, abs=.04)
 
 
-def test_adaptive_threshold_and_weak_archetype(monkeypatch):
-    league = League(123, 4, adaptive_decks=True)
-    calls = []
-    pick = league._pick_deck_from_arch
-
-    def observe(groups, arch, **kwargs):
-        calls.append(arch)
-        return pick(groups, arch, **kwargs)
-
-    monkeypatch.setattr(league, '_pick_deck_from_arch', observe)
-    league._counts['pfsp_pairs'] = 199
-    for _ in range(100):
+def test_balanced_resume_two_independent_clocks():
+    league = League(16, 4)
+    for i in range(7):
+        league.register(_weights(i), i)
+    for _ in range(17):
+        league._balanced_draw()
         league._sample_decks()
-    assert not calls
-    league._counts['pfsp_pairs'] = 200
-    league._arch_stat[:, :, :] = [500., 500.]
-    league._arch_stat[3, :, 1] = 0.
-    first = []
-    for _ in range(3000):
-        before = len(calls)
+    saved = league.state_dict()
+    resumed = League(16, 4)
+    resumed.load_state_dict(saved)
+    assert [resumed._sample_decks() for _ in range(100)] == [league._sample_decks() for _ in range(100)]
+    for _ in range(25):
         league._sample_decks()
-        if len(calls) != before:
-            first.append(calls[before])
-    assert abs(len(first)/3000-.5) < .04
-    assert first.count(3) > len(first)*.55
+    assert [resumed._balanced_draw() for _ in range(500)] == [league._balanced_draw() for _ in range(500)]
+    with pytest.raises(ValueError, match='Incompatible'):
+        resumed.load_state_dict(dict(saved, schema=2))
 
 
-def test_classic6_adaptive_sampling(monkeypatch):
-    league = League(123, 4, deck_pool='classic6', adaptive_decks=True)
-    league._arch_stat[:,:,:] = [1e7,1e7]
-    league._arch_stat[0,:,1] = 0
-    league._arch_stat[:,6:,1] = 0
-    calls = []
-    pick = league._pick_deck_from_arch
-
-    def observe(groups, arch, **kwargs):
-        assert groups[arch] and 0 <= arch < 6
-        calls.append(arch)
-        return pick(groups,arch,**kwargs)
-
-    monkeypatch.setattr(league,'_pick_deck_from_arch',observe)
-    league._counts['pfsp_pairs'] = 199
-    for _ in range(100):
-        a,b = league._sample_decks()
-        assert a.card_ids != b.card_ids
-    assert not calls
-    league._counts['pfsp_pairs'] = 200
-    seen = set()
-    for _ in range(10000):
-        a,b = league._sample_decks()
-        assert a.card_ids != b.card_ids
-        seen.add((a.archetype_id,b.archetype_id))
-    assert len(seen) == 30 and set(calls) == set(range(6))
-    print('Classic6 samples 10000, adaptive',len(calls)//2,'ordered combinations',len(seen))
-    fixed = League(9,4,deck_pool='fixed',adaptive_decks=True)
-    fixed._counts['pfsp_pairs'] = 201
-    a,b = fixed._sample_decks()
+def test_classic6_independent_sampling_with_mirrors():
+    league = League(123, 4, deck_pool='classic6')
+    league._arch_stat[:, :, :] = [1e7, 1e7]
+    league._arch_stat[0, :, 1] = 0
+    league._counts['pfsp_pairs'] = 1000
+    counts = np.zeros((6, 6), dtype=int)
+    for _ in range(36_000):
+        a, b = league._sample_decks()
+        counts[a.archetype_id, b.archetype_id] += 1
+    assert counts.trace() / counts.sum() == pytest.approx(1/6, abs=.01)
+    np.testing.assert_allclose(counts, 1000, rtol=.16)
+    a, b = League(9, 4, deck_pool='fixed')._sample_decks()
     assert a == b
 
 
