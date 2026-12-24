@@ -3,33 +3,24 @@
 Only a forward or a single loss+backward is captured. No optimizer, RNG,
 transaction, schedule, environment state or per-update anchor lives in a graph.
 """
+from collections import Counter
+
 import torch
 
 from ..cuda_graph import capture
-from ..models.recurrent_state import State
 
-
-_OBS = ('packed', 'oracle', 'reset_before', 'prev_actions')
-_TARGET = ('valid', 'actions', 'old_logp', 'adv', 'g')
-_AUX = ('wdl', 'wdl_valid', 'opp_hand', 'opp_elx', 'delta_hp', 'delta_valid',
-        'spatial', 'spatial_valid')
+_OBS = ('packed','reset_before','prev_actions')
+_TARGET = ('valid','actions','old_logp','adv','g')
+_AUX = ('belief_valid','opp_deck','opp_cycle','opp_elixir')
 
 
 def _inputs(batch, keys):
-    if 'state' not in batch:
-        return {k:batch[k] for k in keys if k not in ('reset_before','prev_actions')}
-    inputs = {**{k:batch[k] for k in keys}, **vars(batch['state'])}
-    if 'think_loops' in batch:
-        inputs['think_loops'] = batch['think_loops']
-    return inputs
+    return {**{k:batch[k] for k in keys}, **{'state.'+k:v for k,v in batch['state'].items()}}
 
 
 def _arguments(slots):
-    # Rebuild only the state tensors present in this profile's static slots.
     args = slots.copy()
-    # All recurrent states include echo. Frozen rollout graphs have no reset mask.
-    if 'echo' in slots:
-        args['state'] = State(**{k:args.pop(k) for k in State.__annotations__ if k in args})
+    args['state'] = {k[6:]:args.pop(k) for k in slots if k.startswith('state.')}
     return args
 
 
@@ -78,11 +69,7 @@ class ActorGraphs:
         return True
 
     def backward(self, phase, b, counts, betas, anchor, first, fn):
-        keys = _TARGET if phase=='ppo' else ('valid','g') + tuple(k for k in _AUX if k in b)
-        if phase=='ppg' and 'belief_valid' in b:
-            keys += ('belief_valid',)
-        if getattr(self.actor,'aux_mode','legacy') != 'legacy':
-            keys += tuple(k for k in b if k.startswith(('wm_','bv_')) or k=='visible_hp_delta')
+        keys = (_TARGET if phase=='ppo' else ('valid','g')) + tuple(k for k in _AUX if k in b)
         inputs = _inputs(b,_OBS+keys)
         inputs['counts'] = counts
         if phase=='ppo':
@@ -108,35 +95,89 @@ class ActorGraphs:
 
 
 class FrozenGraph:
-    """Bank-independent scratch space. Every replay uploads *all* input state."""
-    def __init__(self, rows):
-        self.rows = rows
-        self.model = self.owner = self.capture = None
+    """Bank-independent frozen policy slot, replayed at exact batch sizes.
 
-    def step(self, model, packed, state):
+    All inference is serial on the collector stream. Consume the borrowed
+    outputs before the next replay. Per-shape captures keep independent pools.
+    """
+    def __init__(self, rows, budget_rows=0):
+        self.rows, self.budget = rows, budget_rows
+        self.model = self.owner = None
+        self.graphs = {}
+        self.sizes = Counter()
+        self.hits = self.misses = 0
+        self.preferred = None
+
+    @property
+    def capture(self):
+        return next(iter(self.graphs.values()), None)
+
+    def begin_rollout(self):
+        # The preceding collect has synchronized. Evict only at this boundary,
+        # never on a live graph output. A small batch saves roughly as much
+        # dispatch time as a large one at a fraction of its memory cost.
+        self.hits = self.misses = 0
+        if not self.budget:
+            return
+        sizes = self.sizes
+        self.sizes = Counter()
+        if sum(sizes.keys() | self.graphs.keys()) <= self.budget:
+            self.preferred = None
+            return
+        left = self.budget
+        self.preferred = set()
+        for n in sorted(sizes, key=lambda n: (sizes[n]/n, n in self.graphs), reverse=True):
+            if n <= left:
+                self.preferred.add(n)
+                left -= n
+        for n in self.graphs.keys() - self.preferred:
+            del self.graphs[n]
+
+    def _admit(self, n):
+        if not self.budget:
+            return not self.graphs
+        if self.preferred is not None:
+            return n in self.preferred
+        return sum(self.graphs) + n <= self.budget
+
+    def step(self, model, packed, state, indices=None):
         from copy import deepcopy
         from weakref import ref
         from ..models import registry
-        inputs = dict(packed=packed,**vars(state))
-        # A different batch size may select different BF16 kernels. Never pad
-        # recurrent rows: small rounding errors compound across decisions.
-        if self.capture is not None and (
-                self.model.cfg != model.cfg or self.model.mode != model.mode
-                or getattr(self.model,'think_loops_eval',None) != getattr(model,'think_loops_eval',None)
-                or self.capture.signature != _Graph.key(inputs)):
-            return registry.step(model,packed,None,state,auxiliary=False)
+        from ..models.registry import gather_rows
+        n = len(packed) if indices is None else len(indices)
+        # Padding changes GEMM dimensions and can alter recurrent BF16 decisions.
+        compatible = self.model is None or (
+            self.model.cfg == model.cfg and self.model.mode == model.mode)
+        graph = self.graphs.get(n)
+        if compatible and n <= self.rows:
+            self.sizes[n] += 1
+        if not compatible or n > self.rows or (graph is None and not self._admit(n)):
+            self.misses += 1
+            if indices is not None:
+                packed, state = packed[indices], gather_rows(state,indices)
+            return registry.step(model,packed,state)
         if self.model is None:
             self.model = deepcopy(model)
             self.owner = ref(model)
         if self.owner() is not model:
-            # Only the private graph slot changes. The sources stay immutable.
+            # All graphs see the same private weight addresses. Sources stay immutable.
             dst, src = self.model._rollout_weights, model._rollout_weights
             torch._foreach_copy_(list(dst.values()),[src[k] for k in dst])
-            self.model.p['0_input/ids'].copy_(model.p['0_input/ids'])
             self.owner = ref(model)
-        if self.capture is None:
+        if graph is None:
+            x, sub = packed, state
+            if indices is not None:
+                x, sub = packed[indices], gather_rows(state,indices)
             def forward(b):
-                return registry.step(self.model,b['packed'],None,b['state'],auxiliary=False)
-            self.capture = _Graph(forward,inputs)
-        # The caller scatters these borrowed views before the next invocation.
-        return self.capture.replay(inputs)
+                return registry.step(self.model,b['packed'],b['state'])
+            graph = _Graph(forward,_inputs(dict(packed=x,state=sub),('packed',)))
+            self.graphs[n] = graph
+        self.hits += 1
+        if indices is None:
+            return graph.replay(_inputs(dict(packed=packed,state=state),('packed',)))
+        torch.index_select(packed,0,indices,out=graph.slots['packed'])
+        for key,x in state.items():
+            torch.index_select(x,0,indices,out=graph.slots['state.'+key])
+        graph.graph.replay()
+        return graph.outputs
