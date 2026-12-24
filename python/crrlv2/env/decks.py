@@ -262,6 +262,20 @@ def check_classic():
     return len(costs)
 
 
+def draw_mixed(rng, **filters):
+    """Sample the tier, deck and possible mutation independently for each seat."""
+    tier = rng.random()
+    rows = classic_core_80() if tier < .30 else load_decks()
+    deck = rows[rng.integers(len(rows))]
+    if tier >= .90:
+        try:
+            deck = mutate_one(deck, rng, **filters)
+        except ValueError as exc:
+            if not str(exc).startswith('no legal role-preserving proposal'):
+                raise
+    return deck
+
+
 def sample_pair(pool, rng, *, deck='xbow', exclude7=None, exclude8=None):
     if pool not in POOLS:
         raise ValueError(pool)
@@ -279,23 +293,18 @@ def sample_pair(pool, rng, *, deck='xbow', exclude7=None, exclude8=None):
             except ValueError:
                 continue
             rows.append(d)
+        if not rows:
+            raise ValueError('Exclusions leave no decks')
+        i, j = rng.integers(len(rows), size=2)
+        return rows[i], rows[j]
+    if pool == 'mixed900':
+        pair = draw_mixed(rng, **filters), draw_mixed(rng, **filters)
     else:
-        tier = rng.random() if pool == 'mixed900' else (0 if pool == 'core80' else .5)
-        rows = classic_core_80() if tier < .30 else load_decks()
-    if len(rows) < 2:
-        raise ValueError('Exclusions leave fewer than two decks')
-    i, j = rng.integers(len(rows)), rng.integers(len(rows)-1)
-    pair = (rows[i], rows[j + int(j >= i)])
-    if not training:
-        return pair
+        rows = classic_core_80() if pool == 'core80' else load_decks()
+        i, j = rng.integers(len(rows), size=2)
+        pair = rows[i], rows[j]
     result = []
     for d in pair:
-        if tier >= .90:
-            try:
-                d = mutate_one(d, rng, **filters)
-            except ValueError as e:
-                if not str(e).startswith('no legal role-preserving proposal'):
-                    raise
         validate(d, **filters)
         result.append(DeckSpecV2(d.card_ids, deck_id=d.deck_id, archetype_id=d.archetype_id,
                                   avg_elixir=sum(int(_schema().v2_card_cost[c]) for c in d.card_ids)/8))
