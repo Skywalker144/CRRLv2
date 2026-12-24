@@ -1,5 +1,4 @@
 """Synchronous single-GPU trainer. Checkpoints resume into fresh paired games."""
-from dataclasses import asdict
 from contextlib import contextmanager
 import json
 import math
@@ -10,15 +9,13 @@ import shutil
 from uuid import uuid4
 from tempfile import TemporaryDirectory
 from time import perf_counter
-from zipfile import BadZipFile
 
 import numpy as np
 import torch
 
 from ..snapshot import capture_source, record_resume
-from ..models import ApexActor, ApexConfig, DualLaneCritic
-from ..models.registry import A1, build, profile_name, public_parameter_keys
-from ..models.export import AUX_KEYS, export_actor
+from ..models import DualLaneCritic
+from ..models.registry import build, profile_name, public_parameter_keys, parameter_map
 from ..publication import a1_snapshot, observation_from_manifest, publish, check_opponent
 from ..provenance import effective_config, fingerprints, identity, lease, reconcile, validate_identity
 from . import checkpoint as cp
@@ -33,20 +30,14 @@ from .rng import RNG_VERSION
 
 def _actions(b):
     data = {k: getattr(b, k).cpu().numpy() for k in ('actions', 'accepted', 'action_info', 'hand_cost_u16')}
-    # Read f22 (base ID / 256) from the chosen delayed hand token. Transfer
-    # one byte per learner, including the second seat of self-play games.
-    slot = b.actions[...,0]
-    word = 384 + 32*slot.long().clamp(1,4) + 22//2
-    bits = b.packed[:,:,:slot.size(2)].gather(-1,word[...,None]).squeeze(-1)
-    ids = ((bits << 16).view(torch.float32)*256).to(torch.uint8).cpu().numpy()
-    accepted = data['accepted']
-    e = accepted.shape[2]
-    ids[...,:e] *= accepted[...,0]
-    ids[...,e:] *= accepted[...,:ids.shape[2]-e,1]
-    data['card_id'] = ids
-    # Existing intent metrics retain stale samples. play_by_card counts
-    # accepted card submissions only (rejected seats have ID zero).
-    data['accepted'] = accepted | b.stale_rejected.cpu().numpy()
+    # Delayed hand f22 is base ID / 256. Count legal opportunities separately
+    # from sampled intents and actual successful submissions.
+    packed = b.packed[:, :, :b.actions.size(2)]
+    ids = ((packed[..., 427:555:32] << 16).view(torch.float32)*256).to(torch.uint8)
+    data['hand_ids'] = ids.masked_fill((packed[...,1:5]&65536)==0,0).cpu().numpy()
+    data['previous_slots'] = b.prev_actions[...,0].cpu().numpy()
+    data['stale'] = b.stale_rejected.cpu().numpy()
+    data['accepted'] = data['accepted'] | data['stale']
     return opening(dict(data, fault=b.faults.cpu().numpy()))
 
 
@@ -81,7 +72,7 @@ def _restore(root, learner, league, replay, config, hashes):
     col = state['collector']
     if (col['rng_version'] != RNG_VERSION or col['seed'] != config['seed'] or
             league.update != learner.update_index or index['update'] != learner.update_index or
-            league.frames != learner.frames or col['clocks'] != [league.update*config['ticks']//2]*2):
+            league.frames != learner.frames or col['clocks'] != [league.update*config['rollout_steps_per_env']]*2):
         raise ValueError('Inconsistent checkpoint clocks')
     _restore_rng(state['random'])
     print(json.dumps(dict(event='resumed', restart='new-games', update=league.update,
@@ -104,56 +95,66 @@ def graceful_stop():
             signal.signal(sig, previous)
 
 
-def _prune_actors(folder, limit, milestone):
-    if not limit:
-        return
-    archives = sorted((int(p.stem[7:]), p) for p in folder.glob('actor_u*.npz')
-                      if p.stem[7:].isdigit())
-    for u, path in archives[:-limit]:
-        if milestone and u % milestone == 0:
-            continue
-        path.with_suffix('.json').unlink(missing_ok=True)
-        path.unlink(missing_ok=True)
+def _policy_weights(actor):
+    """Frozen opponents play from the policy, never the training heads."""
+    public = public_parameter_keys(actor)
+    return {k: v.detach().cpu().numpy() for k, v in parameter_map(actor).items() if k in public}
 
 
-def _export(folder, cfg, actor, update, *, recover=False):
-    if not update or not cfg.export_every or update % cfg.export_every:
-        return None
-    path = folder/'pure_actor'/f'actor_u{update:06d}.npz'
-    valid = False
-    if recover:
-        try:
-            restored = ApexActor.from_npz(path)
-            valid = restored.update == update and all(
-                torch.equal(v.detach().cpu(), restored.p[k]) for k,v in actor.p.items() if k not in AUX_KEYS)
-        except (OSError, ValueError, TypeError, KeyError, BadZipFile, EOFError):
-            pass
-    if not valid:
-        export_actor(path, actor, update=update)
-    _prune_actors(path.parent, cfg.max_pure_actors, cfg.export_milestone_every)
-    return path
-
-
-def _evaluate(folder, cfg, actor, update, opponent_sha):
+def _evaluate(folder, cfg, actor, update, opponent_sha, ladder_id=None):
     from ..evaluation import frozen_match
     file = folder/'eval_metrics.jsonl'
-    previous = file.read_bytes() if file.exists() else b''
-    if any(json.loads(line)['update'] == update for line in previous.splitlines()):
+    rows = [json.loads(line) for line in file.read_bytes().splitlines()] if file.exists() else []
+    row = next((r for r in rows if r['update']==update), None)
+    if row is not None and (not cfg.elo_ladder or 'global_elo' in row):
         return
-    if cfg.export_every and update % cfg.export_every == 0:
-        path = folder/'pure_actor'/f'actor_u{update:06d}.npz'
-        row = frozen_match(cfg, path, opponent_sha, update)
+
+    def persist():
+        cp.atomic(file,b''.join(cp.canonical(r)+b'\n' for r in rows))
+
+    if cfg.elo_ladder:
+        from ..global_elo import measure
+        # Retain exactly the published eval policies for subsequent nearest-neighbor edges.
+        path = publish(folder/'elo'/'policies',actor,update)
+        if row is None:
+            row = frozen_match(cfg,path,opponent_sha,update)
+            rows.append(row)
+            persist()  # A failed Elo edge must not discard a completed bot match.
+        if cp.digest(path) != row['actor_sha256']:
+            raise ValueError('Evaluation actor drift on retry')
+        elo = measure(cfg,folder,path,update,rows,ladder_id)
+        row['global_elo'] = elo
+        row['total_seconds'] = row.get('total_seconds',row['seconds']) + elo['seconds']
+        persist()
+        print(json.dumps(dict(event='global_elo',update=update,**{k: elo[k] for k in
+              ('rating', 'ci95', 'pairs', 'seconds', 'ladder_id') if k in elo})), flush=True)
     else:
-        with TemporaryDirectory(dir=folder, prefix='.evaluation-') as temp:
-            path = publish(temp, actor, update)
-            row = frozen_match(cfg, path, opponent_sha, update)
+        with TemporaryDirectory(dir=folder,prefix='.evaluation-') as temp:
+            path = publish(temp,actor,update)
+            row = frozen_match(cfg,path,opponent_sha,update)
             row['policies'][0]['name'] = f'{cfg.eval_temperature}@{path.name}'
-    cp.atomic(file, previous+cp.canonical(row)+b'\n')
+        rows.append(row)
+        persist()
     for result in (row, row.get('heuristic')):
         if result is not None:
             print(json.dumps(dict(event='evaluated', **{k: result[k] for k in
                   ('update', 'anchor', 'seconds', 'opponent_sha256', 'wins', 'draws', 'losses', 'score')
                   if k in result})), flush=True)
+
+
+def _probe(folder, cfg, actor, critic, update):
+    from ..monitoring import fixed_probe
+    path = folder/'probe_metrics.jsonl'
+    raw = path.read_bytes() if path.exists() else b''
+    rows = [json.loads(line) for line in raw.splitlines()]
+    if any(r['update']==update for r in rows):
+        return
+    report = fixed_probe(cfg, actor, critic)
+    if rows and rows[0]['trajectory_sha256'] != report['trajectory_sha256']:
+        raise ValueError('Fixed probe trajectory changed')
+    cp.atomic(path, raw+cp.canonical(dict(update=update,**report))+b'\n')
+    print(json.dumps(dict(event='probe',update=update,seconds=report['seconds'],
+                          trajectory=report['trajectory_sha256'])),flush=True)
 
 
 def _optional(folder, update, stage, fn, *args):
@@ -182,14 +183,15 @@ def _plot(folder):
 def _telemetry(row, start, learned):
     end = perf_counter()
     row.update(wall_s=end-start, commit_s=end-learned)
-    row['learner_sps'] = row['targets']['valid_seats']/row['wall_s']
-    row['total_sps'] = 2*row['targets']['engine_steps']/row['wall_s']
+    row['training_frames_per_second'] = row['targets']['valid_seats']/row['wall_s']
+    row['free_decisions_per_second'] = row['actions']['free']/row['wall_s']
+    row['all_player_decisions_per_second'] = 2*row['targets']['engine_steps']/row['wall_s']
 
 
 def train(cfg, run_dir, *, updates=None, max_hours=None, resume=False, weights=None,
-          inject_exploiter=(), shared_init=None, publish_history=False):
-    if resume and (weights or inject_exploiter):
-        raise ValueError('resume requires an unchanged initialization and opponent pool')
+          shared_init=None, publish_history=True):
+    if resume and weights:
+        raise ValueError('resume requires an unchanged initialization')
     if updates is None:
         updates = cfg.updates or None
     if max_hours is None:
@@ -201,16 +203,11 @@ def train(cfg, run_dir, *, updates=None, max_hours=None, resume=False, weights=N
     if updates is not None and updates < 1:
         raise ValueError('Expected positive update count')
     with lease(run_dir) as folder, graceful_stop() as stopping:
-        return _train(cfg, folder, updates, resume, weights, inject_exploiter,
+        return _train(cfg, folder, updates, resume, weights,
                       max_hours, stopping, shared_init, publish_history)
 
 
-def _league_schedule(league, cfg, frames):
-    league.sharp_frac = cfg.sharp_frac if frames >= cfg.sharp_start_frames else 0.
-    league.adaptive_decks = cfg.adaptive_decks and frames >= cfg.adaptive_start_frames
-
-
-def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stopping,
+def _train(cfg, folder, updates, resume, weights, max_hours, stopping,
            shared_init, publish_history):
     hashes = fingerprints(cfg)
     if cfg.eval_every and cfg.eval_opponent:
@@ -240,9 +237,9 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
         if cp.initial_head(folder) is not None:
             raise FileExistsError('Existing run, use --resume or another run directory')
         if root.exists():
-            # Isolate legacy partial writes without deleting unknown files.
+            # Isolate partial writes without deleting unknown files.
             root.rename(folder/f'.checkpoints.orphan-{uuid4().hex}')
-        doc = identity(cfg, hashes, weights, exploiters)
+        doc = identity(cfg, hashes, weights)
     config = doc['config']
     hashes = dict(hashes, run_id=doc['run_id'])
     random.seed(cfg.seed)
@@ -255,57 +252,45 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
     else:
         capture_source(folder, config_dict=dict(config, updates=updates or 0, max_hours=max_hours or 0.))
     a_seed, c_seed = np.random.SeedSequence(cfg.seed).spawn(2)
-    if weights and cfg.observation != A1:
-        actor = ApexActor.from_npz(weights, seed=a_seed, **asdict(cfg.observation))
-        if actor.cfg != ApexConfig(cfg.profile):
-            raise ValueError('weights profile mismatch')
-    else:
-        actor = build(cfg.profile, seed=a_seed, wait_bias_init=cfg.wait_bias_init, **asdict(cfg.observation))
-        if weights:
-            imported = a1_snapshot(weights,actor)
-            with torch.no_grad():
-                for key in public_parameter_keys(actor):
-                    actor.p[key].copy_(imported.model.p[key])
-            del imported
+    actor = build(cfg.profile, seed=a_seed, wait_bias_init=cfg.wait_bias_init,
+                  observation=cfg.observation, enabled_aux=cfg.enabled_aux)
     critic = DualLaneCritic(seed=c_seed)
+    if weights:
+        imported = a1_snapshot(weights, actor)
+        with torch.no_grad():
+            current, source = parameter_map(actor), parameter_map(imported.model)
+            for key in public_parameter_keys(actor):
+                current[key].copy_(source[key])
+        del imported
     if shared_init and not resume:
-        load_params(actor, shared['actor'])
+        # Shared random policy and Critic. Each arm keeps its own optional heads and wait bias.
+        start = dict(shared['actor'])
+        if start.keys() != public_parameter_keys(actor):
+            raise ValueError('Invalid shared policy layout')
+        start['4_heads/wait_bias'] = np.full_like(start['4_heads/wait_bias'], cfg.wait_bias_init)
+        load_params(actor, {**host_params(actor), **start})
         load_params(critic, shared['critic'])
         del shared
-    if not resume and shared_init:
-        # Shared random initialization uses this arm’s bias. Imported weights keep their learned bias.
-        with torch.no_grad():
-            actor.p['4_heads/wait_bias'].fill_(cfg.wait_bias_init)
     actor.cuda()
     critic.cuda()
     learner = Learner(actor, critic, **cfg.learner())
-    replay = TerminalReplay(seed=cfg.seed)
+    replay = TerminalReplay(cfg.replay_capacity, stride=cfg.replay_stride, seed=cfg.seed)
     league = League(cfg.seed, cfg.envs_per_chip, deck_pool=cfg.pool, deck=cfg.deck,
                     history_every=cfg.snapshot_every, exclude7=cfg.exclude7, exclude8=cfg.exclude8,
+                    self_play_frac=cfg.self_play_frac, pfsp_prior_pairs=cfg.pfsp_prior_pairs,
+                    pfsp_score_decay=cfg.pfsp_score_decay, pfsp_matchup_decay=cfg.pfsp_matchup_decay,
+                    pfsp_reuse_pairs=cfg.pfsp_reuse_pairs, history_limit=cfg.history_limit,
+                    milestone_limit=cfg.milestone_limit, milestone_every_updates=cfg.milestone_every_updates,
                     max_pending_pairs_per_slot=cfg.max_pending_pairs_per_slot,
-                    max_pair_age_updates=cfg.max_pair_age_updates, adaptive_min_pairs=cfg.adaptive_min_pairs,
-                    matchup_curriculum=cfg.matchup_curriculum, matchup_uniform_frac=cfg.matchup_uniform_frac,
-                    matchup_max_share=cfg.matchup_max_share, br_mode=cfg.br_mode,
-                    br_target_frac=cfg.br_target_frac, br_history_frac=cfg.br_history_frac,
-                    br_self_frac=cfg.br_self_frac, opponent_manifest=cfg.opponent_manifest,
-                    exploiter_frac=cfg.exploiter_frac, opponent_sampling=cfg.opponent_sampling)
+                    max_pair_age_updates=cfg.max_pair_age_updates)
     clocks = (0, 0)
     health = Health(folder)
-    admissions_pending = False
     if resume:
         clocks, index = _restore(root, learner, league, replay, config, hashes)
         health.rows = reconcile(folder, learner.update_index, cp.read_metrics(root, index),
                                 run_id=doc['run_id'])
-        _export(folder, cfg, actor, learner.update_index, recover=True)
-        admissions_pending = bool(league.ingest_manifest(actor))
     else:
-        if not cfg.br_mode:
-            league.register(host_params(actor), 0)
-        for path in exploiters:
-            league.register_exploiter(path,actor)
-        league.ingest_manifest(actor)
-        if cfg.br_mode and not league.pool:
-            raise ValueError('BR mode needs --inject-exploiter or an admitted manifest target')
+        league.register(_policy_weights(actor), 0)
         # The private staging directory is never considered a committed generation.
         stage = folder/'.checkpoints.u0'
         if stage.exists():
@@ -315,6 +300,12 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
         stage.rename(root)
         cp._durable(folder)
         cp.atomic(manifest, cp.canonical(doc))
+    if cfg.eval_every and cfg.elo_ladder == 'joint':
+        origin = folder/'elo'/'policies'/'actor_u000000.npz'
+        if learner.update_index == 0:
+            publish(origin.parent, actor, 0)
+        elif not origin.exists() or not origin.with_suffix('.json').exists():
+            raise ValueError('Missing joint Elo origin for resume')
     if publish_history:
         prefix = folder/'policies'/f'actor_u{learner.update_index:06d}.npz'
         if not resume or not prefix.exists() or not prefix.with_suffix('.json').exists():
@@ -322,15 +313,17 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
         else:
             meta = json.loads(prefix.with_suffix('.json').read_bytes())
             if (cp.digest(prefix) != meta['npz_sha256'] or meta['update'] != learner.update_index
-                    or meta['profile'] != actor.cfg.name or observation_from_manifest(meta) != cfg.observation):
+                    or meta['profile'] != profile_name(actor) or observation_from_manifest(meta) != cfg.observation):
                 raise ValueError('Published checkpoint policy digest or contract mismatch')
     if resume and learner.update_index:
         u = learner.update_index
-        if cfg.eval_every and u % cfg.eval_every == 0:
-            _optional(folder, u, 'evaluation', _evaluate, folder, cfg, actor, u, hashes.get('eval_npz'))
+        retry_elo = cfg.elo_ladder and (folder/'elo'/'policies'/f'actor_u{u:06d}.npz').exists()
+        if cfg.eval_every and (u % cfg.eval_every == 0 or retry_elo):
+            _optional(folder, u, 'evaluation', _evaluate, folder, cfg, actor, u, hashes.get('eval_npz'), hashes.get('elo_ladder'))
+            if cfg.probe_games and u % cfg.eval_every == 0:
+                _optional(folder, u, 'probe', _probe, folder, cfg, actor, critic, u)
         if cfg.auto_plot:
             _optional(folder, u, 'plot', _plot, folder)
-    _league_schedule(league, cfg, learner.frames)
     limit = learner.update_index+updates if updates else None
     print(json.dumps(dict(event='ready', run_id=doc['run_id'], config=config,
                           gpu=torch.cuda.get_device_name(), clocks=clocks)), flush=True)
@@ -338,17 +331,12 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
     with Collector(actor, critic, cfg.rollout(), league=league, clocks=clocks) as collector:
         while learner.frames < cfg.total_frames and (limit is None or learner.update_index < limit):
             start = perf_counter()
-            _league_schedule(league, cfg, learner.frames)
-            batch = collector.collect(think_loops=learner.next_depth()) if learner.thinking else collector.collect()
+            batch = collector.collect()
             collected = perf_counter()
             actions = _actions(batch)
             actor_b, critic_b, targets = prepare_targets(
                 batch, replay, seed=np.random.SeedSequence([cfg.seed, learner.update_index, 0x5245]),
-                critic_k=cfg.macro_ticks//2, need_aux=learner.need_aux(), spr_ema=learner.spr_ema,
                 **cfg.targets())
-            if cfg.critic_ghost_horizon != 60:
-                targets.update(critic_ghost_horizon=cfg.critic_ghost_horizon,
-                               PrivCritic='Yes' if cfg.critic_ghost_horizon else 'NoGhost')
             del batch
             torch.cuda.synchronize()
             prepared = perf_counter()
@@ -356,14 +344,7 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
             del actor_b, critic_b
             learned = perf_counter()
             u = learner.update_index
-            league.commit(host_params(actor) if u % cfg.snapshot_every == 0 else None, u, learner.frames)
-            if cfg.opponent_manifest:
-                try:
-                    admitted = league.ingest_manifest(actor)
-                    admissions_pending |= bool(admitted)
-                except (ValueError, KeyError, OSError, BadZipFile) as exc:
-                    # A partially published file cannot mutate the live pool.
-                    print(json.dumps(dict(event='manifest_rejected', update=u, reason=str(exc))),flush=True)
+            league.commit(_policy_weights(actor) if u % cfg.snapshot_every == 0 else None, u, learner.frames)
             alloc, reserve = torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()
             row = dict(update=u, frames=learner.frames, run_id=doc['run_id'], backend='cuda',
                        profile=cfg.profile, wall_s=learned-start, rollout_s=collected-start,
@@ -375,23 +356,27 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
                        league=league.metrics(), clocks=collector.state_dict()['clocks'],
                        optimizer_steps={k: opt.t for k, opt in learner.optimizers.items()},
                        checkpoint=None)
+            row['actions']['wasted_elixir_per_minute'] = (
+                collector.metrics['wasted_elixir'] * 240 / max(targets['valid_seats'], 1))
+            factor = cfg.equivalent_5090_factor or (1. if '5090' in collector.metrics['gpu'] else None)
+            if factor:
+                row['equivalent_5090_factor'] = factor
             gate = health.preview(row)
             if gate['failures']:
                 health.record(row)
                 raise RuntimeError(gate['failures'])
             final = bool(stopping or u == limit or learner.frames >= cfg.total_frames
                          or perf_counter() >= deadline)
-            evaluate = bool(cfg.eval_every and u % cfg.eval_every == 0)
+            # A wall-clock budget rarely lands on an evaluation boundary.
+            evaluate = bool(cfg.eval_every and (u % cfg.eval_every == 0 or
+                                                 (cfg.elo_ladder and final and not stopping)))
             snapshot = u % cfg.snapshot_every == 0
-            export = cfg.export_every and u % cfg.export_every == 0
-            if admissions_pending or final or evaluate or snapshot or export or u % cfg.checkpoint_every == 0:
-                admissions_pending = False
+            if final or evaluate or snapshot or u % cfg.checkpoint_every == 0:
                 _telemetry(row, start, learned)
                 row['checkpoint'] = _save(root, learner, league, replay, collector, config, hashes,
                                           health.prepare(row))
                 if publish_history:
                     publish(folder/'policies', actor, u)
-                _export(folder, cfg, actor, u)
             _telemetry(row, start, learned)
             record = health.prepare(row)
             if row['checkpoint']:
@@ -401,7 +386,9 @@ def _train(cfg, folder, updates, resume, weights, exploiters, max_hours, stoppin
                                   reserved=row['peak_reserved_gib'], league=row['league'],
                                   replay=len(replay), faults=targets['engine_faults']), allow_nan=False), flush=True)
             if evaluate:
-                _optional(folder, u, 'evaluation', _evaluate, folder, cfg, actor, u, hashes.get('eval_npz'))
+                _optional(folder, u, 'evaluation', _evaluate, folder, cfg, actor, u, hashes.get('eval_npz'), hashes.get('elo_ladder'))
+                if cfg.probe_games and u % cfg.eval_every == 0:
+                    _optional(folder, u, 'probe', _probe, folder, cfg, actor, critic, u)
             if cfg.auto_plot and (snapshot or evaluate or final or row['checkpoint']):
                 _optional(folder, u, 'plot', _plot, folder)
             if final or stopping or perf_counter() >= deadline:
