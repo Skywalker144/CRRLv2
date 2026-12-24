@@ -1,6 +1,4 @@
-"""Trainable policy and privileged value model."""
-
-from .apex import ApexActor, ApexConfig
+"""Public recurrent policy and privileged value network."""
+from .apex import ActorOutput
 from .critic import DualLaneCritic
-
-__all__ = ['ApexActor', 'ApexConfig', 'DualLaneCritic']
+from .recurrent_actor import RecurrentActor
