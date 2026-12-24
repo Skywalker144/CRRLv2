@@ -4,38 +4,36 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from ..models.recurrent_state import ECHO_WIDTH, gather_rows
+from ..policy import distribution
+from ..models import registry
 
 
 class SequenceRollout:
-    def __init__(self, cfg, device, *, think_loops=None):
-        self.length = cfg.seq_len
+    def __init__(self, cfg, device):
+        self.length = cfg.bptt_steps
         self.envs = getattr(cfg,'envs_per_chip',None)
-        self.think_loops = think_loops
-        if think_loops is not None:
-            self.depth = torch.tensor(think_loops,device=device,dtype=torch.int32)
         shape = (4,cfg.ticks,cfg.learners)
         self.reset_before = torch.empty(shape, device=device, dtype=torch.bool)
-        self.prev_actions = torch.empty((*shape,ECHO_WIDTH), device=device, dtype=torch.int32)
+        self.prev_actions = torch.empty((*shape,registry.ACTION_HISTORY_WIDTH), device=device, dtype=torch.int32)
         self.starts = {}
 
     def save(self, t, state, reset):
         if (t//2) % self.length == 0:
             # Collector states are immutable and never part of an autograd graph.
-            self.starts[t] = state.map(torch.Tensor.detach)
+            self.starts[t] = {k:x.detach() for k,x in state.items()}
         self.reset_before[:,t].copy_(reset.view(4,-1))
-        self.prev_actions[:,t].copy_(state.echo.view(4,-1,ECHO_WIDTH))
+        self.prev_actions[:,t].copy_(registry.previous_actions(state).view(4,-1,registry.ACTION_HISTORY_WIDTH))
 
 
 def check_shards(cfg, macro, micro):
-    length = cfg.seq_len
+    length = cfg.bptt_steps
     if macro < 1 or length % macro or (cfg.ticks//2) % length:
-        raise ValueError('Long seq_len must be a macro multiple dividing a bank rollout')
+        raise ValueError('Long bptt_steps must divide rollout_steps_per_env and be a multiple of the PPO minibatch length')
     shards = length//macro
     if any(count % (2*shards) for count in (cfg.self_play, cfg.envs_per_chip-cfg.self_play)):
         raise ValueError('Seat shards require equal numbers of opening pairs per chip and role')
     if micro <= 0 or micro % length or (4*cfg.learners*macro) % micro:
-        raise ValueError('actor_micro must contain whole sequences and divide the macro')
+        raise ValueError('actor_microbatch_size must contain whole sequences and divide the PPO minibatch')
 
 
 @dataclass(frozen=True)
@@ -67,17 +65,17 @@ def _shards(ticks, macro, length, rng, tape):
     return result
 
 
-def groups(ticks, macro, seq_len, rng, tape=None):
+def groups(ticks, macro, bptt_steps, rng, tape=None):
     """Shuffle intact chunks. Pair any two short bank tails before shuffling macros."""
-    if seq_len > macro and tape is not None:
-        return _shards(ticks,macro,seq_len,rng,tape)
-    if ticks%2 or ticks%macro or macro%seq_len:
+    if bptt_steps > macro and tape is not None:
+        return _shards(ticks,macro,bptt_steps,rng,tape)
+    if ticks%2 or ticks%macro or macro%bptt_steps:
         raise ValueError('Sequence length must divide the macro and macro must divide rollout')
     full, tail = [], []
     for bank in range(2):
-        for start in range(bank,ticks,2*seq_len):
-            chunk = np.arange(start,min(ticks,start+2*seq_len),2)
-            (full if len(chunk)==seq_len else tail).append(chunk)
+        for start in range(bank,ticks,2*bptt_steps):
+            chunk = np.arange(start,min(ticks,start+2*bptt_steps),2)
+            (full if len(chunk)==bptt_steps else tail).append(chunk)
     rng.shuffle(full)
     ordered = np.concatenate(full+tail).reshape(-1,macro)
     return list(rng.permutation(ordered))
@@ -86,11 +84,9 @@ def groups(ticks, macro, seq_len, rng, tape=None):
 def _batch(data, index, initial, rows):
     sequences = data['sequences']
     b = {key:v[index].flatten(0,1) for key,v in data.items() if key != 'sequences'}
-    b['state'] = gather_rows(initial,rows)
+    b['state'] = registry.gather_rows(initial,rows)
     b['prev_actions'] = sequences.prev_actions[index]
     b['reset_before'] = sequences.reset_before[index]
-    if getattr(sequences,'think_loops',None) is not None:
-        b['think_loops'] = sequences.depth
     return b
 
 
@@ -124,14 +120,9 @@ def microbatches(data, ticks, size):
             yield _batch(data,index,initial,slice(i,stop))
 
 
-def forward(model, b, auxiliary, **opts):
-    if 'state' not in b:
-        return model(b['packed'],b['oracle'],auxiliary=auxiliary)
+def forward(model, b, enabled_aux=(), *, penalty=False):
+    """Recurrent states are opaque. Replay the public action history in seat order."""
     shape = b['reset_before'].shape
-    if 'think_loops' in b:
-        opts['think_loops'] = b['think_loops']
-    if auxiliary and ('wm_valid' in b or 'bv_cycle' in b):
-        opts['return_features'] = True
-    out,_ = model(b['packed'].unflatten(0,shape), b['oracle'].unflatten(0,shape), state=b['state'],
-                  reset_before=b['reset_before'], prev_actions=b['prev_actions'], auxiliary=auxiliary, **opts)
-    return out
+    raw,_ = model(b['packed'].unflatten(0,shape), b['state'], b['prev_actions'],
+                  b['reset_before'], enabled_aux)
+    return distribution(raw.flatten_time(), b['packed'], penalty=penalty)
