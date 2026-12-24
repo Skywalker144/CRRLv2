@@ -9,28 +9,20 @@ N_ECON, N_TVAL = 20, 4
 
 @dataclass(frozen=True)
 class ApexConfig:
-    name: str = "apex_18m_7way"
+    name: str = "rs_3m_gru"
     n_ent = 48
-    n_dec = 24
-    n_recent = 16
-    n_aux_xy = 30
+    n_dec = 16
     n_coarse = 12
     d_ent = 512
     ent_layers = 3
     ent_heads = 4
     ent_ff = 1024
     grid_c = 256
-    grid_blocks_per_ex = 1
-    grid_ff_mult = 2
     d_plan = 512
     plan_layers = 2
     plan_heads = 4
     plan_ff = 1280
     c_tile = 32
-    c_cf = 16
-    use_fine_sym_dw = True
-    cap_act = 8.0
-    cap_tile = 10.0
     crit_n_tok = 80
     crit_d = 256
     crit_layers = 2
@@ -43,28 +35,19 @@ class ApexConfig:
 
 
     def __post_init__(self):
-        profiles = {
-            "apex_6m": (288, 128, 24),
-            "apex_10m": (352, 192, 24),
-            "apex_18m": (512, 256, 32),
-            "apex_18m_7way": (512, 256, 32),
-        }
-        if self.name not in profiles:
+        if self.name not in ("rs_3m_gru", "rs_10m_gru"):
             raise ValueError(self.name)
-        d, c, tile = profiles[self.name]
+        d, tile, layers = (192, 16, 2) if self.name == "rs_3m_gru" else (352, 24, 3)
         for key, value in dict(d_ent=d, d_plan=d, ent_ff=2*d, plan_ff=5*d//2,
-                               grid_c=c, c_tile=tile).items():
+                               grid_c=64, c_tile=tile, ent_layers=layers).items():
             object.__setattr__(self, key, value)
-        if self.name == "apex_18m":
-            object.__setattr__(self, "name", "apex_18m_7way")
 
 
-AUX_KEYS = frozenset(("2_grid/aux_spatial_half", "4_heads/aux_val", "4_heads/aux_belief"))
-WAIT_BIAS_INIT = 2.75
-ALPHA_PHYS_INIT = np.array([
-    [0.4, 0.8, 0.4, 0.0, -1.0, 0.0, 1.2, 0.6, 1.0, 0.0, 0.0, -1.5, 0.4, 0.0, 0.0, 0.0],
-    [6.0, 6.0, 5.0, -3.5, 1.5, 2.5, 3.5, 1.5, 2.5, 3.5, 4.5, -2.0, 0.0, -3.5, 0.0, 0.0],
-], dtype=np.float32)
+AUX_DIMS = dict(value=51, opp_deck=124, opp_cycle=124*5, opp_elixir=21)
+AUX_KEYS = frozenset('aux/'+key for key in AUX_DIMS)
+WAIT_BIAS_INIT = 0.
+
+
 def _actor_parameters(cfg: ApexConfig, rng: np.random.Generator | None, *, wait_bias_init=WAIT_BIAS_INIT):
     p: dict[str, Any] = {}
 
@@ -85,9 +68,8 @@ def _actor_parameters(cfg: ApexConfig, rng: np.random.Generator | None, *, wait_
     add("0_input/ent_in", 192, cfg.d_ent)
     add("0_input/dec_in", 192, cfg.d_plan)
     add("0_input/dec_slots", cfg.n_dec, cfg.d_plan, scale=0.35)
-    add("0_input/rec_in", 192, cfg.d_ent)
 
-    add("1_entity/pair_w", 12, cfg.ent_layers * cfg.ent_heads, scale=0.5)
+    add("1_entity/pair_w", 7, cfg.ent_layers * cfg.ent_heads, scale=0.5)
     for i in range(cfg.ent_layers):
         k = f"1_entity/{i}"
         ones(k + "/n1", cfg.d_ent)
@@ -97,42 +79,6 @@ def _actor_parameters(cfg: ApexConfig, rng: np.random.Generator | None, *, wait_
         add(k + "/gate_up", cfg.d_ent, 2 * cfg.ent_ff)
         add(k + "/down", cfg.ent_ff, cfg.d_ent, scale=0.5)
     ones("1_entity/final_n", cfg.d_ent)
-
-    cg = cfg.grid_c
-    ch = cg // 2
-    add("2_grid/geo_in_half", 2 * (2 * 12), ch, scale=0.5)
-    add("2_grid/aux_dec_send", cfg.d_plan, ch, scale=0.5)
-    add("2_grid/aux_rec_send", cfg.d_ent, ch, scale=0.5)
-    add("2_grid/aux_dec_get", ch, cfg.d_plan, scale=0.5)
-    add("2_grid/aux_rec_get", ch, cfg.d_ent, scale=0.5)
-    for ex in range(2):
-        add(f"2_grid/ex{ex}_send", cfg.d_ent, ch)
-        add(f"2_grid/ex{ex}_send20", cfg.d_ent, ch)
-        add(f"2_grid/ex{ex}_get", ch, cfg.d_ent, scale=0.5)
-        for bi in range(cfg.grid_blocks_per_ex):
-            bk = f"2_grid/ex{ex}_b{bi}"
-            ones(bk + "/n1_half", ch)
-            add(bk + "/conv_half", 3, 3, cg, ch, scale=0.5)
-            ones(bk + "/n2_half", ch)
-            ff_h = (cg * cfg.grid_ff_mult) // 2
-            add(bk + "/gate_half", cg, ff_h)
-            add(bk + "/up_half", cg, ff_h)
-            add(bk + "/down_half", 2 * ff_h, ch, scale=0.5)
-        ones(f"2_grid/ex{ex}_lb_n_half", ch)
-        add(f"2_grid/ex{ex}_lb_v4_same", 4, 4, scale=0.5)
-        add(f"2_grid/ex{ex}_lb_v4_opp", 4, 4, scale=0.5)
-        add(f"2_grid/ex{ex}_lb_own_half", cg, ch, scale=0.35)
-        add(f"2_grid/ex{ex}_lb_opp_half", cg, ch, scale=0.35)
-        add(f"2_grid/ex{ex}_lb_row_half", cg, ch, scale=0.35)
-    ones("2_grid/final_n_half", ch)
-    add("2_grid/coarse_proj", cg, cfg.d_ent)
-    if rng is None:
-        p["2_grid/up_half"] = (cg, 2 * cfg.c_tile)
-    else:
-        base = rng.standard_normal((cg, cfg.c_tile)) * (1.0 / math.sqrt(cg))
-        n0, n1 = rng.standard_normal((2, cg, cfg.c_tile)) * (0.05 / math.sqrt(cg))
-        p["2_grid/up_half"] = np.concatenate((base + n0, base + n1), axis=1).astype(np.float32)
-    add("2_grid/aux_spatial_half", cg, 4, scale=0.25)
 
     add("3_plan/mem_kv", cfg.d_ent, 2 * cfg.d_plan)
     for i in range(cfg.plan_layers):
@@ -149,17 +95,12 @@ def _actor_parameters(cfg: ApexConfig, rng: np.random.Generator | None, *, wait_
     ones("3_plan/final_n", cfg.d_plan)
 
     ct = cfg.c_tile
-    if cfg.use_fine_sym_dw:
-        add("4_heads/fine_sym_dw", 3, 2, 1, ct, scale=0.5)
     add("4_heads/tile_film", cfg.d_plan, 3 * ct, scale=0.4)
     add("4_heads/tile_local", ct, ct)
-    add("4_heads/cf_proj", 2, cfg.c_cf, ct, scale=0.5)
-    p["4_heads/alpha_phys"] = ALPHA_PHYS_INIT.shape if rng is None else ALPHA_PHYS_INIT.copy()
     zeros("4_heads/home_half", 32, 9)
 
     # Unified 7-way action head [WAIT, hand0..3, abil0..1]
     add("4_heads/opt_u_proj", ct, cfg.d_plan, scale=0.5)
-    add("4_heads/opt_cf_proj", 2, 2 * cfg.c_cf, cfg.d_plan, scale=0.5)
     add("4_heads/opt_tval_proj", 2, N_TVAL, cfg.d_plan, scale=0.5)
     add("4_heads/econ_proj", N_ECON, cfg.d_plan, scale=0.5)
     add("4_heads/wait_w1", 3 * cfg.d_plan, cfg.d_plan, scale=0.5)
@@ -168,8 +109,6 @@ def _actor_parameters(cfg: ApexConfig, rng: np.random.Generator | None, *, wait_
     add("4_heads/act_out", cfg.d_plan, 1, scale=0.25)
     p["4_heads/wait_bias"] = (1,) if rng is None else np.array([wait_bias_init], dtype=np.float32)
 
-    add("4_heads/aux_val", cfg.d_plan, 54, scale=0.25)
-    add("4_heads/aux_belief", cfg.d_plan, 288, scale=0.25)
     return p
 
 
@@ -212,5 +151,5 @@ def init_critic(cfg: ApexConfig, rng: np.random.Generator) -> dict[str, np.ndarr
         ones(k + "/n2", bw)
         add(k + "/w2", bw, bw, scale=0.5)
     ones("2_bro/final_n", bw)
-    add("3_out/heads", bw, 105, scale=0.25)
+    add("3_out/heads", bw, 52, scale=0.25)
     return p
