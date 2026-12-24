@@ -101,9 +101,9 @@ def _envelope(x, y):
     return x[idx], y[idx]
 
 
-def _trend(ax, x, y, label, color, fmt='.3g', style='-'):
+def _trend(ax, x, y, label, color, fmt='.3g', style='-', *, smooth=True):
     text = f'{label}  {y[-1]:{fmt}}'
-    if len(y) >= 12:
+    if smooth and len(y) >= 12:
         ax.plot(*_envelope(x, y), color=color, alpha=.22, lw=.9, marker='None')
         span = min(101, max(5, round(len(y)*.06)))
         end = np.arange(1, len(y)+1)
@@ -150,7 +150,7 @@ def _axis(ax, fmt):
 
 
 def _panel(ax, title, data, left, *, right=(), fmt='.3g', rfmt='.3g', refs=(), rrefs=(),
-           columns=2, xlabel='Update', styles=(), aligned=False):
+           columns=2, xlabel='Update', styles=(), aligned=False, smooth=True):
     """Keys on the right axis have a right arrow in the shared legend."""
     ax.set_xlabel(xlabel)
     ax.xaxis.set_major_locator(MaxNLocator(nbins=6, integer=xlabel == 'Update', min_n_ticks=1))
@@ -174,7 +174,8 @@ def _panel(ax, title, data, left, *, right=(), fmt='.3g', rfmt='.3g', refs=(), r
             if data.get(key):
                 label = ('→ ' if is_right else '') + name
                 style = styles[i % len(styles)] if styles else '-'
-                handles.append(_trend(target, *_xy(data, key), label, COLORS[i % len(COLORS)], spec, style))
+                handles.append(_trend(target, *_xy(data, key), label, COLORS[i % len(COLORS)],
+                                      spec, style, smooth=smooth))
         if spec == ',.0f' and target.has_data():
             lo, hi = target.dataLim.intervaly
             if hi-lo < 1:
@@ -192,6 +193,8 @@ def _training_data(folder):
     data = defaultdict(lambda: array('d'))
     elapsed = 0.
     latest = {}
+    rollbacks = defaultdict(int)
+    previous_league = {}
     for row in _rows(folder/'metrics.jsonl'):
         u = row.get('update')
         if not _number(u):
@@ -207,29 +210,72 @@ def _training_data(folder):
             for key in keys.split():
                 _append(data, prefix+key, u, values.get(key))
 
-        group(row, 'wall_s rollout_s target_s learner_sps total_sps peak_allocated_gib peak_reserved_gib')
-        group(learn, 'lr beta_prior beta_tile actor_steps ppg_steps ppo_s ppg_s critic_s')
-        group(learn.get('ppo') or {}, 'loss pg prior value actor_val_ev h_gate h_opt h_tile h_chosen '
-              'tile_entropy leak z grad_norm', 'ppo.')
-        group(learn.get('critic') or {}, 'loss long short wdl online_ev grad_norm online_long '
-              'replay_long online_wdl replay_wdl', 'critic.')
-        group(learn.get('rollback') or {}, 'ppo ppg critic nonfinite', 'rollback.')
-        for i, v in enumerate(learn.get('k3_max') or []):
-            _append(data, f'k3.{i}', u, v)
-        probe = [v for v in learn.get('mb0_k3') or [] if _number(v)]
-        if probe:
-            _append(data, 'mb0', u, max(probe))
+        group(row, 'wall_s rollout_s target_s update_s commit_s training_frames_per_second '
+              'all_player_decisions_per_second free_decisions_per_second peak_allocated_gib peak_reserved_gib')
+        if _number(row.get('equivalent_5090_factor')) and _number(row.get('wall_s')):
+            _append(data, 'equivalent_s', u, row['equivalent_5090_factor']*row['wall_s'])
+        group(learn, 'lr critic_lr wait_entropy_weight card_entropy_weight tile_entropy_weight '
+              'actor_steps critic_steps ppo_planned_steps ppo_rollback_fraction ppo_s ppg_s critic_s')
+        group(learn.get('ppo') or {}, 'loss policy_loss value actor_value_explained_variance wait_entropy '
+              'non_wait_action_entropy card_entropy legal_card_tile_entropy chosen_card_tile_entropy '
+              'weighted_tile_entropy weighted_card_entropy emagnet_kl z_loss grad_norm clip_fraction gradient_clip_fraction '
+              'opp_deck opp_cycle opp_elixir deck_recall cycle_accuracy elixir_mae', 'ppo.')
+        group(learn.get('critic') or {}, 'loss main win_loss critic_value_explained_variance grad_norm '
+              'gradient_clip_fraction online_main replay_main replay_win_loss '
+              'replay_brier outcome_label_fraction', 'critic.')
+        for name,diag in (learn.get('aux_grad') or {}).items():
+            if isinstance(diag,dict):
+                group(diag, 'norm cosine', name+'.')
+        for key in ('initial_policy_kl', 'peak_policy_kl'):
+            for i,v in enumerate(learn.get(key) or []):
+                _append(data, f'{key}.{i}', u, v)
+        for when in ('before','after'):
+            rows = [r for r in learn.get('policy_kl_'+when+'_step',[]) if r]
+            if rows:
+                for i,v in enumerate(zip(*rows)):
+                    _append(data, f'{when}.{i}', u, max(v))
+        for phase, count in (learn.get('rollback') or {}).items():
+            if _number(count):
+                rollbacks[phase] += count
+                _append(data, 'rollback.'+phase, u, rollbacks[phase])
         if learn.get('ppg_attempted', True):
-            group(learn.get('ppg') or {}, 'loss hand elixir delta spatial long wdl kd grad_norm', 'ppg.')
+            group(learn, 'ppg_steps')
+            group(learn.get('ppg') or {}, 'loss value opp_deck opp_elixir opp_cycle kd grad_norm', 'ppg.')
             for i, v in enumerate(learn.get('ppg_kl_heads') or []):
                 _append(data, f'kl.{i}', u, v)
-        group(row.get('league') or {}, 'normal_score sharp_score arch_gap pool_size max_fifo_len '
-              'oldest_pair_age expired_pairs fault_pairs')
+        league = row.get('league') or {}
+        group(league, 'arch_gap pool_size max_fifo_len oldest_pair_age')
+        for kind in ('normal',):
+            if league.get(kind+'_pairs') != 0:
+                group(league, kind+'_score')
+        for key in ('expired_pairs', 'fault_pairs'):
+            count = league.get(key)
+            if _number(count):
+                previous = previous_league.get(key, 0 if u == 1 else None)
+                if _number(previous) and count >= previous:
+                    _append(data, key, u, count-previous)
+        previous_league = league
         group(row.get('targets') or {}, 'replay_size replay_samples replay_inserted')
-        group(collector, 'leak_rate frozen_drop faults refused')
-        if _number(collector.get('learners')) and collector['learners'] > 0 and _number(collector.get('learner_drop')):
-            _append(data, 'drop', u, collector['learner_drop']/collector['learners'])
-        group(actions, 'play_rate unit_top4_tile_share unit_unique_tiles')
+        group(collector, 'leak_rate faults refused nonfinite frozen_inference_rows frozen_inference_calls '
+              'frozen_graph_calls frozen_eager_calls frozen_graph_cached_rows')
+        calls = collector.get('frozen_inference_calls')
+        if calls:
+            _append(data,'opponent_batch',u,collector['frozen_inference_rows']/calls)
+            if 'frozen_graph_calls' in collector:
+                _append(data,'graph_hit_rate',u,collector['frozen_graph_calls']/calls)
+        group(actions, 'wasted_elixir_per_minute cards_per_minute repeated_slot_rate '
+              'rejected_intent_rate voluntary_wait_rate mean_card_cost')
+        if actions.get('stale_intents'):
+            _append(data,'repeated_share',u,actions['stale_repeated_slot']/actions['stale_intents'])
+        if actions.get('forced_wait',0)+actions.get('free',0):
+            _append(data,'forced_rate',u,actions.get('forced_wait',0)/(actions.get('forced_wait',0)+actions.get('free',0)))
+        steps = (row.get('targets') or {}).get('engine_steps')
+        if _number(steps) and steps > 0 and _number(collector.get('stale_rejected')):
+            _append(data, 'stale_rate', u, collector['stale_rejected']/(2*steps))
+        if actions.get('free') != 0:
+            group(actions, 'play_rate')
+        if actions.get('unit_plays') != 0:
+            group(actions, 'unit_top4_tile_share unit_unique_tiles')
         if actions.get('full') != 0:
             group(actions, 'full_wait_rate')
         if actions.get('mixed_plays') != 0:
@@ -253,82 +299,12 @@ def _status(row, elapsed):
         return format(x, fmt) if _number(x) else '—'
 
     return '   ·   '.join((
-        f"Update {row['update']:,}", f'Elapsed {elapsed/3600:.2f} h',
+        f"Update {row['update']:,}", f'Training {elapsed/3600:.2f} h',
         f"Frames {show(row.get('frames'), ',.0f')}", f"Profile {row.get('profile') or '—'}",
         f"Pool {(row.get('collector') or {}).get('pool') or '—'}",
         f"LR {show((row.get('learn') or {}).get('lr'), '.2e')}",
-        f"Learner {show(row.get('learner_sps'), ',.0f')} sps",
+        f"Learner {show(row.get('training_frames_per_second'), ',.0f')} sps",
         f"Peak VRAM {show(row.get('peak_reserved_gib'), '.2f')} GiB"))
-
-
-def _training(data, status):
-    fig, axes = _canvas(3, 4, 'CRRLv2   ·   Training Diagnostics', status, 5.05, 3.7)
-
-    def panel(i, title, left, **options):
-        return _panel(axes[i], title, data, left, aligned=True, **options)
-
-    panel(0, 'PPO Losses', [('ppo.loss', 'PPO Loss'), ('ppo.pg', 'PG'), ('ppo.prior', 'Prior')],
-          right=[('ppo.value', 'Value')])
-    ev = panel(1, 'Critic Losses & Explained Variance',
-               [('critic.loss', 'Loss'), ('critic.long', 'Long'), ('critic.short', 'Short'), ('critic.wdl', 'WDL')],
-               right=[('critic.online_ev', 'Critic EV'), ('ppo.actor_val_ev', 'Actor EV')], columns=3)
-    # Preserve large negative opening EVs without flattening all later values near one.
-    if ev is not None and ev.get_ylim()[0] < -3:
-        ev.set_yscale('symlog', linthresh=1)
-        ev.set_yticks([x for x in (-100, -10, -1, 0, .5, 1) if ev.get_ylim()[0] <= x <= ev.get_ylim()[1]])
-        ev.yaxis.set_major_formatter(StrMethodFormatter('{x:g}'))
-    panel(2, 'PPG World-Model & Auxiliary Losses',
-          [('ppg.loss', 'Loss'), ('ppg.hand', 'Hand'), ('ppg.elixir', 'Elixir'), ('ppg.delta', 'Delta'),
-           ('ppg.spatial', 'Spatial'), ('ppg.long', 'Long'), ('ppg.wdl', 'WDL')], columns=4)
-    panel(3, 'PPO Candidate Max k3 KL   ·   0.025 / 0.090',
-          [('k3.0', 'Joint'), ('k3.1', 'Action'), ('k3.2', 'Tile'), ('mb0', 'MB0 max')], refs=(.025, .090))
-    panel(4, 'Policy Entropies',
-          [('ppo.h_gate', 'Gate'), ('ppo.h_opt', 'Option'), ('ppo.h_tile', 'Tile'),
-           ('ppo.h_chosen', 'Chosen'), ('ppo.tile_entropy', 'Tile entropy')], columns=3)
-    panel(5, 'Anti-Leak KL & Z-Loss', [('ppo.leak', 'Leak KL'), ('ppg.kd', 'PPG KD')],
-          right=[('ppo.z', 'Z-Loss')])
-    panel(6, 'Learning Rate & Prior / Tile Schedule', [('lr', 'LR')], fmt='.2e',
-          right=[('beta_prior', 'Prior β'), ('beta_tile', 'Tile β')])
-    panel(7, 'Gradient Norms   ·   Pre-Clip at 2.0',
-          [('ppo.grad_norm', 'PPO'), ('critic.grad_norm', 'Critic'), ('ppg.grad_norm', 'PPG')], refs=(2.,))
-    panel(8, 'Paired PFSP & Pool', [('normal_score', 'Normal'), ('sharp_score', 'Sharp'),
-          ('arch_gap', 'Archive gap')], fmt='.1%', refs=(.5,), right=[('pool_size', 'Pool')], rfmt=',.0f')
-    panel(9, 'Optimizer Steps & Rollbacks', [('actor_steps', 'PPO steps'), ('ppg_steps', 'PPG steps')],
-          right=[('rollback.ppo', 'PPO RB'), ('rollback.ppg', 'PPG RB'), ('rollback.critic', 'Critic RB'),
-                 ('rollback.nonfinite', 'Nonfinite')], fmt=',.0f', rfmt=',.0f', columns=3)
-    panel(10, 'Update Wall-Time Breakdown (s)',
-          [('wall_s', 'Wall'), ('rollout_s', 'Rollout'), ('ppo_s', 'PPO'),
-           ('critic_s', 'Critic'), ('ppg_s', 'PPG'), ('target_s', 'Targets')], fmt='.2f', columns=3)
-    panel(11, 'Throughput & Peak VRAM   ·   28 GiB cap', [('learner_sps', 'Learner/s'), ('total_sps', 'Total/s')],
-          right=[('peak_allocated_gib', 'Alloc GiB'), ('peak_reserved_gib', 'Res GiB')],
-          fmt=',.0f', rfmt='.2f', rrefs=(28.,))
-    return fig
-
-
-def _health(data, status):
-    fig, axes = _canvas(3, 3, 'CRRLv2   ·   Policy & League Health', status, 5.85, 3.75)
-
-    def panel(i, title, left, **options):
-        return _panel(axes[i], title, data, left, aligned=True, **options)
-
-    panel(0, 'Elixir Tempo & Leak', [('play_rate', 'Play'), ('full_wait_rate', 'Wait ≥ 9.65'),
-          ('leak_rate', 'Leak')], fmt='.1%', columns=3)
-    panel(1, 'Spatial Diversity', [('unit_top4_tile_share', 'Top 4 tile share')], fmt='.1%',
-          right=[('unit_unique_tiles', 'Unique tiles')], rfmt=',.0f')
-    panel(2, 'Play Rate by Mana Bucket', list(MANA.items()), fmt='.1%', columns=3)
-    panel(3, 'Play Share by Card Cost & Spell Share',
-          [*COST.items(), ('spell_share_mixed', 'Mixed spells')], fmt='.1%', columns=3)
-    panel(4, 'Exact KL After PPG   ·   0.020 / 0.050', [('kl.0', 'Action'), ('kl.1', 'Tile')], refs=(.020, .050))
-    panel(5, 'Critic Online vs Replay Losses',
-          [('critic.online_long', 'Online long'), ('critic.replay_long', 'Replay long')],
-          right=[('critic.online_wdl', 'Online WDL'), ('critic.replay_wdl', 'Replay WDL')])
-    panel(6, 'TerminalReplay Pool & Mixing', [('replay_size', 'Pool')],
-          right=[('replay_samples', 'Samples'), ('replay_inserted', 'Inserted')], fmt=',.0f', rfmt=',.0f')
-    panel(7, 'League Async Queue Health', [('max_fifo_len', 'Max FIFO'), ('expired_pairs', 'Expired'),
-          ('fault_pairs', 'Fault pairs')], right=[('oldest_pair_age', 'Oldest age')], fmt=',.0f', rfmt=',.0f')
-    panel(8, 'Collector Drop & Integrity', [('drop', 'Learner drop')], fmt='.2%',
-          right=[('frozen_drop', 'Frozen drop'), ('faults', 'Faults'), ('refused', 'Refused')], rfmt=',.0f')
-    return fig
 
 
 def _heatmap(ax, title, values, labels, *, counts=None):
@@ -391,7 +367,16 @@ def _evaluation_data(folder, update):
                 radius = math.sqrt(math.log(40)/(2*pairs))
                 _append(data, 'low', u, max(0., row['score']-radius))
                 _append(data, 'high', u, min(1., row['score']+radius))
+        elo = row.get('global_elo') or {}
+        for group in ('local','reference'):
+            edges = [e for e in elo.get('opponents',[]) if e.get('name')==group and e.get('pairs')]
+            if edges:
+                _append(data,group,u,sum(e['score']*e['pairs'] for e in edges)/sum(e['pairs'] for e in edges))
+        _append(data,'elo_seconds',u,elo.get('seconds'))
+        if _number(row.get('total_seconds')):
+            _append(data,'match_seconds',u,row['total_seconds']-elo.get('seconds',0))
         duration, own, enemy = [], [], []
+        attempts = rejected = same = 0
         for g in games:
             if _number(g.get('tick')):
                 duration.append(g['tick']/TICKS_PER_SEC)
@@ -400,75 +385,20 @@ def _evaluation_data(folder, update):
                 side = g['blue']
                 own.append(plays[side])
                 enemy.append(plays[1-side])
+                if g.get('stale_by_seat'):
+                    rejected += g['stale_by_seat'][side]
+                    attempts += plays[side]+g['stale_by_seat'][side]
+                    same += g.get('stale_same_slot',[0,0])[side]
+        if attempts:
+            _append(data,'rejected',u,rejected/attempts)
+        if rejected:
+            _append(data,'same',u,same/rejected)
         for key, values in [('duration', duration), ('own', own), ('enemy', enemy)]:
             if values:
                 _append(data, key, u, sum(values)/len(values))
         for k in ('seconds', 'wins', 'draws', 'losses'):
             _append(data, k, u, row.get('total_seconds',row.get(k)) if k=='seconds' else row.get(k))
     return data, latest
-
-
-def _evaluation(data, latest, status):
-    policies = latest.get('policies') or []
-    opponent = Path(policies[1].get('name', '').split('@')[-1]).stem if len(policies) > 1 else ''
-    title = 'CRRLv2   ·   Anchor Evaluation' if latest.get('anchor') else 'CRRLv2   ·   Frozen Benchmark'
-    if opponent:
-        title += f'   /   {opponent}'
-    fig, axes = _canvas(2, 2, title, status, 7.45, 4.25)
-    score, tempo, opening, matrix = axes
-    if data.get('low'):
-        x, low = _xy(data, 'low')
-        _, high = _xy(data, 'high')
-        if len(x) == 1:
-            x = x[0] + np.array([-.35, .35])
-            low, high = np.repeat(low, 2), np.repeat(high, 2)
-        score.fill_between(x, low, high, color=COLORS[0], alpha=.16, lw=0)
-    if data.get('bot_rate'):
-        _panel(score, 'Win Rate   ·   Frozen score with 95% paired CI', data,
-               [('score','Frozen score'), ('rate','Frozen WR'), ('bot_rate','Bot WR')],
-               fmt='.1%', refs=(.5,), styles=(':', '-', '-'), columns=3)
-    else:
-        _panel(score, 'Score & Win Rate   ·   95% Paired Hoeffding CI', data,
-               [('score', 'Paired score'), ('rate', 'Win rate')], fmt='.1%', refs=(.5,), styles=('-', '--'))
-    score.set_ylim(-.04, 1.04)
-    _panel(tempo, 'Match Tempo vs Benchmark', data, [('duration', 'Duration (s)')],
-           right=[('own', 'Own plays'), ('enemy', 'Opponent plays')], fmt='.1f', rfmt='.1f',
-           refs=(180,), columns=3)
-
-    u = latest['update']
-    record = '   '.join(f'{latest.get(k, "—")} {k[0].upper()}' for k in ('wins', 'draws', 'losses'))
-    _heading(opening, f'Latest Opening-Pair Scores   ·   u{u}   /   {record}')
-    values = np.asarray(latest.get('pair_scores') or [], dtype=float)
-    if len(values):
-        ids = np.arange(1, len(values)+1)
-        colors = np.where(values < .5, COLORS[3], np.where(values > .5, COLORS[1], COLORS[2]))
-        opening.bar(ids, values, width=.72, color=colors)
-        zeros = ids[values == 0]
-        if len(zeros):
-            opening.hlines(np.zeros_like(zeros), zeros-.36, zeros+.36, color=COLORS[3], lw=2)
-        if len(zeros) == len(ids):
-            opening.text(.5, .62, f'All {len(ids)} opening pairs scored 0%', transform=opening.transAxes,
-                         ha='center', color=TITLE, bbox=dict(facecolor=LEGEND_BG, edgecolor=BORDER, pad=6))
-        if len(values) <= 26:
-            opening.set_xticks(ids)
-        else:
-            opening.xaxis.set_major_locator(MaxNLocator(integer=True, nbins=12))
-    else:
-        opening.text(.5, .6, 'Awaiting pair scores', transform=opening.transAxes, ha='center')
-    _reference(opening, (.5,))
-    opening.set(xlabel='Opening pair', ylim=(-.025, 1.04))
-    opening.set_yticks(np.arange(5)/4)
-    opening.yaxis.set_major_formatter(PercentFormatter(1.))
-    if latest.get('pool') == 'classic6' and latest.get('results'):
-        rates, counts = _matchups(latest['results'])
-        _heatmap(matrix, f'Directed Deck Matchups   ·   u{u}   /   score · games', rates,
-                 [DECK_LABELS[name] for name in CLASSIC6], counts=counts)
-        matrix.set(xlabel='Opponent deck   ·   blank cells unplayed', ylabel='Own deck')
-    else:
-        _panel(matrix, 'Outcomes & Evaluation Time', data,
-               [('wins', 'Wins'), ('draws', 'Draws'), ('losses', 'Losses')],
-               right=[('seconds', 'Elapsed (s)')], fmt=',.0f', rfmt='.1f')
-    return fig
 
 
 def _output(run_dir):
@@ -478,6 +408,296 @@ def _output(run_dir):
     return folder
 
 
+def _plot_config(folder):
+    manifest = folder/'config.json'
+    if manifest.is_file():
+        obj = json.loads(manifest.read_bytes())
+        return obj.get('config', obj)
+    effective = folder/'provenance'/'effective_config.json'
+    return json.loads(effective.read_bytes()) if effective.is_file() else {}
+
+
+def _elo_reference(cfg, fit):
+    # Use only ratings refitted together. The other run supplies clocks,
+    # never a second independently fitted series of ratings.
+    ref = cfg.get('elo_reference')
+    timeline = fit.get('reference_timeline')
+    if not ref or not timeline:
+        return [],None
+    folder = ROOT/ref
+    source = folder/'elo'/'joint.json'
+    if not source.exists() or not (folder/'metrics.jsonl').exists():
+        return [],None
+    graph = json.loads(source.read_bytes())
+    if (graph.get('ladder_id')!=fit['ladder_id'] or
+            [(p['update'],p['sha256']) for p in timeline] !=
+            [(p['update'],p['sha256']) for p in graph['snapshots']]):
+        return [],None
+    every = _plot_config(folder).get('eval_every')
+    points = [p for p in timeline if not every or p['update']%every==0]
+    if len(points)<2:
+        return [],None
+    clock = defaultdict(lambda: array('d'))
+    for r in _rows(folder/'metrics.jsonl'):
+        _append(clock,'wall_s',r['update'],r.get('wall_s'))
+        if _number(r.get('equivalent_5090_factor')) and _number(r.get('wall_s')):
+            _append(clock,'equivalent_s',r['update'],r['equivalent_5090_factor']*r['wall_s'])
+    return points,clock
+
+
+def _elo_hours(data, updates, key):
+    if not data or not data.get(key):
+        return None
+    u,seconds = _xy(data,key)
+    if max(updates)>len(u) or not np.array_equal(u,np.arange(1,len(u)+1)):
+        return None
+    return np.r_[0.,np.cumsum(seconds)/3600][updates]
+
+
+def _global_elo(folder, update, training=None, ax=None):
+    rows = sorted((r for r in _rows(folder/'eval_metrics.jsonl') if r.get('update',update+1)<=update
+                   and 'global_elo' in r), key=lambda row:row['update'])
+    if not rows:
+        return []
+    ladder, = {r['global_elo']['ladder_id'] for r in rows}
+    cfg = _plot_config(folder)
+    every = cfg.get('eval_every')
+    # All joint ratings must come from the *same* fit. Off-cycle measurements
+    # constrain the fit, but do not create additional points on the chart.
+    latest = rows[-1]['global_elo']
+    timeline = latest.get('timeline') or [dict(r['global_elo'],update=r['update']) for r in rows]
+    points = [p for p in timeline if p['update']<=update and (not every or p['update']%every==0)]
+    if not points or points[-1]['update']==0:
+        return []
+    updates = [p['update'] for p in points]
+    ref,clock = _elo_reference(cfg,latest)
+    other = [p['update'] for p in ref]
+    x,rx,label = updates,other,'Update'
+    for key,title in [('equivalent_s','5090-equivalent training time (h)'),
+                      ('wall_s','Training time (h, excluding evaluation)')]:
+        local = _elo_hours(training,updates,key)
+        remote = _elo_hours(clock,other,key) if ref else []
+        if local is not None and remote is not None:
+            x,rx,label = local,remote,title
+            break
+    y = [p['rating'] for p in points]
+    lo,hi = np.asarray([p['ci95'] for p in points]).T
+    standalone = ax is None
+    if standalone:
+        status = f"{rows[-1]['pool']}   /   ladder {ladder[:12]}   /   u{updates[-1]}   {y[-1]:.0f} Elo   [{lo[-1]:.0f}, {hi[-1]:.0f}]"
+        fig,(ax,) = _canvas(1,1,'Global Elo',status,8,3.5)
+    if len(x) == 1:
+        ax.vlines(x[0],lo[0],hi[0],color=COLORS[0],alpha=.45,lw=5)
+    else:
+        ax.fill_between(x,lo,hi,color=COLORS[0],alpha=.2,lw=0)
+    ax.plot(x,y,'o-',color=COLORS[0],ms=3.8,lw=1.9,label='Current')
+    if ref:
+        low,high = np.asarray([p['ci95'] for p in ref]).T
+        ax.fill_between(rx,low,high,color=COLORS[1],alpha=.14,lw=0)
+        ax.plot(rx,[p['rating'] for p in ref],'.--',color=COLORS[1],lw=1.6,label='Reference')
+        ax.legend(fontsize=8)
+    ax.set_xlabel(label)
+    if standalone:
+        ax.set_ylabel('Elo (95% paired bootstrap)')
+        return [_save(fig,folder,'global_elo.png')]
+    name = 'Joint Elo' if latest.get('timeline') else 'Anchor Elo'
+    _heading(ax,f'{name}  ·  {y[-1]:.0f}  [{lo[-1]:.0f}, {hi[-1]:.0f}]  ·  95% CI')
+    return True
+
+
+def _probes(folder, update):
+    data = defaultdict(lambda: array('d'))
+    last = {}
+    for row in _rows(folder/'probe_metrics.jsonl'):
+        if row['update']>update:
+            continue
+        if last and last['trajectory_sha256']!=row['trajectory_sha256']:
+            raise ValueError('Mixed fixed probe trajectories')
+        last = row
+        for k,v in row.items():
+            if isinstance(v,dict):
+                for name,value in v.items():
+                    _append(data,k+'.'+name,row['update'],value)
+            else:
+                _append(data,k,row['update'],v)
+    return data,last
+
+
+def _empty(ax, title, text):
+    _heading(ax,title)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.text(.5,.5,text,ha='center',va='center',color=FOREGROUND,transform=ax.transAxes)
+
+
+def _strength(folder, train, latest, data, report, status, cfg):
+    fig,a = _canvas(2,3,'Playing strength',status,5.3,3.25)
+    if not _global_elo(folder,latest['update'],train,a[0]):
+        _empty(a[0],'Elo','Awaiting scheduled evaluation' if cfg.get('elo_ladder') else 'Elo disabled')
+    primary = 'Policy' if cfg.get('eval_opponent') else 'Bot'
+    _panel(a[1],'Paired score  ·  draws count half',data,
+           [('score',primary),('local','History'),('reference','Reference')],fmt='.1%',refs=[.5],smooth=False)
+    _panel(a[2],'Match wins  ·  draws excluded from wins',data,
+           [('rate',primary),('bot_rate','Bot')],fmt='.1%',smooth=False)
+    _panel(a[3],'Actions per game  ·  seconds on right',data,
+           [('own','Model'),('enemy',primary)],right=[('duration','Time')],smooth=False)
+    _panel(a[4],'Rejected intents during evaluation',data,
+           [('rejected','Per intent'),('same','Repeats / rejects')],fmt='.1%',smooth=False)
+    matrix,counts = _matchups((report or {}).get('results',[]))
+    if counts.sum() and cfg.get('pool')=='classic6':
+        _heatmap(a[5],f'Model (rows) vs {primary}  ·  score and games',matrix,
+                 [DECK_LABELS[d] for d in CLASSIC6],counts=counts)
+    else:
+        _panel(a[5],'Results  ·  games',data,[('wins','Won'),('draws','Drew'),('losses','Lost')],
+               fmt=',.0f',smooth=False)
+    return fig
+
+
+def _behavior(data, latest, status):
+    fig,a = _canvas(3,3,'Decisions and execution',status,5.3,3.15)
+    pct = dict(fmt='.1%')
+    _panel(a[0],'Waiting',data,[('voluntary_wait_rate','By choice'),('forced_rate','Forced'),
+                                ('full_wait_rate','At 9.65+')],**pct)
+    _panel(a[1],'Action intent by available elixir',data,list(MANA.items()),**pct,columns=3)
+    _panel(a[2],'Execution  ·  model seats only',data,[('rejected_intent_rate','Rejected'),
+           ('repeated_slot_rate','Same slot'),('repeated_share','Repeats / rejects')],**pct)
+    _panel(a[3],'Pace per minute',data,[('cards_per_minute','Accepted cards')],
+           right=[('wasted_elixir_per_minute','Lost elixir')])
+    _panel(a[4],'Card intents by cost',data,list(COST.items()),**pct)
+    _panel(a[5],'Normalized entropy  ·  available choices',data,
+           [('ppo.wait_entropy','Wait'),('ppo.card_entropy','Card'),
+            ('ppo.chosen_card_tile_entropy','Chosen tile'),('ppo.legal_card_tile_entropy','All tiles')],**pct)
+    _panel(a[6],'Location and spell preferences',data,[('unit_top4_tile_share','Top 4 tiles'),
+           ('spell_share_mixed','Spell if mixed')],**pct)
+    actions = latest.get('actions') or {}
+    hist = actions.get('unit_tile_histogram')
+    if hist and sum(hist):
+        ax = a[7]
+        ax.grid(False)
+        im = ax.imshow(np.log1p(np.reshape(hist,(32,18))),cmap='magma',aspect='auto',origin='lower')
+        ax.get_figure().colorbar(im,ax=ax,pad=.02)
+        _heading(ax,'Unit tile intents  ·  latest log(1 + count)')
+        ax.set(xlabel='Column',ylabel='Row')
+    else:
+        _empty(a[7],'Unit tile intents','No samples')
+    rates = sorted(((v['accepted']/v['legal'],k) for k,v in actions.get('card_counts',{}).items()
+                    if v['legal']),reverse=True)[:8]
+    if rates:
+        ax = a[8]
+        ax.barh([k for _,k in rates],[r for r,_ in rates],color=COLORS[0])
+        ax.invert_yaxis()
+        ax.xaxis.set_major_formatter(PercentFormatter(1.))
+        ax.xaxis.set_major_locator(MaxNLocator(5))
+        _heading(ax,'Accepted / legal  ·  latest top 8')
+    else:
+        _empty(a[8],'Accepted / legal','No samples')
+    return fig
+
+
+def _belief(train, data, status):
+    fig,a = _canvas(3,3,'Opponent prediction   /   fixed bot trajectories unless marked',status,5.3,3.15)
+    pct = dict(fmt='.1%',smooth=False)
+    _panel(a[0],'Training batches  ·  changing positions',train,
+           [('ppo.deck_recall','Deck @8'),('ppo.cycle_accuracy','Cycle accuracy')],
+           right=[('ppo.elixir_mae','Elixir MAE')],fmt='.1%')
+    _panel(a[1],'Deck identification',data,
+           [('deck_recall_at_8','Recall @8'),('deck_exact_match','All 8')],**pct)
+    _panel(a[2],'Deck recall by match time',data,
+           [('deck_recall_by_second.'+k,k+' s') for k in ('10','30','60','120')],**pct)
+    _panel(a[3],'Hand recall  ·  4 predictions',data,
+           [('hand_recall_at_4','All cards'),('known_deck_hand_recall_at_4','Given deck'),
+            ('hand_exact_match','All 4'),('out_of_deck_rate','Outside deck')],**pct)
+    _panel(a[4],'Queue and return to hand',data,
+           [('next_card_accuracy','Next @1'),('return_to_hand_recall','Return @4'),
+            ('queue_position_accuracy','Queue slot'),('cycle_macro_f1','Macro F1')],**pct)
+    _panel(a[5],'Elixir error  ·  elixir units',data,[('elixir_mae','MAE'),('elixir_rmse','RMSE'),
+           ('elixir_bias','Bias')],refs=[0],smooth=False)
+    _panel(a[6],'Absolute elixir error',data,[('within_half_elixir','≤ 0.5'),('within_one_elixir','≤ 1'),
+           ('off_by_two_elixir','≥ 2')],**pct)
+    _panel(a[7],'Elixir MAE by generation rate',data,
+           [('elixir_mae_by_rate.'+k,k) for k in ('1x','2x','3x')],smooth=False)
+    _panel(a[8],'Elixir MAE by true amount',data,
+           [('elixir_mae_by_amount.'+k,label) for k,label in zip(('low','medium','high'),('< 3','3 to < 7','≥ 7'))],
+           smooth=False)
+    return fig
+
+
+def _value(train, data, probe, status):
+    fig,a = _canvas(3,3,'Value and final outcome',status,5.3,3.15)
+    _panel(a[0],'Explained variance  ·  online',train,[('ppo.actor_value_explained_variance','Actor'),
+           ('critic.critic_value_explained_variance','Critic')],refs=[0])
+    _panel(a[1],'Value cross-entropy',train,[('ppo.value','Actor'),('critic.online_main','Critic'),
+           ('critic.replay_main','Replay')])
+    _panel(a[2],'Final score BCE  ·  replay',train,[('critic.replay_win_loss','Labeled positions')])
+    _panel(a[3],'Terminal replay  ·  positions',train,[('replay_size','Stored')],
+           right=[('replay_inserted','New'),('replay_samples','Used')],fmt=',.0f',rfmt=',.0f')
+    _panel(a[4],'Critic positions used for outcome BCE',train,[('critic.outcome_label_fraction','Fraction')],fmt='.2%')
+    _panel(a[5],'Replay Brier  ·  lower is better',train,[('critic.replay_brier','Replay')],refs=[.25])
+    for ax,key,title in [(a[6],'actor_critic_mae','Actor vs Critic MAE'),(a[7],'outcome_brier','Outcome Brier')]:
+        _panel(ax,title+'  ·  fixed',data,[(key,'Overall')]+[(key+'_by_stage.'+k,t) for k,t in
+               zip(('early','middle','late'),('< 60 s','60–120 s','120 s +'))],smooth=False)
+    bins = probe.get('calibration')
+    if bins:
+        ax = a[8]
+        ax.plot([0,1],[0,1],ls='--',color=REFERENCE)
+        ax.scatter([b['predicted'] for b in bins],[b['observed'] for b in bins],color=COLORS[0],
+                   s=[15+200*b['samples']/probe['valid_decisions'] for b in bins])
+        ax.set(xlim=(0,1),ylim=(0,1),xlabel='Predicted score',ylabel='Observed score')
+        _heading(ax,'Calibration  ·  latest fixed positions')
+    else:
+        _empty(a[8],'Calibration','Awaiting fixed trajectories')
+    return fig
+
+
+def _optimization(data, status, cfg):
+    fig,a = _canvas(3,3,'Optimization and safeguards',status,5.3,3.15)
+    for i,name in enumerate(('joint','action','tile')):
+        limit = cfg.get(f'ppo_{name}_kl_limit')
+        _panel(a[i],name.title()+' KL  ·  minibatch peaks',data,
+               [(f'before.{i}','Pre-step'),(f'after.{i}','Post-step'),(f'initial_policy_kl.{i}','Initial')],
+               refs=[limit] if limit else [],smooth=False)
+    _panel(a[3],'PPO steps and dropped tail',data,[('ppo_planned_steps','Planned'),('actor_steps','Kept')],
+           right=[('ppo_rollback_fraction','Dropped')],fmt=',.0f',rfmt='.1%',smooth=False)
+    _panel(a[4],'Clipping frequency',data,[('ppo.clip_fraction','Ratio'),
+           ('ppo.gradient_clip_fraction','Actor grad'),('critic.gradient_clip_fraction','Critic grad')],fmt='.1%')
+    _panel(a[5],'Gradient norm before clipping',data,[('ppo.grad_norm','Actor'),('critic.grad_norm','Critic')],
+           refs=[cfg['max_grad_norm']] if cfg.get('max_grad_norm') else [])
+    _panel(a[6],'Learning rate and entropy weights',data,[('lr','Actor'),('critic_lr','Critic')],
+           right=[('card_entropy_weight','Card'),('tile_entropy_weight','Tile')],fmt='.2e',smooth=False)
+    _panel(a[7],'Auxiliary loss before weighting',data,[('ppo.opp_deck','Deck'),('ppo.opp_cycle','Cycle'),
+           ('ppo.opp_elixir','Elixir'),('ppo.value','Value')])
+    if cfg.get('aux_grad_every'):
+        _panel(a[8],'Gradient cosine vs policy',data,[(k+'.cosine',n) for k,n in
+               zip(('opp_deck','opp_cycle','opp_elixir','value'),('Deck','Cycle','Elixir','Value'))],
+               refs=[0],smooth=False)
+    else:
+        _panel(a[8],'Rollbacks  ·  cumulative',data,[('rollback.ppo','PPO'),('rollback.ppg','PPG'),
+               ('rollback.critic','Critic'),('rollback.nonfinite','Nonfinite')],fmt=',.0f',smooth=False)
+    return fig
+
+
+def _performance(data, evaluation, probe, status):
+    fig,a = _canvas(3,3,'Throughput and cost',status,5.3,3.15)
+    _panel(a[0],'Decisions per training second',data,[('training_frames_per_second','Learner'),
+           ('all_player_decisions_per_second','Both sides'),('free_decisions_per_second','Free')],fmt=',.0f')
+    _panel(a[1],'Seconds per update',data,[('wall_s','Total'),('rollout_s','Collect'),
+           ('target_s','Targets'),('commit_s','Save + misc')])
+    _panel(a[2],'Optimizer time  ·  seconds',data,[('ppo_s','PPO'),('critic_s','Critic'),('ppg_s','PPG')])
+    _panel(a[3],'Peak GPU memory  ·  GiB',data,[('peak_allocated_gib','Allocated'),('peak_reserved_gib','Reserved')])
+    evaluation['probe_seconds'] = probe.get('seconds',[])
+    _panel(a[4],'Evaluation time  ·  seconds',evaluation,[('match_seconds','Match'),
+           ('elo_seconds','Elo'),('probe_seconds','Probes')],smooth=False)
+    _panel(a[5],'Historical opponents',data,[('pool_size','Pool'),('oldest_pair_age','Age (u)')],
+           right=[('normal_score','Score')],rfmt='.1%')
+    _panel(a[6],'Frozen inference  ·  work per update',data,[('frozen_inference_rows','Rows')],
+           right=[('frozen_inference_calls','Calls')],fmt=',.0f',rfmt=',.0f')
+    _panel(a[7],'Frozen inference  ·  batching',data,[('opponent_batch','Rows per call')],
+           right=[('graph_hit_rate','Graph hits')],rfmt='.1%')
+    _panel(a[8],'Faults and dropped pairs',data,[('faults','Engine'),('nonfinite','Nonfinite'),
+           ('fault_pairs','Fault pairs'),('expired_pairs','Expired')],fmt=',.0f',smooth=False)
+    return fig
+
+
 def plot_run(run_dir):
     folder = _output(run_dir)
     for target in (folder/'autoelo', folder):
@@ -485,13 +705,15 @@ def plot_run(run_dir):
             return plot_autoelo(target, json.loads((target/'results.json').read_bytes()))
     data, latest, elapsed = _training_data(folder)
     status = _status(latest, elapsed)
+    cfg = _plot_config(folder)
+    evaluation, report = _evaluation_data(folder, latest['update'])
+    probes, last = _probes(folder, latest['update'])
     with rc_context(STYLE):
-        paths = [_save(_training(data, status), folder, 'training.png'),
-                 _save(_health(data, status), folder, 'health.png')]
-        evaluation, report = _evaluation_data(folder, latest['update'])
-        if report:
-            paths.append(_save(_evaluation(evaluation, report, status), folder, 'evaluation.png'))
-    return paths
+        return [_save(renderer(*args),folder,renderer.__name__[1:]+'.png') for renderer,args in (
+            (_strength,(folder,data,latest,evaluation,report,status,cfg)),
+            (_behavior,(data,latest,status)),(_belief,(data,probes,status)),
+            (_value,(data,probes,last,status)),(_optimization,(data,status,cfg)),
+            (_performance,(data,evaluation,probes,status)))]
 
 
 def plot_autoelo(folder, result):
@@ -503,8 +725,6 @@ def plot_autoelo(folder, result):
     final = set(last.values())
     status = (f"{len(arms)} arm{'s' if len(arms)!=1 else ''}   ·   {len(rows)} policies   ·   "
               f"{len(result.get('matches', []))} paired comparisons   ·   Mean Elo 1,000")
-    if result.get('partial_history'):
-        status += '   ·   Partial history'
     if 'elo_ci95' in result:
         status += '   ·   Shading shows 95% bootstrap CI'
     with rc_context(STYLE):

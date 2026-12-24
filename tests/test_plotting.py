@@ -44,16 +44,18 @@ def _pngs(paths):
 def test_sparse_metrics_and_unfinished_append(folder):
     path = folder/'metrics.jsonl'
     _write(path, dict(update=1, wall_s=5, learn=dict(ppg_attempted=False, ppg_kl_heads=[0, 0])),
-           dict(update=2, wall_s=4, learn=dict(ppg_attempted=True, ppg_kl_heads=[.01, .02]),
+           dict(update=2, wall_s=4, learn=dict(ppg_attempted=True, ppg_kl_heads=[.01, .02],
+                                              ppo=dict(deck_recall=.25,cycle_accuracy=.5,elixir_mae=2.3)),
                 actions=dict(play_by_mana={'lt5':[.4, 10], '5_7':[0., 0]},
                              play_by_cost={'1_2':1, '3_4':3}, full=0, full_wait_rate=0.),
-                collector=dict(learner_drop=25, learners=500)))
+                collector=dict(learners=500)))
     with path.open('ab') as f:
         f.write(b'{"update":3')
     data, latest, elapsed = plots._training_data(folder)
     assert latest['update'] == 2 and elapsed == 9
     assert '5_7' not in data and 'full_wait_rate' not in data
-    for key, value in [('lt5', .4), ('1_2', .25), ('3_4', .75), ('drop', .05), ('kl.1', .02)]:
+    for key, value in [('lt5', .4), ('1_2', .25), ('3_4', .75), ('ppo.deck_recall',.25),
+                       ('ppo.cycle_accuracy',.5), ('ppo.elixir_mae',2.3), ('kl.1', .02)]:
         np.testing.assert_allclose(plots._xy(data, key), [[2], [value]])
 
 
@@ -78,6 +80,51 @@ def test_markerless_trend_and_extrema():
     assert (min(values), max(values)) == (-1, 9)
 
 
+def test_dashboard_counts_and_missing_samples(folder):
+    _write(folder/'metrics.jsonl',
+           dict(update=3, league=dict(expired_pairs=10, fault_pairs=2, normal_pairs=0, normal_score=0),
+                actions=dict(free=0, play_rate=0, unit_plays=0, unit_top4_tile_share=0),
+                learn=dict(rollback=dict(ppo=1), ppg_attempted=False, ppg_steps=0)),
+           dict(update=4, league=dict(expired_pairs=13, fault_pairs=2, normal_pairs=1, normal_score=0),
+                collector=dict(stale_rejected=3), targets=dict(engine_steps=100),
+                learn=dict(rollback=dict(ppo=1), ppg_attempted=True, ppg_steps=8)))
+    data, _, _ = plots._training_data(folder)
+    assert 'play_rate' not in data and 'unit_top4_tile_share' not in data
+    for key, value in [('expired_pairs', 3), ('fault_pairs', 0), ('normal_score', 0),
+                       ('ppg_steps', 8), ('stale_rate', .015)]:
+        np.testing.assert_allclose(plots._xy(data, key), [[4], [value]])
+    np.testing.assert_allclose(plots._xy(data, 'rollback.ppo'), [[3, 4], [1, 2]])
+
+
+def test_elo_scheduled_points_and_confidence_band(folder, monkeypatch):
+    (folder/'config.json').write_text(json.dumps(dict(config=dict(eval_every=50))))
+    events = [dict(update=u, pool='fixed', global_elo=dict(
+        ladder_id='same', rating=1000+u, ci95=[950+u, 1060+u])) for u in (25, 50, 75, 100, 121)]
+    path = folder/'eval_metrics.jsonl'
+    _write(path, *events)
+    original = path.read_bytes()
+
+    def check_plot(fig, folder, name):
+        axis = fig.axes[0]
+        np.testing.assert_allclose(axis.lines[0].get_xdata(), [50, 100])
+        np.testing.assert_allclose(axis.lines[0].get_ydata(), [1050, 1100])
+        band, = axis.collections
+        vertices = band.get_paths()[0].vertices
+        assert set(map(tuple, vertices)) == {(50, 1000), (50, 1110), (100, 1050), (100, 1160)}
+        fig.clear()
+        return name
+
+    monkeypatch.setattr(plots, '_save', check_plot)
+    assert plots._global_elo(folder, 25) == []
+    for last in (100, 121):
+        assert plots._global_elo(folder, last) == ['global_elo.png']
+    assert path.read_bytes() == original
+    events[-1]['global_elo']['ladder_id'] = 'another'
+    _write(path, *events)
+    with pytest.raises(ValueError):
+        plots._global_elo(folder, 121)
+
+
 def test_paired_seats_tempo_and_intervals(folder):
     decks = [fixed('hog-cycle').card_ids, fixed('log-bait').card_ids]
     games = [dict(blue=0, red=1, winner=1, tick=3600, decks=decks, plays=[8, 5]),
@@ -99,7 +146,7 @@ def test_offline_redraw(folder):
     _write(folder/'metrics.jsonl', dict(update=1, learn={'ppo':{'loss':.165}}))
     _write(folder/'eval_metrics.jsonl', dict(update=1, pairs=24, wins=0, score=0, pair_scores=[0]*24))
     first = _pngs(plots.plot_run(folder))
-    assert set(first) == {'training.png', 'health.png', 'evaluation.png'}
+    assert set(first) == {'strength.png', 'behavior.png', 'value.png', 'belief.png', 'optimization.png', 'performance.png'}
     assert _pngs(plots.plot_run(folder)) == first
 
 
@@ -119,8 +166,37 @@ def test_autoelo_sample_and_hardware_axes(folder,monkeypatch):
         heading(ax,title,handles,**kw)
     monkeypatch.setattr(plots,'_heading',read)
     rows = [dict(arm=arm,update=300,elapsed=hours*3600,frames=29491200,elo=1000,gpu=gpu)
-            for arm,gpu,hours in [('a0_full','5090',3),('a1_no_oracle','5080',5)]]
+            for arm,gpu,hours in [('a0_full','5090',3),('a1_no_cycle','5080',5)]]
     plots.plot_autoelo(folder,dict(timeline=rows))
     assert any('Elo by update' in s and '29.5M frames @ u300' in s for s in panels)
     right = panels['Elo by training time (h)']
-    assert 'a0_full [5090]' in right[0] and 'a1_no_oracle [5080]' in right[1]
+    assert 'a0_full [5090]' in right[0] and 'a1_no_cycle [5080]' in right[1]
+
+
+def test_joint_chart_uses_one_fit_and_same_clock_for_both_runs(folder,monkeypatch):
+    ref = folder/'ref'
+    (ref/'elo').mkdir(parents=True)
+    (folder/'config.json').write_text(json.dumps(dict(eval_every=2,elo_reference=str(ref))))
+    (ref/'config.json').write_text(json.dumps(dict(eval_every=1)))
+    def point(u,r):
+        return dict(update=u, rating=r, ci95=[r-5,r+5],sha256=str(u))
+    external = [point(0,0),point(1,13)]
+    (ref/'elo/joint.json').write_text(json.dumps(dict(ladder_id='x',snapshots=external)))
+    _write(ref/'metrics.jsonl',dict(update=1,wall_s=3600,equivalent_5090_factor=.6))
+    _write(folder/'metrics.jsonl',*[dict(update=i,wall_s=360,equivalent_5090_factor=1.) for i in (1,2,3)])
+    _write(folder/'eval_metrics.jsonl',
+           dict(update=2,pool='fixed',global_elo=dict(ladder_id='x',timeline=[point(0,0),point(2,5)])),
+           dict(update=3,pool='fixed',global_elo=dict(ladder_id='x',reference_timeline=external,
+                timeline=[point(0,0),point(2,17),point(3,20)])))
+    def check(fig,folder,name):
+        axis = fig.axes[0]
+        assert '5090' in axis.get_xlabel() and len(axis.collections)==2
+        np.testing.assert_allclose(axis.lines[0].get_xdata(),[0,.2])
+        np.testing.assert_allclose(axis.lines[0].get_ydata(),[0,17])
+        np.testing.assert_allclose(axis.lines[1].get_xdata(),[0,.6])
+        np.testing.assert_allclose(axis.lines[1].get_ydata(),[0,13])
+        fig.clear()
+        return name
+    monkeypatch.setattr(plots,'_save',check)
+    data,_,_ = plots._training_data(folder)
+    assert plots._global_elo(folder,3,data)
