@@ -1,27 +1,17 @@
-"""GPU acceptance on real delayed A1 packets for the opt-in training path."""
+"""GPU acceptance with real delayed frames, two banks and intact BPTT."""
 from copy import deepcopy
 from dataclasses import replace
-import json
-import shutil
-import subprocess
 
 import numpy as np
 import pytest
 import torch
 
-from crrlv2.env.decks import CLASSIC6, fixed
-from crrlv2.env.engine import vector
-from crrlv2.env.reaction import Reaction
 from crrlv2.env.schema import ROOT
 from crrlv2.models import DualLaneCritic, registry
-from crrlv2.models.apex_deploy import extract_legal_masks
 from crrlv2.profiles import load_profile
-from crrlv2.training import Collector, Learner, TerminalReplay, checkpoint
-from crrlv2.training.learner import microbatches, normalize_advantages, random_state
+from crrlv2.training import Collector, Learner, TerminalReplay
+from crrlv2.training.learner import microbatches, _macro, random_state
 from crrlv2.training.returns import prepare_targets
-
-PROFILE = ROOT/'configs/human_s0_smoke'
-FULL = 'rs_10m_full'
 
 
 @pytest.fixture(scope='module',autouse=True)
@@ -50,127 +40,49 @@ def grads(model):
                       for p in model.parameters()])
 
 
-def ability():
-    # Delay the real public Queen frame through the same pre-submit buffer.
-    deck = fixed(['ArcherQueen',*CLASSIC6['xbow'][1:]])
-    with vector(1) as env:
-        env.set_env_decks(0,deck,fixed())
-        env.set_env_next_seed(0,2)
-        env.reset()
-        z = np.zeros(1,np.int32)
-        opts = dict(strict_human_obs=True,oracle_mode=0,include_privileged=False)
-        delay = Reaction()
-        b = env.pack_v4(**opts)
-        for t in range(132):
-            u = delay.push(b.packed,None).packed
-            if u[0,176] & 48:
-                slot = 5 if u[0,176] & 16 else 6
-                return torch.from_numpy(u[0].view(np.int32)).cuda(),slot
-            if t==72:
-                tile = np.flatnonzero(extract_legal_masks(u[0])[1][0])[0]
-                b = env.step_v4(z+1,z+int(tile),z,z,**opts)
-                assert b.accepted.all()
-            else:
-                b = env.step_v4(z,z,z,z,**opts)
-    pytest.fail('missing real ability')
-
-
-def _replay(pairs):
-    ring = TerminalReplay(capacity=4096,seed=7)
-    ring._allocate()
-    ring._count = 4096
-    ring._data['u'][:] = pairs[0,0,0].cpu().numpy().view(np.uint32)
-    ring._data['winner'].fill(1)
-    ring._data['steps_to_terminal'].fill(3)
-    ring._data['decision_index'].fill(0)
-    return ring
-
 
 @pytest.fixture(scope='module')
 def sample():
-    cfg = replace(load_profile(PROFILE),profile=FULL,actor_micro=96,ticks=96,ppg_every=1)
-    actor = registry.build(FULL,seed=642).cuda()
+    cfg = replace(load_profile(ROOT/'configs/smoke'),rollout_steps_per_env=48,ppo_minibatches=24,critic_minibatches=48,ppg_every=1,emagnet_weight=.01)
+    actor = registry.build(cfg.profile,seed=642,enabled_aux=cfg.enabled_aux).cuda()
     critic = DualLaneCritic(seed=6).cuda()
     with Collector(actor,critic,cfg.rollout()) as col:
         batch = col.collect()
-    assert batch.stale_rejected.any()
-    assert batch.sequences.reset_before[:,:2].all()
-    assert not (batch.packed[:,:2,:,176]&63).any()
-    play = batch.packed[:,:,:,176]
-    assert ((play & (play>>8) & 15)>0).any()
-    return cfg,actor,critic,batch
-
-
-def test_fast_targets(sample):
-    cfg,actor,critic,batch = sample
-    # Exercise both a committed terminal reservoir and still open rows.
-    batch = replace(batch,dones=batch.dones.clone())
-    batch.dones[:,-2:,:2] = True
-    source = batch.critic_packed.clone()
-    pairs = source.view(4,cfg.ticks,2,-1,3712).transpose(2,3)
-    for aux in (False,True):
-        a,b = _replay(pairs),_replay(pairs)
-        before = prepare_targets(batch,a,seed=27,need_aux=aux)
-        after = prepare_targets(batch,b,seed=27,need_aux=aux,fast_data=True)
-        assert before[2]==after[2] and after[2]['replay_samples']>0
-        assert after[2]['replay_inserted'] > 0
-        for key,v in a._data.items():
-            assert np.array_equal(v,b._data[key]),key
-        assert torch.equal(batch.critic_packed,source)
-        assert before[0]['sequences'] is after[0]['sequences']
-        for left,right in zip(before[:2],after[:2]):
-            assert left.keys()==right.keys()
-            for k in left.keys()-{'sequences'}:
-                assert torch.equal(left[k],right[k]),k
-        assert a._pending.keys()==b._pending.keys()
-        for key,game in a._pending.items():
-            for old,new in zip(game.saved,b._pending[key].saved,strict=True):
-                assert old['decision_index']==new['decision_index']
-                assert np.array_equal(old['u'],new['u'])
-
-
-def _targets(batch,fast):
-    x,y,_=prepare_targets(batch,TerminalReplay(),seed=1,fast_data=fast)
-    x['adv'],_=normalize_advantages(x['adv'],x['valid'] & ((x['packed'][...,176]&63)!=0))
-    return x,y
+    q = np.arange(88,96,2)
+    x,y,_ = prepare_targets(batch,TerminalReplay(),seed=123,**cfg.targets())
+    assert _macro(x,q,'ppo')[0] > 0
+    return cfg,actor,critic,batch,x,y,q
 
 
 def test_real_gradients(sample,monkeypatch):
-    cfg,model,critic,batch = sample
+    cfg,model,critic,_,x,y,q = sample
+    # Exercise both the labeled and unlabeled paths on the same real inputs
+    # in eager and captured backward. The short collector run has no terminals.
+    y = {k: v.clone() if k in ('is_replay','win_loss_valid','win_loss') else v for k,v in y.items()}
+    y['is_replay'][:,q[0],:2] = True
+    y['win_loss_valid'][:,q[0],0] = True
+    y['win_loss'][:,q[0],0] = 1.
     ref = {}
-    for name,data,graph,emb in [('eager',False,False,False),('L1',True,False,False),
-                                ('graph',True,True,False),('fast',True,True,True)]:
-        x,y = _targets(batch,data)
+    for name,graph,emb in [('eager',False,False),('graph',True,False),('fast',True,True)]:
         l = Learner(deepcopy(model),deepcopy(critic),**replace(cfg,cuda_graphs=graph,fast_embedding=emb).learner())
-        # Include a real ability intent and its delayed echo in the gradient check.
-        u,slot = ability()
-        x['packed'] = x['packed'].clone()
-        x['actions'] = x['actions'].clone()
-        seq = x['sequences']
-        x['sequences'] = deepcopy(seq)
-        x['packed'][0,68,0] = u
-        x['actions'][0,68,0,0] = slot
-        x['actions'][0,68,0,1] = 0
-        x['sequences'].prev_actions[0,70,0] = registry.record_action(
-            registry.initial_state(l.actor,1),u[None],u.new_tensor([[slot,0]])).echo[0]
         got = {}
         # Reuse the same graph at distinct addresses, including blank and WAIT-only rows.
-        for j,q in enumerate([np.arange(0,32,2),np.arange(64,96,2)]):
+        for j,q in enumerate([np.arange(0,8,2),q]):
             with torch.no_grad():
-                for i,b in enumerate(microbatches(x,q,96)):
+                for i,b in enumerate(microbatches(x,q,cfg.actor_microbatch_size)):
                     lp = l._logp(l.actor,b)
                     for k,v in enumerate(lp):
                         got[f'policy{j}/{i}/{k}'] = v.masked_fill(v < -1.e8,0.).clone()
         with torch.no_grad():
             t=l.critic(y['u'][:,66].flatten(0,1))
-            got['value']=torch.cat([t.long_51,t.short_51,t.wdl],-1)
+            got['value']=torch.cat([t.value_main_51,t.win_loss],-1)
         for phase in ('ppo','ppg','critic'):
             opt = l.optimizers[phase]
             def capture(lr):
                 got[phase]=grads(opt.model).clone()
                 return got[phase].norm(),got[phase].isfinite().all()
             monkeypatch.setattr(opt,'step',capture)
-            group = q if phase!='critic' else q[:8]
+            group = q if phase!='critic' else q[:2]
             anchor = l._anchors(x,[q])[0] if phase=='ppg' else None
             assert l._grad(phase,y if phase=='critic' else x,group,l.schedule(),anchor)['good']
         if not ref:
@@ -184,81 +96,37 @@ def test_real_gradients(sample,monkeypatch):
                     assert torch.equal(a,b)
 
 
-def test_graph_live_tensors(sample):
-    # Reuse one capture across changed counts, prior, entropy, EMA and weights.
-    cfg,actor,critic,batch = sample
-    x,_ = _targets(batch,True)
-    learners = [Learner(deepcopy(actor),deepcopy(critic),
-                        **replace(cfg,cuda_graphs=g,mode='emagnet_fwd').learner())
-                for g in (False,True)]
-    first = None
-    for start,beta in ((64,.04),(65,.009)):
-        for l in learners:
-            schedule = dict(l.schedule(),beta_prior=beta,beta_tile=beta/5)
-            metrics = {}
-            l._ppo(x,[np.arange(start,start+32,2)],schedule,metrics)
-            assert metrics['actor_steps']==1
-            assert not any(l.rollbacks.values())
-        if first is None:
-            first = learners[1].graphs.training
-        assert first is not None and learners[1].graphs.training is first
-        a,b = learners
-        for left,right in ((a.actor,b.actor),(a.ema,b.ema)):
-            assert all(torch.equal(p,q) for p,q in zip(left.parameters(),right.parameters(),strict=True))
-        assert torch.equal(a.actor_ppo_opt.m,b.actor_ppo_opt.m)
-        assert torch.equal(a.actor_ppo_opt.v,b.actor_ppo_opt.v)
 
-
-def test_graph_phase_eviction_preserves_live_workspaces(sample, monkeypatch):
-    """Cross a full CUDA stream pool rotation with two long-lived readers."""
-    from weakref import WeakValueDictionary
-    from crrlv2.training import graphs, ppo, sequences
-
-    cfg, model, critic, batch = sample
-    cfg = replace(cfg, cuda_graphs=True, fast_embedding=True)
-    learner = Learner(deepcopy(model), deepcopy(critic), **cfg.learner())
-    data, _ = _targets(batch, True)
-    q = np.arange(64, 96, 2)
-    b = next(microbatches(data, q, cfg.actor_micro))
-    frozen = deepcopy(model).eval().requires_grad_(False)
-    frozen._rollout_weights = registry.expand_frozen_weights(frozen)
-    reader = graphs.FrozenGraph(64)
-    u = b['packed'][:64].contiguous()
-    state = registry.initial_state(frozen, len(u))
-
-    # Detect aliasing *before* a graph destructor can poison the CUDA context.
-    live = WeakValueDictionary()
-    enter = torch.cuda.graph.__enter__
-    def check(ctx):
-        handle = ctx.capture_stream.cuda_stream
-        assert handle not in live
-        live[handle] = ctx.cuda_graph
-        return enter(ctx)
-    monkeypatch.setattr(torch.cuda.graph, '__enter__', check)
-
+def test_ppg_off_and_ema_epoch(sample,monkeypatch):
+    cfg,actor,critic,_,x,_,q = sample
+    cfg = replace(cfg,ppg_every=0,aux_grad_every=1,cuda_graphs=True)
+    learner = Learner(deepcopy(actor),deepcopy(critic),**cfg.learner())
+    assert learner.actor_ppg_opt is None and 'ppg_opt' not in learner.state_dict()
+    monkeypatch.setattr(learner,'_anchors',lambda *_: pytest.fail('PPG off'))
+    monkeypatch.setattr(learner,'_critic',lambda *_: None)
+    # Reuse real on-policy batches and inspect a single, complete epoch.
+    from crrlv2.training import sequences
+    forced = np.arange(0,8,2)
+    x = dict(x,packed=x['packed'].clone())
+    x['packed'][:,forced,:,176] = 0
+    monkeypatch.setattr(sequences,'groups',lambda *_: [forced,q,q])
+    result = learner.update(x,{})
+    assert result['ppo_rollback_fraction']==0 and result['ppo_planned_steps']==3
+    assert result['actor_steps']==2 and not result['ppg_attempted']
+    assert result['ppg_s']==0 and learner.graphs.phase=='ppo'
+    assert result['aux_grad']['policy_norm']>0
+    for key in cfg.enabled_aux:
+        grad = result['aux_grad'][key]
+        assert grad['norm']>0 and abs(grad['cosine'])<=1.
     with torch.no_grad():
-        ref = reader.step(frozen, u, state)[0].act.clone()
-    assert np.isfinite(learner._score(data, q)).all()
-    for i in range(35):
-        phase = 'ppg' if i % 2 else 'ppo'
-        anchors = learner._anchors(data, [q])[0] if phase == 'ppg' else None
-        result = learner._grad(phase, data, q, learner.schedule(), anchors)
-        assert result['good'] and result['signal'] and len(live) == 3
-        torch.cuda.empty_cache()
-        assert np.isfinite(learner._score(data, q)).all()
-        with torch.no_grad():
-            assert torch.equal(reader.step(frozen, u, state)[0].act, ref)
-            out = sequences.forward(learner.actor, b, False)
-            expected = ppo.logps(out, *ppo.legal_masks(b['packed']))
-            actual = learner._logp(learner.actor, b)
-            assert all(torch.equal(x, y) for x, y in zip(actual, expected, strict=True))
+        for p,prev,current in zip(learner.ema.parameters(),actor.parameters(),learner.actor.parameters()):
+            assert torch.equal(p,torch.lerp(prev,current,1-learner.decay))
 
 
 @pytest.mark.parametrize('phase,kind',[('ppo','kl'),('ppg','kl'),('ppo','nan'),('ppg','inf'),('critic','nan')])
 def test_fast_transaction(sample,monkeypatch,phase,kind):
-    cfg,actor,critic,batch = sample
-    x,y = _targets(batch,True)
-    cfg = replace(cfg,cuda_graphs=True,fast_embedding=True,mode='emagnet_fwd')
+    cfg,actor,critic,_,x,y,q = sample
+    cfg = replace(cfg,cuda_graphs=True,fast_embedding=True)
     l = Learner(deepcopy(actor),deepcopy(critic),**cfg.learner())
     opt = l.optimizers[phase]
     original = opt.step
@@ -278,7 +146,7 @@ def test_fast_transaction(sample,monkeypatch,phase,kind):
     if phase=='critic':
         l._critic(y,l.schedule(),{})
     else:
-        getattr(l,'_'+phase)(x,[np.arange(64,96,2)],l.schedule(),{})
+        getattr(l,'_'+phase)(x,[q],l.schedule(),{})
         assert l.graphs.training is not None
     assert l.rollbacks[phase]==1 and l.rollbacks['nonfinite']==int(kind!='kl')
     assert torch.equal(opt.vector(),before[0]) and torch.equal(opt.m,before[1]) and torch.equal(opt.v,before[2])
@@ -289,58 +157,76 @@ def test_fast_transaction(sample,monkeypatch,phase,kind):
     assert torch.equal(random[2],now[2]) and torch.equal(random[3],now[3])
 
 
-def test_fast_twins(tmp_path):
-    cfg=tmp_path/'run.cfg'
-    cfg.write_text(f'@include "{PROFILE}/run.cfg"\n[run]\nprofile={FULL}\n'
-                   '[train]\nfast_data=true\ncuda_graphs=true\nfast_embedding=true\n'
-                   '[rollout]\nprepack=true\nfrozen_graph_rows=16\nvalue_micro=8\n'
-                   '[learner]\nseq_len=16\nactor_micro=96\nwait_bias_init=0\nmana_prior_kl_weight=0\nfull_elixir_leak_weight=0\n')
-    cmd=['bash','scripts/run.sh']
-    subprocess.check_output([*cmd,'check-config','--config',cfg],cwd=ROOT)
-    left,right = tmp_path/'left',tmp_path/'right'
-    def run(folder,*extra):
-        return subprocess.check_output([*cmd,'run','--config',cfg,'--run-dir',folder,
-                                        '--updates','1','--publish-history',*extra],cwd=ROOT,text=True)
-    run(left)
-    shutil.copytree(left,right)
-    for d in (left,right):
-        assert 'new-games' in run(d,'--resume')
-        row = json.loads((d/'metrics.jsonl').read_text().splitlines()[-1])
-        assert row['collector']['state_reset_rows']==48 and row['learn']['ppg_steps']
-        assert not any(row['learn']['rollback'].values())
-    heads=[checkpoint.load(d/'checkpoints',verify_only=True)[1] for d in (left,right)]
-    assert heads[0]==heads[1] and heads[0]['update']==2
-    print('fast two-branch checkpoint',*[i['key'] for i in heads])
-    assert checkpoint.digest(left/'policies/actor_u000002.npz')==checkpoint.digest(right/'policies/actor_u000002.npz')
-
 
 @torch.no_grad()
-def test_pipelined_rollout_and_frozen_switches():
-    cfg=replace(load_profile(PROFILE),profile=FULL,ticks=48,envs_per_chip=8)
-    actor=registry.build(FULL,seed=123).cuda()
-    critic=DualLaneCritic(seed=456).cuda()
-    other=registry.build(FULL,seed=312).cuda()
-    other.p['4_heads/wait_bias'].add_(2.)
-    opponents={0:actor,1:other}
-    def play(fast):
-        opt=replace(cfg,prepack=fast,frozen_graph_rows=16 if fast else 0,value_micro=16 if fast else 0)
-        with Collector(actor,critic,opt.rollout(),opponents=opponents) as col:
-            trajectory=[col.collect(),col.collect()]
-            frozen=[bank.frozen_states[FULL] for bank in col.banks]
-            assert len(col.cache)==2
-            if fast:
-                assert col.frozen_graph.capture is not None
-        return trajectory,frozen
-    old,prev=play(False)
-    new,curr=play(True)
-    for a,b in zip(old,new):
-        for key in ('packed','critic_packed','both_actions','old_logp','accepted','stale_rejected',
-                    'transition_mask','reset_before','prev_actions','dones'):
-            left,right=getattr(a,key),getattr(b,key)
-            assert torch.equal(left,right), key
-        for key in ('v','vs','tail_v','tail_vs'):
-            error('split '+key,getattr(a,key),getattr(b,key))
-    for a,b in zip(prev,curr):
-        for k in vars(a):
-            assert torch.equal(getattr(a,k),getattr(b,k)),k
+def test_exact_size_frozen_cache_switch_and_eviction(sample):
+    """Changing the group order, weights and cache residency must not change logits or GRU state."""
+    from crrlv2.training.graphs import FrozenGraph
+    from crrlv2.models.recurrent_state import gather_rows, scatter_rows
 
+    _,_,_,batch,*_ = sample
+    packets = batch.packed[:,-1].flatten(0,1)[:16].contiguous()
+    models = [registry.build('rs_3m_gru',seed=seed).eval().cuda().requires_grad_(False)
+              for seed in (21,67)]
+    for model in models:
+        model._rollout_weights = registry.expand_frozen_weights(model)
+    cache = FrozenGraph(rows=6, budget_rows=7)
+    state = registry.initial_state(models[0],len(packets))
+    sizes = ((4,3,2,2,2,2,7), (2,3,2,3,2,7), (3,2,3,2))
+    for i,group_sizes in enumerate(sizes):
+        torch.cuda.synchronize()
+        cache.begin_rollout()
+        for j,n in enumerate(group_sizes):
+            rows = (torch.arange(n,device='cuda')*3+j)%len(packets)
+            model = models[(i+j)%2]
+            expected,next_state = registry.step(model,packets[rows],gather_rows(state,rows))
+            actual,result = cache.step(model,packets,state,rows)
+            assert torch.equal(expected.act,actual.act) and torch.equal(expected.tile,actual.tile)
+            for k,v in next_state.items():
+                assert torch.equal(v,result[k]),k
+            state = scatter_rows(state,rows,result)
+            assert sum(cache.graphs) <= 7 and 7 not in cache.graphs
+        if i==0:
+            assert set(cache.graphs)=={4,3} and cache.misses==5
+        else:
+            assert set(cache.graphs)=={2,3}
+            assert cache.hits == sum(n<=6 for n in group_sizes)
+
+
+def test_model_independent_sequence_and_graph(sample):
+    """Opaque state and ordinary named parameters work without a GRU-specific adapter."""
+    from crrlv2.models.apex import ActorOutput
+
+    class TinyActor(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.readout = torch.nn.Linear(5, 7)
+
+        def initial_state(self, batch_size, device):
+            return dict(memory=torch.zeros(batch_size, 5, device=device))
+
+        def forward(self, obs, state, prev_actions, reset_mask, enabled_aux):
+            assert not enabled_aux
+            # A deliberately different layout and history update.
+            z = state['memory']
+            steps = []
+            for x, reset in zip(prev_actions.transpose(0, 1), reset_mask.T):
+                z = (z + x[:, :5].float().tanh()).masked_fill(reset[:, None], 0.)
+                steps.append(self.readout(z))
+            logits = torch.stack(steps, 1)
+            tile = logits.new_zeros(*logits.shape[:2], 4, 576)
+            return ActorOutput(logits, tile), dict(memory=z)
+
+    _,_,critic,_,x,_,q = sample
+    learner = Learner(TinyActor().cuda(),deepcopy(critic),actor_micro=48,cuda_graphs=True)
+    x = dict(x)
+    from copy import copy
+    x['sequences'] = copy(x['sequences'])
+    rows = 4*x['valid'].shape[2]
+    x['sequences'].starts = {int(q[0]):learner.actor.initial_state(rows,'cuda')}
+    status = learner._grad('ppo',x,q,learner.schedule())
+    assert status['good'] and status['signal'] and learner.graphs.phase=='ppo'
+    assert learner.actor_ppo_opt.m.abs().sum()>0
+    state = learner.state_dict()
+    learner.load_state_dict(state)
+    assert set(state['actor']['p']) == {'readout.weight','readout.bias'}
