@@ -5,99 +5,209 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>皇室战争 · CRRLv2</title>
 <style>
-:root{color-scheme:dark;--bg:#101719;--panel:#172023;--line:#2c3c3e;--text:#edf5f1;--muted:#9cadaa;--mint:#a9efc8;--blue:#8acbff;--red:#ffa6a1;--purple:#d6a7fb;--amber:#ffd480}
-*{box-sizing:border-box}
-body{margin:0;background:radial-gradient(ellipse at 25% 0,#1b2a28,transparent 52%),var(--bg);color:var(--text);font:14px/1.5 system-ui,sans-serif}
-main{max-width:1050px;margin:auto;padding:20px 24px 26px}
-header{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;margin-bottom:15px}
-header h1{margin-right:auto}
-header label{display:grid;gap:2px;font-size:12px;color:var(--muted)}
-header select{min-width:9em;padding:4px 7px}
-h1,h2,p{margin:0}h1{font-size:clamp(22px,3.3vw,30px);letter-spacing:.02em}h2{font-size:15px}
-small,.muted{color:var(--muted)}
-#connection{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:12px}
-#connection::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--mint)}
-#connection[data-offline]::before{background:var(--red)}
-.layout{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(265px,1fr);gap:20px;align-items:start}
-.match{overflow:hidden;background:#151f20;border:1px solid var(--line);border-radius:14px;box-shadow:0 16px 44px #070f1040}
-.scoreboard{display:grid;grid-template-columns:1fr auto 1fr;gap:8px;align-items:center;padding:10px 13px;border-bottom:1px solid var(--line)}
-.scoreboard>div:last-child{text-align:right}
-.team{font-weight:750}.team[data-seat="0"]{color:var(--blue)}.team[data-seat="1"]{color:var(--red)}
-.score{font-size:15px;display:block;font-variant-numeric:tabular-nums}
-.clock{min-width:87px;text-align:center}
-#clock{display:block;font-size:23px;line-height:1.15;font-weight:760;font-variant-numeric:tabular-nums}
-#phase{font-size:11px;color:#c4dfcf}
-.arena{position:relative;background:#142321;display:flex;justify-content:center;padding:5px 0;user-select:none}
-canvas{display:block}
-#board{width:min(100%,calc(max(350px,100dvh - 290px) * .5625));aspect-ratio:18/32;height:auto;border-radius:5px;touch-action:none;user-select:none;cursor:crosshair}
-#board.dragging{cursor:grabbing}
-.overlay{position:absolute;inset:0;display:grid;place-items:center;padding:12px;pointer-events:none;z-index:2}
-.overlay>div{pointer-events:auto;display:grid;gap:10px;text-align:center;background:#111b1bf2;border:1px solid #59716a;border-radius:12px;padding:18px 22px;box-shadow:0 10px 30px #07100f88}
-.overlay h2{font-size:22px}
+:root{
+  color-scheme:dark;
+  --bg:#071014;--panel:#0f1c22;--well:#091419;--line:#22373e;--edge:#365159;
+  --text:#eff7f9;--muted:#9bb1ba;--mint:#7ce4be;--blue:#7dcaff;--red:#ff9185;
+  --purple:#d6a1ff;--amber:#ffca81;--gap:clamp(10px,1.22vw,22px);--pad:clamp(12px,1.1vw,18px);
+}
+*{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:var(--edge) transparent}
 [hidden]{display:none!important}
-.tray{padding:10px 12px 8px;border-top:1px solid var(--line);user-select:none}
-.tray.cancel-zone{background:linear-gradient(180deg,#2b1c1f99,#151f20);border-top-color:#b35c5c}
-.hand{display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) minmax(0,.8fr);gap:6px}
-button,select,.download{font:inherit;color:var(--text);background:#233231;border:1px solid #405552;border-radius:7px;padding:7px 10px}
-button,.download{cursor:pointer}
-button:hover:not(:disabled),.download:hover{background:#2f4540;border-color:#75988a}
-button:focus-visible,select:focus-visible,summary:focus-visible,a:focus-visible{outline:2px solid var(--mint);outline-offset:2px}
-button:disabled{opacity:.5;cursor:default}
-.card,.next{position:relative;min-width:0;display:grid;justify-items:center;gap:1px;padding:4px 1px;background:linear-gradient(153deg,#2a3b39,#1a2827);border-color:#405653;touch-action:none;user-select:none}
-.card[data-off]{filter:saturate(.25);opacity:.62}
+body{margin:0;background:radial-gradient(ellipse at 49% 38%,#173330 0%,transparent 62%),var(--bg);color:var(--text);font:14px/1.5 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{margin:auto;max-width:1390px;height:100dvh;padding:clamp(8px,1.55vh,20px) var(--gap);display:grid;
+  grid-template-columns:minmax(246px, .91fr) minmax(360px,1.56fr) minmax(314px,1.08fr);
+  grid-template-rows:auto minmax(0,1fr);grid-template-areas:"brand match right" "left match right";
+  gap:var(--gap);overflow:hidden}
+.layout{display:contents}
+header{grid-area:brand;padding:5px 2px 0;min-width:0}
+.brand{display:flex;align-items:center;gap:7px;color:var(--mint);font-size:18px;letter-spacing:.07em;font-weight:850}
+.brand span{font-size:12px;border:1px solid #32574d;letter-spacing:0;padding:0 5px;border-radius:4px}
+h1,h2,p{margin:0}
+h1{font-size:clamp(17px,1.36vw,22px);margin:10px 0 5px;text-wrap:balance;letter-spacing:.015em}
+h2,summary{font-size:15px;font-weight:680}
+summary{cursor:pointer;list-style:none}
+summary::-webkit-details-marker{display:none}
+summary::before{content:"";display:inline-block;vertical-align:3px;width:6px;height:6px;margin:0 10px 0 1px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
+details[open]>summary::before{transform:rotate(45deg)}
+small,.muted{color:var(--muted)}
+#connection{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:11px}
+#connection::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--mint);box-shadow:0 0 7px #70e6c57a}
+#connection[data-offline]::before{background:var(--red)}
+.rail{display:flex;flex-direction:column;gap:12px;min-height:0;min-width:0;overflow:auto;overscroll-behavior:contain}
+.left-rail{grid-area:left}
+.right-rail{grid-area:right}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:var(--pad);min-width:0}
+button,select,.download{font:inherit;color:var(--text);border-radius:7px;border:1px solid var(--edge);background:#172a31;cursor:pointer;padding:8px;transition:background-color .12s,border-color .12s}
+button:hover:not(:disabled),.download:hover,select:hover:not(:disabled){background:#21373e;border-color:#6a979e}
+button:focus-visible,select:focus-visible,summary:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid var(--mint);outline-offset:2px}
+button:disabled{opacity:.42;cursor:default}
+button.primary,button.primary:hover:not(:disabled){color:#072921;background:var(--mint);border-color:var(--mint);font-weight:750}
+button.primary:hover:not(:disabled){background:#a1f3d6}
+.buttons{display:grid;grid-template-columns:1fr 1fr;gap:7px}
+.buttons button{white-space:nowrap;font-size:13px;font-weight:600;min-height:38px}
+#pause::before{content:"Ⅱ";margin-right:7px;font-weight:850}
+#pause[data-paused=true]::before{content:"▶";font-size:11px}
+#rewind:not(:disabled),#restart.dirty{color:var(--amber);border-color:#735337;background:#2e261f}
+#rewind:hover:not(:disabled),#restart.dirty:hover{background:#423527}
+.download{text-decoration:none;text-align:center;color:var(--mint)}
+.setup-note{font-size:12px;color:var(--amber)}
+.hints-box summary{font-size:13px;color:var(--muted)}
+.hints{display:grid;grid-template-columns:auto auto;justify-content:space-between;justify-items:start;gap:7px;color:var(--muted);font-size:12px;margin-top:10px}
+.hints>*:nth-child(even){justify-self:end}
+kbd{font:11px system-ui;background:var(--well);border:1px solid var(--edge);padding:0 5px;border-radius:4px;color:var(--text)}
+/* Match and hand size independently. Only the board uses the arena's aspect ratio. */
+.match{grid-area:match;display:grid;grid-template-rows:auto minmax(0,1fr) auto;min-width:0;min-height:0;gap:8px;justify-items:center}
+.scoreboard,.tray{width:min(100%,max(420px,49vh))}
+.scoreboard{display:grid;grid-template-columns:1fr auto 1fr;gap:6px;align-items:center}
+.scoreboard>div:not(.clock){display:flex;gap:10px;align-items:center}
+.scoreboard>div:last-child{flex-direction:row-reverse}
+.team{font-weight:650}
+.team[data-seat="0"]{color:var(--blue)}
+.team[data-seat="1"]{color:var(--red)}
+.score{font-size:16px;white-space:nowrap}
+.clock{display:flex;align-items:center;gap:8px}
+#clock{font-size:23px;line-height:1.35;font-weight:720;letter-spacing:.02em}
+#phase{font-size:11px;color:var(--purple)}
+.arena{width:100%;container-type:size;display:grid;place-items:center;position:relative;isolation:isolate;user-select:none}
+canvas{display:block}
+#board{width:min(100cqw,56.25cqh);height:auto;aspect-ratio:9/16;touch-action:none;user-select:none;cursor:crosshair;border-radius:8px;box-shadow:0 0 0 1px #55807391,0 15px 46px #0006}
+#board.dragging{cursor:grabbing}
+.overlay{position:absolute;inset:0;display:grid;place-items:center;pointer-events:none;z-index:2}
+.overlay>div{pointer-events:auto;display:grid;gap:10px;text-align:center;background:#091619f5;border:1px solid #527467;border-radius:12px;padding:18px;box-shadow:0 12px 32px #04080966;max-width:90%}
+.overlay h2{font-size:20px}
+.overlay p{font-size:12px}
+.overlay button{padding:7px 16px;margin:2px}
+.tray{padding:9px 10px 4px;background:var(--panel);border:1px solid var(--line);border-radius:12px;user-select:none}
+.tray.cancel-zone{background:#291e24;border-color:#a25b59}
+.hand{display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) minmax(0,.84fr);gap:6px}
+.card,.next,#predicted-hand div{position:relative;min-width:0;display:grid;justify-items:center;align-content:center;gap:2px;
+  padding:4px 1px;background:linear-gradient(165deg,color-mix(in srgb,var(--card,#68a399) 13%,#102029),#122329);
+  border-radius:7px;border:1px solid color-mix(in srgb,var(--card,#889bb0) 25%,#18323a)}
+.card,.next{touch-action:none;user-select:none;height:clamp(62px,7.6vh,80px)}
+.card[data-off]{filter:saturate(.22);opacity:.54}
 .card[data-queued]{border-color:var(--amber);box-shadow:inset 0 0 0 1px var(--amber)}
 .card[aria-pressed=true]{border-color:var(--mint);box-shadow:inset 0 0 0 1px var(--mint),0 0 10px #a9efc833;opacity:1;filter:none}
-.card .icon,.next .icon{font-size:20px;line-height:1.2;color:var(--card,#b6d9c9)}
-.cost,.hotkey{position:absolute;border-radius:4px;font-size:10px;min-width:15px;text-align:center}
-.cost{right:3px;top:3px;background:#7546a9;color:#fff}
-.hotkey{left:3px;top:3px;background:#121d1d;color:#c5d5d0}
-.card .name,.next .name{font-size:12px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;padding:0 2px}
-.next{align-content:center;border-radius:7px;border:1px dashed #405653;background:#1b2727}
+.icon{color:var(--card,#b6d9c9);font-size:23px;line-height:1.14;display:grid;place-items:center}
+.icon svg{display:block;width:1.1em;height:1.1em}
+.card .icon{margin-top:6px}
+.name{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;padding:0 1px}
+.cost,.hotkey{position:absolute;font-size:10px;font-weight:700;text-align:center}
+.cost{right:3px;top:3px;border-radius:50% 50% 50% 4px;min-width:16px;height:16px;background:#8951bc;color:#fff}
+.hotkey{left:5px;top:3px;color:#b7c6cc}
+.next{border:1px dashed #44575d;background:var(--well)}
+.next .icon{font-size:17px}
 .next small{font-size:10px}
-.waterline{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:7px;font-size:12px}
-.waterline strong{color:var(--purple);font-variant-numeric:tabular-nums;min-width:66px}
-.water{display:grid;grid-template-columns:repeat(10,1fr);gap:3px;flex:1;min-width:70px}
-.water>i{height:8px;background:#342c3b;border-radius:2px;overflow:hidden;display:block}
-.water>i>span{display:block;height:100%;background:linear-gradient(90deg,#ad73e5,#ce96f5)}
-.water>i>b{display:block;position:relative;top:-8px;height:100%;background:repeating-linear-gradient(135deg,#8554ac 0 3px,#b995d2 3px 5px)}
-#feedback{min-height:18px;margin-top:4px;color:var(--mint);font-size:11px}
+#abilities:not([hidden]){display:flex;justify-content:center;gap:5px;margin-top:4px}
+#abilities button{font-size:12px;padding:3px 10px}
+.waterline{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:6px;font-size:12px}
+.waterline strong{color:var(--purple);min-width:59px}
+.water{display:grid;grid-template-columns:repeat(10,1fr);gap:3px;flex:1;min-width:54px}
+.water>i{height:9px;background:#332a42;border-radius:3px;overflow:hidden;display:block}
+.water>i>span{display:block;height:100%;background:linear-gradient(90deg,#ab6ce5,#d69af8)}
+.water>i>b{display:block;position:relative;top:-9px;height:100%;background:repeating-linear-gradient(135deg,#8554ac 0 3px,#b995d2 3px 5px)}
+#feedback{height:17px;color:var(--mint);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #feedback[data-error]{color:var(--red)}
 #feedback[data-warn]{color:var(--amber)}
-aside{display:grid;gap:12px}
-.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:13px 15px}
-.controls{display:grid;grid-template-columns:1fr 1fr;gap:8px 10px;margin-top:9px}
-.controls label{display:grid;gap:3px;font-size:12px;color:var(--muted);min-width:0}
-.controls label:first-child{grid-column:1/-1}
-.controls select{width:100%;padding:5px 7px}
-.buttons{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
-.primary{background:#30604f;border-color:#548b74;color:#f1fff6;font-weight:700}
-.primary.dirty{background:#705524;border-color:#d8a94e;color:#fff7e0}
-.download{display:inline-block;text-decoration:none;padding:4px 7px;margin-top:8px;font-size:12px;color:var(--mint)}
-kbd{font:11px system-ui;background:#202e30;border:1px solid #394b4b;padding:0 4px;border-radius:3px;color:#d8e5df}
-.hints{margin-top:8px;color:var(--muted);font-size:11px}
-.setup-note{margin-top:6px;color:var(--amber);font-size:11px}
-.towers{display:grid;grid-template-columns:1fr 1fr;margin-top:5px;gap:6px 10px}
-.tower-row{display:grid;grid-template-columns:1fr auto;align-items:center;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+/* Match log and tower health */
+.towers{display:grid;grid-template-columns:1fr 1fr;margin-top:12px;gap:16px}
+.towers .team{font-size:12px}
+.tower-row{display:flex;justify-content:space-between;position:relative;padding:7px 0 6px;color:var(--muted);font-size:11px}
+.tower-row::after{content:"";position:absolute;bottom:0;width:100%;height:3px;border-radius:3px;background:linear-gradient(to right,var(--side) var(--hp),#26373e var(--hp))}
 .tower-row strong{color:var(--text);font-weight:600}
-ol{list-style:none;margin:5px 0 0;padding:0;max-height:152px;overflow:auto}
-li{display:flex;gap:8px;align-items:baseline;padding:3px 0;border-bottom:1px solid #293938;font-size:12px}
-li:last-child{border-bottom:0}li time{color:var(--muted);font-variant-numeric:tabular-nums;min-width:36px}
-summary{cursor:pointer;font-weight:720}
-#prediction{font-size:22px;color:var(--mint);font-weight:700;font-variant-numeric:tabular-nums}
-#curve{width:100%;height:76px;margin:5px 0;border-radius:5px;background:#121b1c}
-@media(max-width:690px){main{padding:12px 9px}header{margin-bottom:8px}.layout{grid-template-columns:1fr;gap:10px}.scoreboard{padding:6px 10px}#board{width:min(100%,calc(max(350px,100dvh - 240px) * .5625))}.panel{padding:10px 12px}}
-#perspective>p,#curve{display:none}
-.pick {display:grid; grid-template-columns:1fr 1fr; gap:4px; margin-top:8px}
-.pick select {width:100%; min-width:0}
-.pick strong {grid-column:span 2}
+.events{flex:1 1 auto;min-height:112px;display:flex;flex-direction:column;overflow:hidden}
+ol{list-style:none;margin:8px 0 0;padding:0;overflow:auto}
+li,.play-card{display:flex;gap:10px;align-items:center;font-size:12px}
+li{padding:8px 0;border-bottom:1px solid var(--line)}
+li:last-child{border-bottom:0}
+li time{color:var(--muted);min-width:48px}
+.play-card .icon{font-size:16px}
+.play-card .name{font-weight:500}
+li.muted{justify-content:center;padding:17px 0}
+/* AI analysis */
+#perspective{border-color:#305046}
+#analysis-time{float:right;font-size:11px;font-weight:400;line-height:22px;letter-spacing:0}
+.metrics{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+.metrics>div{display:grid;gap:3px;background:var(--well);border-radius:7px;padding:9px 10px}
+.metrics output{font-size:clamp(23px,2vw,30px);font-weight:680;color:var(--mint);line-height:1.27}
+.metrics small{font-size:11px}
+.metrics #estimate{color:var(--purple)}
+#curve{width:100%;height:clamp(54px,8.5vh,96px);margin:8px 0 13px;border-radius:7px;background:var(--well)}
+.analysis-row{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:12px}
+#predicted-hand{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;margin-top:7px}
+#predicted-hand div{padding-block:7px}
+#predicted-hand b{font-size:19px}
+#predicted-hand .name{font-size:11px}
+.heat-controls{border-top:1px solid var(--line);margin-top:13px;padding-top:12px}
+.heat-controls label{display:flex;align-items:center;gap:7px;cursor:pointer;font-weight:620}
+#heat-toggle{appearance:none;position:relative;cursor:pointer;width:28px;height:16px;border-radius:20px;background:#45595f;margin:0}
+#heat-toggle::after{content:"";position:absolute;top:3px;left:3px;width:10px;height:10px;border-radius:50%;background:#e5f2f1}
+#heat-toggle:checked{background:var(--mint)}
+#heat-toggle:checked::after{left:15px;background:#0c2a20}
+.heat-scale{display:inline-block;width:60px;height:6px;margin:0 5px;vertical-align:middle;border-radius:6px;background:linear-gradient(90deg,#277dc7,#56dbdc,#ffcc58,#ff663b)}
+#heat-hint{display:block;margin-top:6px;font-size:11px}
+#no-heads{margin-top:8px;font-size:13px}
+.controls,.pick{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px 10px;margin-top:10px}
+.controls label{display:grid;gap:4px;font-size:12px;color:var(--muted);min-width:0}
+.controls label:first-child,.controls label:last-child,.pick strong{grid-column:1/-1}
+.controls select,.pick select{width:100%;min-width:0;background:var(--well);padding:6px 7px;font-size:13px;text-overflow:ellipsis}
+@media(max-height:780px){
+  :root{--pad:11px}
+  main{padding-block:7px;row-gap:9px}
+  h1{margin:4px 0;font-size:17px}
+  .rail,.match{gap:7px}
+  .card,.next{height:58px}
+  .tray{padding:6px 8px 2px}
+  #curve{height:48px;margin:6px 0}
+  .metrics{margin-top:6px}
+  .metrics>div{padding:6px 8px;gap:0}
+  .heat-controls{padding-top:8px;margin-top:8px}
+  .controls,.pick{gap:6px;margin-top:6px}
+  .controls label{gap:2px}
+  .controls select{padding-block:5px}
+  .towers{margin-top:6px}
+}
+@media(min-width:761px) and (max-width:1010px){
+  main{height:auto;overflow:visible;grid-template-columns:minmax(370px,1fr) minmax(310px,360px);
+    grid-template-areas:"match brand" "match left" "match right";grid-template-rows:auto auto 1fr}
+  .match{position:sticky;top:8px;height:calc(100dvh - 16px)}
+  .rail{overflow:visible}
+  .events{max-height:180px}
+}
+@media(max-width:760px){
+  main{height:auto;overflow:visible;display:flex;flex-direction:column;gap:8px;padding:6px 8px 16px}
+  header{display:flex;gap:8px;align-items:center;padding:0;justify-content:space-between}
+  .brand{font-size:14px;gap:3px}
+  .brand svg{width:19px}
+  h1{font-size:14px;margin:0;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+  #connection,.hints-box{display:none}
+  .match{height:calc(100dvh - 104px);min-height:450px;max-height:calc(177.78vw + 140px);gap:5px}
+  .scoreboard,.tray{width:100%}
+  .scoreboard>div:not(.clock){gap:4px}
+  .team,#phase{font-size:11px}
+  #clock{font-size:20px}
+  .score{font-size:13px}
+  .clock{gap:4px}
+  .hand{gap:4px}
+  .card,.next{height:60px}
+  .tray{padding:5px 6px 2px}
+  .hotkey{display:none}
+  .name{font-size:11px}
+  .left-rail{display:contents}
+  .right-rail{overflow:visible}
+  .buttons{grid-template-columns:repeat(4,minmax(0,1fr));gap:5px}
+  .buttons button{font-size:12px;padding:6px 2px}
+  .fort,.events{order:1}
+  .events{max-height:265px}
+}
 </style>
 </head>
 <body>
 <main>
   <header>
+    <div class="brand"><svg viewBox="0 0 30 32" width="26" height="28" aria-hidden="true">
+      <path fill="currentColor" fill-rule="evenodd" d="M2 3l13 3 13-3v14q0 6-13 13Q2 23 2 17zm6 7 2 10h10l2-10-4 4-3-5-3 5z"/>
+    </svg>CRRL<span>v2</span></div>
     <h1 id="mirror-title">皇室战争</h1>
-    <label hidden>我方卡组<select id="human-deck"></select></label>
-    <label hidden>对手卡组<select id="opponent-deck"></select></label>
     <div id="connection" data-offline>连接竞技场</div>
   </header>
   <div class="layout">
@@ -112,13 +222,13 @@ summary{cursor:pointer;font-weight:720}
         <div class="overlay" id="ready-start" hidden>
           <div>
             <h2>准备就绪</h2>
-            <p class="muted">直接拖牌或选牌后按住预览，松开左键落子</p>
+            <p class="muted">已跳过开局等待，开始后可直接下牌</p>
             <div><button class="primary" id="start-match">开始对局</button></div>
           </div>
         </div>
         <div class="overlay" id="finish" hidden>
           <div><h2 id="result"></h2><div>
-            <button class="primary" id="again">再来一局</button> <button id="finish-export">导出回放</button>
+            <button id="finish-rewind">回溯 5 秒</button> <button class="primary" id="again">再来一局</button> <button id="finish-export">导出回放</button>
           </div></div>
         </div>
       </div>
@@ -129,37 +239,63 @@ summary{cursor:pointer;font-weight:720}
         <div id="feedback" role="status"></div>
       </div>
     </section>
-    <aside>
-      <section class="panel">
+    <aside class="rail left-rail" aria-label="战局控制与记录">
+      <div class="buttons">
+        <button class="primary" id="pause">暂停</button><button id="rewind" disabled title="回溯后暂停，可重复使用 (Z)">↶ 回溯 5 秒</button>
+        <button id="restart">重开对局</button><button id="export">导出回放</button>
+      </div>
+      <p class="setup-note" id="setup-note" hidden>设置已更改，重开对局后生效</p>
+      <a class="download" id="download" hidden>下载 HTML 回放</a>
+      <section class="panel fort">
+        <h2>防御塔生命值</h2><div id="towers" class="towers"></div>
+      </section>
+      <section class="panel events">
+        <h2>最近出牌</h2><ol id="recent"><li class="muted">等待出牌</li></ol>
+      </section>
+      <details class="panel hints-box">
+        <summary>操作与快捷键</summary>
+        <div class="hints">
+          <span>选牌</span><span><kbd>Q W E R</kbd> / <kbd>1 2 3 4</kbd></span>
+          <span>取消</span><span><kbd>Esc</kbd> / 右键</span>
+          <span>暂停或继续</span><kbd>Space</kbd>
+          <span>回溯 5 秒</span><kbd>Z</kbd>
+        </div>
+      </details>
+    </aside>
+    <aside class="rail right-rail" aria-label="模型预测与对战设置">
+      <details class="panel" id="perspective" open>
+        <summary>AI 视角<small id="analysis-time"></small></summary>
+        <div id="head-stats" hidden>
+          <div class="metrics">
+            <div><small>AI 折扣得分</small><output id="prediction">—</output><small id="value-label"></small></div>
+            <div><small>AI 估计我的圣水</small><output id="estimate">—</output><small id="elixir-label"></small></div>
+          </div>
+          <canvas id="curve" width="720" height="108" aria-label="AI 折扣得分曲线，虚线为 50%" title="按折扣价值 (V + 1) / 2 换算，仅供参考。虚线为 50%。"></canvas>
+          <div id="hand-section">
+            <div class="analysis-row"><strong>AI 猜我的手牌</strong><span class="muted">按模型得分排序</span></div>
+            <div id="predicted-hand"></div>
+          </div>
+        </div>
+        <p class="muted" id="no-heads" hidden></p>
+        <div class="analysis-row heat-controls">
+          <label><input type="checkbox" id="heat-toggle" checked>AI 落点热力图</label>
+          <span class="muted">低<i class="heat-scale"></i>高</span>
+        </div>
+        <small id="heat-hint"></small>
+      </details>
+      <section class="panel setup">
         <h2>对战设置</h2>
         <div class="controls">
-          <label>对手<select id="opponent"></select></label>
+          <label>对手模型<select id="opponent"></select></label>
+          <label>我的卡组<select id="human-deck"></select></label>
+          <label>对手卡组<select id="opponent-deck"></select></label>
           <label>我的席位<select id="seat"><option value="0">蓝方</option><option value="1">红方</option></select></label>
-          <label>采样模式<select id="sampling"><option value="standard">STANDARD · 1 / 0.5 / 0.5</option><option value="sharp">SHARP · 1 / 0.25 / 0.25</option><option value="greedy">GREEDY · 牌/落点取最大</option></select></label>
           <label>倍速<select id="speed"><option value="0.5">0.5×</option><option value="1">1×</option><option value="1.5">1.5×</option></select></label>
+          <label>采样模式<select id="sampling"><option value="standard">标准 · 1 / 0.5 / 0.5</option><option value="sharp">锐化 · 1 / 0.25 / 0.25</option><option value="greedy">贪心 · 选牌和落点取最大</option></select></label>
         </div>
         <div id="human-pick" class="pick" hidden></div>
         <div id="opponent-pick" class="pick" hidden></div>
-        <div class="buttons">
-          <button id="pause">暂停</button><button class="primary" id="restart">重开对局</button><button id="export">导出回放</button>
-        </div>
-        <p class="setup-note" id="setup-note" hidden>设置已更改，点击“重开对局”后生效</p>
-        <a class="download" id="download" hidden>下载 HTML 回放</a>
-        <p class="hints"><kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd><kbd>R</kbd> 或 <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd> 选牌 · 按住拖动预览、松开左键落子 · 拖回牌区 / <kbd>Esc</kbd> / 右键取消 · <kbd>Space</kbd> 暂停</p>
       </section>
-      <section class="panel">
-        <h2>塔血</h2><div id="towers" class="towers"></div>
-      </section>
-      <section class="panel">
-        <h2>最近下牌</h2><ol id="recent"><li class="muted">等待下牌</li></ol>
-      </section>
-      <details class="panel" id="perspective">
-        <summary>AI 透视面板</summary>
-        <p><output id="prediction">—</output> <small>AI 胜率估计</small></p>
-        <canvas id="curve" width="470" height="95" aria-label="AI 胜率时间曲线"></canvas>
-        <small id="estimate"></small>
-        <ol id="all-plays"></ol>
-      </details>
     </aside>
   </div>
 </main>
@@ -169,7 +305,7 @@ const $ = id => document.getElementById(id);
 const board = $('board'), ctx = board.getContext('2d'), tray = $('tray');
 const TILE = 30, W = 540, H = 960, COLS = 18, ROWS = 32, CELLS = COLS * ROWS;
 const STEP_MS = 250;
-const teams = ['蓝方', '红方'], colors = ['#8acbff', '#ffa6a1'];
+const teams = ['蓝方', '红方'], colors = ['#7dcaff', '#ff9185'];
 const cards = {
   Pekka: ['大皮卡', '♜', '#d4bbff'], BattleRam: ['攻城槌', '➤', '#f0bb82'],
   Assassin: ['刺客', '◆', '#b6ebac'], Ghost: ['幽灵', '◈', '#c9e5ee'],
@@ -239,7 +375,7 @@ function makeCard(slot) {
   button.type = 'button';
   button.className = 'card';
   button.innerHTML = '<span class="hotkey"></span><span class="cost"></span><span class="icon"></span><span class="name"></span>';
-  button.querySelector('.hotkey').textContent = `${HOTKEYS[slot]}/${slot + 1}`;
+  button.querySelector('.hotkey').textContent = HOTKEYS[slot];
   button.addEventListener('pointerdown', e => onCardPointerDown(e, slot));
   button.addEventListener('click', e => {
     if (e.detail === 0) selectCard(slot); // keyboard activation
@@ -283,7 +419,7 @@ function statusHint() {
     : dragging && hover?.inTray ? '松开取消出牌'
     : dragging ? '拖动调整落点，松开左键部署（右键或 Esc 取消）'
     : qCount ? `已排队 ${qCount} 张牌`
-    : state.paused ? (state.tick === 0 ? '点击“开始对局”或按空格开始' : '对局暂停')
+    : state.paused ? (state.ready ? '点击“开始对局”或按空格开始' : '对局暂停 · 可排队出牌，空格继续')
     : state.play_open_in_ticks > 0 ? `开局倒计时 ${Math.ceil(state.play_open_in_ticks / 20)} 秒`
     : selected !== null ? '在棋盘按住拖动预览，松开左键落子' : '';
 }
@@ -326,8 +462,6 @@ function customDeck(team) {
 }
 function syncSetupDirty() {
   if (!state) return;
-  const classic = state.classic_opponents.includes($('opponent').value);
-  for (const id of ['human-deck', 'opponent-deck']) $(id).parentElement.hidden = !classic;
   let modified = false;
   for (const [i, team] of ['human','opponent'].entries()) {
     const panel = $(team+'-pick');
@@ -337,8 +471,8 @@ function syncSetupDirty() {
   const dirty = modified || $('opponent').value !== state.opponent
     || Number($('seat').value) !== state.human_seat
     || $('sampling').value !== state.sampling
-    || (classic && ($('human-deck').value !== state.deck_choices[0]
-                 || $('opponent-deck').value !== state.deck_choices[1]));
+    || $('human-deck').value !== state.deck_choices[0]
+    || $('opponent-deck').value !== state.deck_choices[1];
   $('restart').classList.toggle('dirty', dirty);
   $('restart').textContent = dirty ? '重开应用设置' : '重开对局';
   $('setup-note').hidden = !dirty;
@@ -380,9 +514,10 @@ function applyState(data) {
   const changed = state?.game_id !== data.game_id;
   if (!changed && state.revision > data.revision) return;
   if (!changed && !data.card_meta) {
-    for (const key of ['card_meta', 'opponents', 'deck', 'classic_opponents', 'deck_labels', 'deck_choices', 'custom_cards'])
+    for (const key of ['card_meta', 'opponents', 'deck', 'deck_labels', 'deck_choices', 'custom_cards'])
       data[key] = state[key];
   }
+  if (!changed && data.tick === state.tick && !data.ai && $('perspective').open) data.ai = state.ai;
   if (changed) {
     cancelDrag(true);
     hover = null;
@@ -436,8 +571,10 @@ function applyState(data) {
   $('phase').textContent = (data.tiebreak ? '决胜时刻 · ' : data.overtime ? '加时 · ' : '')
     + ({1:'单倍', 2:'双倍', 3:'三倍'}[data.elixir_multiplier] || `${data.elixir_multiplier} 倍`) + '圣水';
   $('pause').textContent = data.paused ? '继续' : '暂停';
+  $('pause').dataset.paused = data.paused;
   $('pause').disabled = data.ended;
-  $('ready-start').hidden = !(data.paused && data.tick === 0 && !data.ended);
+  $('ready-start').hidden = !(data.paused && data.ready && !data.ended);
+  $('rewind').disabled = $('finish-rewind').disabled = !data.can_rewind;
   $('finish').hidden = !data.ended;
   $('result').textContent = {blue:'蓝方胜利', red:'红方胜利', draw:'平局', error:'对局异常结束'}[data.result] || '';
   if (data.error && (changed || $('feedback').textContent !== data.error)) feedback(data.error, 'error', 7000);
@@ -445,16 +582,14 @@ function applyState(data) {
     seenNoticeId = data.action_notice.id;
     feedback(data.action_notice.message, 'warn', 2400);
   }
-  const opponentStatus = data.sampled_policy ? ` · ${data.opponent} → ${data.sampled_policy}` : '';
-  const view = data.strict_human_obs ? ' · Strict S0' : '';
-  const delay = data.reaction_delay_ticks ? ` + ${data.reaction_delay_ticks*50} ms` : '';
-  $('connection').textContent = `${data.rules} · ${data.device?.toUpperCase() || data.opponent}${opponentStatus} · D${data.command_delay_ticks || 20}${delay}${view}`;
+  $('connection').textContent = `${data.device.toUpperCase()} · D${data.command_delay_ticks} + ${data.reaction_delay_ticks*50} ms · Strict S0`;
+  $('connection').title = '引擎 ' + data.rules;
   $('connection').removeAttribute('data-offline');
   offline = false;
   drawHand();
   updateTowers();
   showPlays($('recent'), data.recent_plays);
-  if ($('perspective').open) drawAnalysis(data.ai);
+  if ($('perspective').open && !$('perspective').hidden) drawAnalysis(data.ai);
   statusHint();
 }
 function drawHand() {
@@ -492,10 +627,30 @@ function drawHand() {
   setCard(next, next_card);
   updateWaterBar(currentElixir(performance.now()));
 }
+// Small, local line drawings stay legible on the tray and in the prediction panel.
+const sigils = {
+  Xbow: 'M3 15C2 7 9 2 17 3L14 18ZM4 20 20 4M14 4h6v6M4 16l4 4',
+  Tesla: 'M5 21h14M7 17h10M9 17l1-4m5 4-1-4M13 2 6 10h5l-1 4 8-8h-6Z',
+  Knight: 'M5 18V9a7 7 0 0 1 14 0v9l-7 4ZM5 9h14M9 13v3m3-3v5m3-5v3M12 6V2',
+  Archer: 'M3 16Q3 3 16 3M3 16l15 2-2-15M5 19 21 3M16 3h5v5m-5 8 5 5',
+  Skeletons: 'M8 21v-4a8 8 0 1 1 8 0v4ZM8 10a1.4 1.4 0 1 0 .1 0M16 10a1.4 1.4 0 1 0 .1 0M12 18v3',
+  IceSpirits: 'M12 2v20M3 7l18 10M3 17 21 7M9 4l3 3 3-3M9 20l3-3 3 3M4 11l3-2-1-4M20 13l-3 2 1 4M4 13l3 2-1 4M20 11l-3-2 1-4',
+  Fireball: 'M13 2c0 5-8 7-8 13a7 7 0 0 0 14 0c0-3-1-5-3-7l-1 3c1-4 0-7-2-9ZM12 13c-1 2-3 3-3 5a3 3 0 0 0 6 0q0-2-3-5Z',
+  Log: 'M4 18 2 10q0-2 2-3l12-4q3-1 4 3l2 8q0 2-2 3L8 21q-3 1-4-3ZM6 7l4 13M13 9l5-2m-4 6 4-1',
+  HogRider: 'M5 13 3 5l7 3h4l7-3-2 8M5 12q-5 6 4 7m10-7q5 6-4 7M9 15h6a3 3 0 0 1 0 6H9a3 3 0 0 1 0-6Zm2 3v.3m2-.3v.3M9 11h.2m5.8 0h.2',
+  Zap: 'M14 2 4 14h7l-1 8L20 9h-7Z',
+  Poison: 'M8 2h8M10 2v7L4 19q-1 3 2 3h12q3 0 2-3L14 9V2M8 14h8M10 18h.2M14 16h.2',
+  Cannon: 'M5 18 2 10l16-7 4 8-10 4M16 4l3 7M13 17a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM8 17h.1',
+};
 function setCard(element, name) {
+  if (element.dataset.name === (name || '-')) return;
+  element.dataset.name = name || '-';
   const [label, icon, tint] = cardInfo(name);
   element.querySelector('.name').textContent = label;
-  element.querySelector('.icon').textContent = icon;
+  const glyph = element.querySelector('.icon');
+  if (Object.hasOwn(sigils, name)) {
+    glyph.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="${sigils[name]}"/></svg>`;
+  } else glyph.textContent = icon;
   element.style.setProperty('--card', tint || '#b6d9c9');
 }
 function updateTowers() {
@@ -504,7 +659,7 @@ function updateTowers() {
     const team = document.createElement('b');
     team.className = 'team';
     team.dataset.seat = side;
-    team.textContent = teams[side];
+    team.textContent = teams[side] + (side === state.human_seat ? ' · 我方' : ' · 对手');
     group.append(team);
     for (const [key, label] of [['left', '左公主塔'], ['king', '国王塔'], ['right', '右公主塔']]) {
       const line = document.createElement('div');
@@ -512,6 +667,8 @@ function updateTowers() {
       const hp = document.createElement('strong');
       hp.textContent = towers[key][0];
       hp.title = towers[key].join(' / ');
+      line.style.setProperty('--hp', 100*towers[key][0]/towers[key][1] + '%');
+      line.style.setProperty('--side', color(side));
       line.append(label, hp);
       group.append(line);
     }
@@ -528,7 +685,11 @@ function showPlays(element, events) {
     side.className = 'team';
     side.dataset.seat = e.seat;
     side.textContent = teams[e.seat];
-    li.append(time, side, displayCard(e.card));
+    const badge = document.createElement('span');
+    badge.className = 'play-card';
+    badge.innerHTML = '<b class="icon"></b><span class="name"></span>';
+    setCard(badge, e.card);
+    li.append(time, side, badge);
     return li;
   }));
   if (!events.length) {
@@ -538,41 +699,94 @@ function showPlays(element, events) {
     element.append(li);
   }
 }
+const heat = document.createElement('canvas');
+heat.width = W; heat.height = H;
+const heatCtx = heat.getContext('2d');
+const pct = p => p == null ? '—' : (100*p).toFixed(1) + '%';
 function drawAnalysis(ai) {
-  if (!ai) return;
-  $('prediction').textContent = ai.win_probability == null ? '—' : (ai.win_probability * 100).toFixed(1) + '%';
-  $('estimate').textContent = `模拟器公开圣水估计（我方） ${ai.estimated_human_elixir.toFixed(1)}` +
-    (ai.inference_ms == null ? ' · 脚本对手' : ` · 推理 ${ai.inference_ms.toFixed(1)} ms`);
-  showPlays($('all-plays'), ai.plays);
+  heatCtx.clearRect(0, 0, W, H);
+  const hasHeads = ai && (ai.predicted_hand || ai.predicted_elixir != null || ai.value != null);
+  $('no-heads').hidden = !!hasHeads;
+  $('no-heads').textContent = state.ended ? '对局已结束，可回溯查看决策。' :
+    ai ? '当前权重没有配套预测头，仅展示策略落点。' : '正在读取模型预测…';
+  $('head-stats').hidden = !hasHeads;
+  $('analysis-time').textContent = ai?.observed_tick == null ? '' :
+    `观测 ${(ai.observed_tick / 20).toFixed(2)} s · 推理 ${ai.inference_ms.toFixed(1)} ms`;
+  $('heat-hint').textContent = '';
+  if (!ai || state.ended) return;
+  $('prediction').textContent = pct(ai.win_probability);
+  $('value-label').textContent = ai.value == null ? '无价值头' : `折扣价值 ${ai.value.toFixed(2)} 换算`;
+  $('estimate').textContent = ai.predicted_elixir == null ? '—' : ai.predicted_elixir.toFixed(1) + ' 费';
+  $('elixir-label').textContent = ai.predicted_elixir == null ? '无圣水头' : '21 档预测均值';
+  $('hand-section').hidden = !ai.predicted_hand;
+  $('predicted-hand').replaceChildren(...(ai.predicted_hand || []).map(name => {
+    const card = document.createElement('div');
+    card.innerHTML = '<b class="icon"></b><span class="name"></span>';
+    setCard(card, name);
+    card.title = displayCard(name);
+    return card;
+  }));
+  const points = ai.placements;
+  const peak = points.reduce((m, p) => Math.max(m, p[2]), 0);
+  $('heat-hint').textContent = peak ? `本拍出牌 ${pct(ai.card_probability)} · 若出牌，最热落点占 ${pct(peak)}` :
+    '本拍没有可用的手牌落点';
+  // Redraw only on a new prediction. Board coordinates already include even-footprint offsets.
+  for (const [x, y, prob] of points) {
+    const strength = Math.sqrt(prob / peak);
+    if (strength < .025) continue;
+    const hue = strength > .48 ? 52 - 38*(strength-.48)/.52 : 209 - 85*strength;
+    heatCtx.fillStyle = `hsla(${hue},98%,60%,${.12 + strength*.75})`;
+    heatCtx.fillRect((x-.5)*TILE+1, (y-.5)*TILE+1, TILE-2, TILE-2);
+    if (prob === peak) {
+      heatCtx.strokeStyle = '#fff2bc'; heatCtx.lineWidth = 2;
+      heatCtx.strokeRect((x-.5)*TILE+1, (y-.5)*TILE+1, TILE-2, TILE-2);
+    }
+  }
   const chart = $('curve'), c = chart.getContext('2d'), w = chart.width, h = chart.height, pad = 7;
+  chart.hidden = !ai.win_history.length;
   c.clearRect(0, 0, w, h);
-  c.strokeStyle = '#304a43';
-  c.setLineDash([4, 5]);
-  c.beginPath(); c.moveTo(pad, h / 2); c.lineTo(w - pad, h / 2); c.stroke();
+  c.strokeStyle = '#65847b';
+  c.setLineDash([6, 6]);
+  c.beginPath(); c.moveTo(62, h / 2); c.lineTo(w - pad, h / 2); c.stroke();
   c.setLineDash([]);
+  c.fillStyle = '#9cadaa'; c.font = '20px system-ui'; c.fillText('50%', 7, h/2+6);
   if (!ai.win_history.length) return;
-  const max = Math.max(20, state.tick);
-  c.strokeStyle = '#a9efc8'; c.lineWidth = 2; c.beginPath();
+  const max = Math.max(20, state.tick - state.start_tick);
+  c.strokeStyle = '#a9efc8'; c.lineWidth = 3; c.beginPath();
+  let x, y;
   ai.win_history.forEach(([tick, win], i) => {
-    const x = pad + tick / max * (w - 2 * pad), y = pad + (1 - win) * (h - 2 * pad);
+    x = 62 + (tick-state.start_tick) / max * (w - 62 - pad);
+    y = pad + (1 - win) * (h - 2 * pad);
     if (i === 0) c.moveTo(x, y); else c.lineTo(x, y);
   });
   c.stroke();
+  c.fillStyle = '#a9efc8'; c.beginPath(); c.arc(x, y, 5, 0, Math.PI*2); c.fill();
 }
 
 const ground = document.createElement('canvas');
 ground.width = W; ground.height = H;
 const g = ground.getContext('2d');
 for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
-  g.fillStyle = (x + y) % 2 ? '#23433a' : '#27493e';
+  g.fillStyle = (x + y) % 2 ? '#234841' : '#284d45';
   g.fillRect(x * TILE, y * TILE, TILE, TILE);
+  if ((x === 3 || x === 14) && y > 7 && y < 24) {
+    g.fillStyle = '#adc4981c';
+    g.beginPath(); g.roundRect(x*TILE+2, y*TILE+3, 26, 24, 5); g.fill();
+  }
 }
 const shade = g.createLinearGradient(0, 0, 0, H);
 shade.addColorStop(0, '#12251f71'); shade.addColorStop(.5, '#375d4100'); shade.addColorStop(1, '#12251f71');
 g.fillStyle = shade; g.fillRect(0, 0, W, H);
-g.strokeStyle = '#80b79435'; g.lineWidth = 2; g.strokeRect(6, 6, W - 12, H - 12);
+g.strokeStyle = '#bfe9c636'; g.lineWidth = 2; g.strokeRect(6, 6, W - 12, H - 12);
+for (const edge of [0, W]) {
+  for (let i=1; i<32; i++) {
+    g.fillStyle='#e4fff04a';
+    g.fillRect(edge ? W-6 : 0, i*TILE, 6, 1);
+  }
+}
 const river = g.createLinearGradient(0, 450, 0, 510);
-river.addColorStop(0, '#1d4f58'); river.addColorStop(.5, '#2e656c'); river.addColorStop(1, '#1a4650');
+river.addColorStop(0, '#123940'); river.addColorStop(.08, '#236071');
+river.addColorStop(.5, '#26778b'); river.addColorStop(.94, '#22596e'); river.addColorStop(1, '#123b42');
 g.fillStyle = river; g.fillRect(0, 450, W, 60);
 g.strokeStyle = '#a3caca36'; g.lineWidth = 1.4;
 for (let x = 0; x < W; x += 36) {
@@ -585,7 +799,11 @@ for (const x of [3, 14]) {
   for (let y = 449; y < 511; y += 9) {
     g.fillStyle = y % 2 ? '#a38256' : '#97774e'; g.fillRect(left, y, 2 * TILE, 7);
   }
-  g.fillStyle = '#d3b78b'; g.fillRect(left, 446, 4, 68); g.fillRect(left + 56, 446, 4, 68);
+  g.fillStyle = '#ebc992'; g.fillRect(left, 446, 4, 68); g.fillRect(left + 56, 446, 4, 68);
+  for (const dx of [2,58]) for (const dy of [448,512]) {
+    g.fillStyle = '#503c2c'; g.fillRect(left+dx-5,dy-5,10,10);
+    g.fillStyle = '#efcb94'; g.fillRect(left+dx-3,dy-3,6,6);
+  }
 }
 
 function circle(x, y, radius, fill, stroke, width = 1.5, dash = []) {
@@ -836,20 +1054,35 @@ function drawSelection() {
 function drawTower(e, x, y) {
   const king = !!(e.flags & 64), awake = !!(e.flags & 256);
   const tiles = king ? 4 : 3, half = tiles * TILE / 2, tint = color(e.side);
-  ctx.fillStyle = '#0e1817b8'; ctx.fillRect(x - half - 2, y - half + 4, tiles * TILE + 4, tiles * TILE);
-  ctx.fillStyle = '#1b2c2e'; ctx.fillRect(x - half + 1, y - half + 1, tiles * TILE - 2, tiles * TILE - 2);
-  ctx.strokeStyle = tint; ctx.lineWidth = king ? 3 : 2.5;
-  ctx.strokeRect(x - half + 2, y - half + 2, tiles * TILE - 4, tiles * TILE - 4);
-  ctx.fillStyle = tint + '22'; ctx.fillRect(x - half + 5, y - half + 5, tiles * TILE - 10, tiles * TILE - 10);
-  if (king && awake) {
-    ctx.strokeStyle = '#ffe08a'; ctx.lineWidth = 2;
-    ctx.strokeRect(x - half + 7, y - half + 7, tiles * TILE - 14, tiles * TILE - 14);
+  ctx.save();
+  ctx.translate(x, y);
+  const slab = (left, top, w, h, r, fill) => {
+    ctx.beginPath(); ctx.roundRect(left, top, w, h, r); ctx.fillStyle=fill; ctx.fill();
+  };
+  // The outside rim stays on the exact 3×3 or 4×4 footprint.
+  const size = half * 2;
+  slab(-half, -half+6, size, size, 10, '#0b1721aa');
+  slab(-half, -half, size, size, 10, king && awake ? '#ffd682' : tint);
+  slab(3-half, 3-half, size-6, size-6, 8, '#14212a');
+  const stone = ctx.createLinearGradient(0,-half,0,half);
+  stone.addColorStop(0, e.side ? '#974f50' : '#32699a');
+  stone.addColorStop(1, '#1b2933');
+  slab(6-half, 6-half, size-12, size-12, 6, stone);
+  for (const dx of [-1,1]) for (const dy of [-1,1]) {
+    const px=dx*(half-8), py=dy*(half-8);
+    slab(px-6,py-6,12,12,3,'#17252d'); slab(px-4,py-5,8,8,2,tint);
   }
-  ctx.fillStyle = tint; ctx.font = `${king ? 30 : 24}px system-ui`;
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(king ? '♛' : '♜', x, y - 2);
-  if (king && !awake) label('未激活', x, y + 18, '#b5c8c4', 10);
-  health(e, x, y - half - 9, Math.min(tiles * TILE - 8, 92));
-  label(`${displayCard(e.name)} ${e.hp}`, x, y + half + 11, tint, 13);
+  ctx.fillStyle=king && awake ? '#ffd682' : '#f2f6fa';
+  ctx.font=`${king ? 42 : 33}px system-ui`; ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText(king ? '♛' : '♜', 0, king ? -17 : -11);
+  if (king) {
+    ctx.font='12px system-ui'; ctx.fillStyle=tint; ctx.fillText(awake ? '已激活' : '未激活',0,10);
+  }
+  const width = size - 36;
+  slab(-width/2, half-16, width, 6, 3, '#0a121a');
+  if (e.hp>0) slab(-width/2, half-16, width*clamp(e.hp/e.max_hp,0,1), 6, 3, tint);
+  ctx.font = 'bold 18px system-ui'; ctx.fillStyle = '#fff'; ctx.fillText(e.hp, 0, half-28);
+  ctx.restore();
 }
 function health(e, x, y, width, lifetimeRatio = null) {
   if (e.hp < 0 || e.max_hp <= 0) return;
@@ -951,6 +1184,7 @@ function drawEntity(e, x, y) {
 function paint(now) {
   ctx.drawImage(ground, 0, 0);
   if (state) {
+    if (state.ai && $('perspective').open && $('heat-toggle').checked) ctx.drawImage(heat, 0, 0);
     updateWaterBar(currentElixir(now));
     const positions = new Map();
     const stepWindow = STEP_MS / state.speed;
@@ -1162,7 +1396,9 @@ async function change(path, data) {
     const result = await api(path, data);
     if (version === requestVersion) {
       pollEpoch++;
+      pollController?.abort();
       applyState(result);
+      if (path === '/api/rewind') feedback('已回溯并暂停，按空格继续', 'info', 2000);
     }
   } catch (err) {
     feedback(err.message, 'error', 5000);
@@ -1171,13 +1407,17 @@ async function change(path, data) {
 }
 function restart() {
   if (!state) return;
-  const decks = $('human-deck').parentElement.hidden ? {} :
-    {human_deck: customDeck('human'), opponent_deck: customDeck('opponent')};
+  const decks = {human_deck: customDeck('human'), opponent_deck: customDeck('opponent')};
   change('/api/new_game', {opponent: $('opponent').value, human_seat: Number($('seat').value),
     sampling: $('sampling').value, speed: Number($('speed').value), paused: false, ...decks});
 }
 function pause(forcePaused = null) {
   if (state && !state.ended) change('/api/control', {paused: forcePaused ?? !state.paused});
+}
+function rewind() {
+  if (!state?.can_rewind || changePending) return;
+  cancelDrag(true);
+  change('/api/rewind', {game_id:state.game_id});
 }
 async function exportReplay() {
   $('export').disabled = $('finish-export').disabled = true;
@@ -1192,6 +1432,7 @@ async function exportReplay() {
   finally { $('export').disabled = $('finish-export').disabled = false; }
 }
 $('pause').onclick = () => pause();
+$('rewind').onclick = $('finish-rewind').onclick = rewind;
 $('start-match').onclick = () => pause(false);
 $('restart').onclick = $('again').onclick = restart;
 $('export').onclick = $('finish-export').onclick = exportReplay;
@@ -1202,7 +1443,6 @@ $('opponent').addEventListener('focus', async () => {
     const options = await api('/api/opponents');
     if (options.game_id !== state?.game_id) return;
     state.opponents = options.opponents;
-    state.classic_opponents = options.classic_opponents;
     updateOpponentMenu(state, false);
     syncSetupDirty();
   } catch (err) { feedback(err.message, 'error'); }
@@ -1220,10 +1460,11 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || ['SELECT', 'INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
+  if (e.code === 'KeyZ') { e.preventDefault(); rewind(); return; }
   const slot = HOTKEY_CODES[e.code];
   if (slot !== undefined) { e.preventDefault(); cancelDrag(false); selectCard(slot); return; }
   if (e.code === 'Space' && (!['SUMMARY', 'BUTTON', 'A'].includes(e.target.tagName)
-      || e.target.closest('.card') || e.target.id === 'start-match')) {
+      || e.target.closest('.card') || ['start-match','rewind','finish-rewind'].includes(e.target.id))) {
     e.preventDefault(); pause();
   }
 });

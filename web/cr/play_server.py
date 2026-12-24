@@ -9,6 +9,7 @@ import struct
 import threading
 import time
 from collections import OrderedDict
+from copy import copy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -19,16 +20,17 @@ import torch
 
 from crrlv2.env.coordinates import tile_and_world, ui_mask
 from crrlv2.env.decks import CLASSIC6, LABELS, fixed
-from crrlv2.env.engine import Battle, Engine, public
-from crrlv2.env.schema import ACTOR, STRIDE_U32, WEIGHTS
-from crrlv2.env.reaction import Reaction, legal_intents
+from crrlv2.env.engine import Battle, Engine, OpeningReaction
+from crrlv2.env.schema import STRIDE_U32, WEIGHTS, OPENING_TICKS
+from crrlv2.env.reaction import legal_intents
 from crrlv2.models import registry
+from crrlv2.models.recurrent_state import record_action
 from crrlv2.models.apex_deploy import PRESETS, init_seat_rng, sample_logits
 from crrlv2.models.primitives import COMPENSATED
-from crrlv2.publication import observation_from_manifest, policy, split_depth
+from crrlv2.publication import observation_from_manifest, policy
+from .analysis import load_heads, placements, predictions
 
 HTML = Path(__file__).with_name('play.html')
-PROFILES = ('Apex-18M u=8100',)
 ENTITY = 'id kind side name x y hp max_hp flags target deploy_ms radius time_left_ms aim_x aim_y'.split()
 SPEEDS = (0.5, 1, 1.5)
 
@@ -83,8 +85,8 @@ class View:
             self.meta[name] = dict(self.meta['Knight'], family='tower', tile_size=size, deploy_ms=0)
 
     def frame(self, battle, seat):
-        w, _ = public(battle, seat, 0)
-        (tick, ended, winner, remaining, overtime, tb, full_bar, lock, elixir, estimate,
+        w = self.strict(battle, seat)
+        (tick, ended, winner, remaining, overtime, tb, full_bar, lock, elixir, _,
          crowns, entities, pending, casts) = self.read(battle, seat)
         if tick != w[177]:
             raise RuntimeError('inconsistent terminal snapshot')
@@ -106,7 +108,7 @@ class View:
                    abilities=abilities,
                    pending=[dict(card=self.names[c], x=x, y=y, ticks=t) for c,x,y,t in pending])
         units = [dict(zip(ENTITY, e, strict=True)) for e in entities]
-        if tick == 0:
+        if tick in (0, OPENING_TICKS):
             self.maximum = [{}, {}]
         sides = [dict(crowns=crowns[s], towers={k:[0,v] for k,v in self.maximum[s].items()}) for s in range(2)]
         for e in units:
@@ -125,13 +127,13 @@ class View:
             play_open_in_ticks=lock, ended=bool(ended), error=None,
             result=({0:'blue',1:'red'}.get(winner,'draw') if ended else None),
             sides=sides, entities=units, human=own, legal_mask=packed, recent_plays=plays[-8:])
-        return frame, mask, plays, estimate/10000
+        return frame, mask, plays
 
 
 class Match:
     def __init__(self, engine, actor):
         self.engine = engine
-        self.actors = actor if isinstance(actor,dict) else {PROFILES[0]:actor}
+        self.actors = actor if isinstance(actor,dict) else {actor.manifest['profile']:actor}
         self.view = View(engine)
         self.cards = sorted(engine.schema.card_names[1:125])
         self.battle = None
@@ -141,7 +143,7 @@ class Match:
         self.new_game(dict(human_deck='xbow', opponent_deck='xbow', paused=True))
 
     def options(self):
-        return dict(game_id=self.id, opponents=list(self.actors), classic_opponents=list(self.actors))
+        return dict(game_id=self.id, opponents=list(self.actors))
 
     def new_game(self, p):
         opponent, seat = p.get('opponent', self.opponent), p.get('human_seat', self.seat)
@@ -172,12 +174,11 @@ class Match:
                 selected.append(choice)
         actor = self.actors[opponent]
         obs = observation_from_manifest(actor.manifest)
-        memory = registry.initial_state(getattr(actor,'model',None),1)
+        memory = registry.initial_state(actor.model,1)
         battle = Battle(self.engine)
         try:
             battle.init_paired_deck(pair_seed=seed, blue_deck=decks[seat], red_deck=decks[1-seat])
-            if obs.command_delay_ticks == 25 and self.view.fn(battle.ptr,0,25,self.view.buf,len(self.view.buf)):
-                raise RuntimeError('Failed to initialize D25')
+            battle.step(OPENING_TICKS)
             if not self.view.meta:
                 self.view.setup(battle)
             frame = self.view.frame(battle, seat)
@@ -188,19 +189,21 @@ class Match:
             self.battle.close()
         self.battle, self.id, self.seed = battle, uuid4().hex, seed
         self.actor, self.obs, self.memory = actor, obs, memory
-        self.delay = Reaction() if obs.reaction_delay_ticks else None
+        self.prepared = None
+        self.delay = OpeningReaction()
         self.stale = 0
         self.seat, self.ai, self.sampling, self.opponent = seat, 1-seat, sampling, opponent
         self.speed, self.paused = float(speed), paused
         self.rng = init_seat_rng(seed, self.ai)
-        self.frame, self.mask, self.plays, self.estimate = frame
+        self.frame, self.mask, self.plays = frame
         self.queue, self.trace = [], []
         self.notice, self.step_ms, self.inference_ms = None, None, None
         self.accepted = [0,0]
         self.header = dict(game_id=self.id, seed=seed, human_seat=seat, opponent=opponent,
             update=actor.manifest['update'], command_delay_ticks=obs.command_delay_ticks,
+            opening_ticks=OPENING_TICKS,
             reaction_delay_ticks=obs.reaction_delay_ticks, strict_human_obs=obs.strict_human_obs,
-            sampled_policy=None, device='cuda', rules='17.456.261210', sampling=sampling,
+            device=str(actor.device), rules='17.456.261210', sampling=sampling,
             deck_title=' vs '.join(LABELS.get(k, '自选卡组') for k in keys), human_deck=keys[0], opponent_deck=keys[1])
         self.extra = dict(self.options(), card_meta=self.view.meta, deck_labels=dict(LABELS, custom='自选八张'),
                           deck_choices=selected, deck=self.cards,
@@ -227,7 +230,7 @@ class Match:
             data.update(self.extra)
         if perspective:
             data['ai'] = dict(seat=self.ai, win_probability=None, win_history=[],
-                estimated_human_elixir=self.estimate, inference_ms=self.inference_ms, plays=self.plays,
+                inference_ms=self.inference_ms, plays=self.plays,
                 stale_rejected=self.stale)
         return data
 
@@ -261,30 +264,31 @@ class Match:
                     action=1+576*i+18*y+x, slot=i, col=x, row=y, state=self.state(p.get('game_id')))
 
     @torch.inference_mode()
-    def _intent(self):
-        # One pre-submit sample per physical decision, including forced WAIT.
-        if self.obs.strict_human_obs:
-            w, o = self.view.strict(self.battle,self.ai), None
-        else:
-            w, o = public(self.battle,self.ai,60 if self.obs.use_phys_ghost else 0)
-        words = w[None]
-        oracle = o[None] if self.obs.use_oracle else None
-        if self.delay:
-            frame = self.delay.push(words,oracle)
-            words,oracle = frame.packed,frame.oracle
+    def _predict(self, analyze=False):
+        # Prepare exactly one pre-submit forward. Polls never consume memory, time or RNG.
+        delay = copy(self.delay)
+        words = delay.push(self.view.strict(self.battle, self.ai)[None]).packed
         then = time.perf_counter()
-        if self.memory is not None:
-            u = torch.from_numpy(words.view(np.int32)).to(self.actor.device)
-            out, state = registry.step(self.actor.model,u,None,self.memory,auxiliary=False)
-            logits,tiles = out.act.cpu().numpy(),out.tile.cpu().numpy()
-        else:
-            logits,tiles = self.actor.forward_batch(words,oracle)
+        heads = self.actor.model.enabled_aux if analyze else frozenset()
+        u = torch.from_numpy(words.view(np.int32)).to(self.actor.device)
+        out, state = registry.step(self.actor.model, u, self.memory, enabled_aux=heads)
+        logits, tiles = out.act.cpu().numpy(), out.tile.cpu().numpy()
+        self.inference_ms = round(1000*(time.perf_counter()-then),3)
+        if analyze:
+            prob, points = placements(words[0],logits[0],tiles[0],PRESETS[self.sampling])
+            self.prediction = dict(observed_tick=int(words[0,177]), card_probability=prob, placements=points)
+            if heads:
+                self.prediction.update(predictions(out, heads, self.view.names))
+        return words, u, state, logits, tiles, delay
+
+    @torch.inference_mode()
+    def _intent(self):
+        words, u, state, logits, tiles, self.delay = self.prepared or self._predict()
+        self.prepared = None
         s,t,self.rng = sample_logits(words[0],logits[0],tiles[0],PRESETS[self.sampling],self.rng)
         if s and not legal_intents(words,np.array([s]),np.array([t]))[0]:
             raise RuntimeError('Policy intent outside consumed mask')
-        if self.memory is not None:
-            self.memory = registry.record_action(state,u,u.new_tensor([[s,t]]))
-        self.inference_ms = round(1000*(time.perf_counter()-then),3)
+        self.memory = record_action(state,u,u.new_tensor([[s,t]]))
         return s,t
 
     def step(self):
@@ -306,17 +310,113 @@ class Match:
         for seat,(slot,tile) in enumerate(moves):
             ok, reason = self.battle.submit_action(seat,slot,tile)
             if not ok:
-                if seat == self.ai and self.delay and slot:
+                if seat == self.ai and slot:
                     self.stale += 1
                     continue
                 raise RuntimeError(f'rejected action seat={seat} slot={slot} tile={tile} reason={reason}')
             self.accepted[seat] += int(slot!=0)
         self.battle.step(5)
-        self.frame, self.mask, self.plays, self.estimate = self.view.frame(self.battle, self.seat)
+        self.frame, self.mask, self.plays = self.view.frame(self.battle, self.seat)
         if self.frame['ended']:
             self.queue.clear()
         self.step_ms = round(1000*(time.perf_counter()-start),3)
         self.record()
+
+
+class PlayableMatch(Match):
+    """Interactive timeline starts when the lock expires after the two opening decisions."""
+    STRIDE = 20  # Decisions per five seconds.
+
+    def new_game(self, p):
+        self.warming = True
+        try:
+            super().new_game(p)
+            for saved in getattr(self, 'snapshots', {}).values():
+                saved[0].close()
+            self.snapshots, self.inputs, self.win_history = {}, [], []
+            # The native lock expires at tick 90. Consume every forced WAIT, including
+            # the recurrent echo, observation delay and normal sampling stream.
+            while self.frame['play_open_in_ticks'] and not self.frame['ended']:
+                self.step()
+        finally:
+            self.warming = False
+        self.ready = self.paused
+        self.header['start_tick'] = self.frame['tick']
+        self.record()
+
+    def control(self, p):
+        super().control(p)
+        if not self.paused:
+            self.ready = False
+
+    def state(self, known=None, perspective=False):
+        data = super().state(known, False)
+        data.update(ready=self.ready, can_rewind=self.frame['tick'] > self.header['start_tick'])
+        if perspective:
+            data['ai'] = dict(self.prediction, seat=self.ai, inference_ms=self.inference_ms,
+                              win_history=self.win_history.copy(), stale_rejected=self.stale)
+        return data
+
+    def step(self):
+        if not self.warming:
+            self.inputs.append(self.queue.copy())
+        super().step()
+
+    def record(self):
+        if self.warming:
+            return
+        index = len(self.trace)
+        if not self.frame['ended']:
+            if index % self.STRIDE == 0 and index not in self.snapshots:
+                native = Battle(self.engine)
+                self.battle.clone_active_to(native)
+                # Recurrent states and delay buffers are replaced on each decision.
+                self.snapshots[index] = (native, self.memory, self.delay, self.rng,
+                                         self.accepted.copy(), self.stale)
+            self.prepared = self._predict(analyze=True)
+            if 'win_probability' in self.prediction:
+                self.win_history.append((self.frame['tick'], self.prediction['win_probability']))
+        else:
+            self.prepared = None
+            self.prediction = {}
+        super().record()
+
+    def rewind(self, payload):
+        require(payload.get('game_id') == self.id, '对局已切换', 409)
+        elapsed = self.frame['tick'] - self.header['start_tick']
+        require(elapsed > 0, '已到开局', 409)
+        target = max(0, elapsed//5 - self.STRIDE)
+        base = target - target % self.STRIDE
+        native, self.memory, self.delay, self.rng, counts, self.stale = self.snapshots[base]
+        native.clone_active_to(self.battle)
+        self.accepted = counts.copy()
+        self.frame, self.mask, self.plays = self.view.frame(self.battle, self.seat)
+        self.paused, self.ready = True, False
+        self.queue, self.notice, self.step_ms = [], None, None
+        # A new branch invalidates late HTTP actions and cached exports from the old one.
+        self.id = uuid4().hex
+        self.header['game_id'] = self.extra['game_id'] = self.id
+        for key in list(self.snapshots):
+            if key > base:
+                self.snapshots.pop(key)[0].close()
+        replay = self.inputs[base:target]
+        del self.inputs[base:]
+        del self.trace[base:]
+        del self.win_history[base:]
+        self.record()
+        for commands in replay:
+            self.queue = commands.copy()
+            self.step()
+        # Native orders submitted before the target are preserved. Discard UI-only drafts.
+        self.queue.clear()
+        self.notice = None
+        self.trace[-1] = self.state(self.id)
+
+    def close(self):
+        for saved in self.snapshots.values():
+            saved[0].close()
+        self.snapshots.clear()
+        self.battle.close()
 
 
 def replay_page(page, frames, extra):
@@ -325,14 +425,14 @@ def replay_page(page, frames, extra):
     prefix, marker, _ = page.partition('async function deployCard(')
     if not marker:
         raise RuntimeError('unknown frontend version')
-    data = dumps([dict(frames[0],**extra),*frames[1:]]).replace('<',r'\u003c')
+    data = dumps([dict(frames[0],**extra),*(dict(f, game_id=extra['game_id']) for f in frames[1:])]).replace('<',r'\u003c')
     return (prefix + '''
 const frames = ''' + data + ''';
 let index=0, playing=true, rate=1, timer;
 const bar=document.createElement('input');
 bar.type='range';bar.min=0;bar.max=frames.length-1;bar.value=0;bar.style.width='100%';
 $('pause').parentElement.before(bar);
-for(const id of ['restart','export','finish-export','again','perspective','setup-note']) $(id).hidden=true;
+for(const id of ['restart','export','finish-export','again','perspective','setup-note','rewind','finish-rewind']) $(id).hidden=true;
 for(const id of ['seat','opponent','sampling','human-deck','opponent-deck']) $(id).disabled=true;
 document.querySelector('.arena').inert=true;
 document.querySelector('.tray').inert=true;
@@ -345,7 +445,7 @@ function render(){
   $('ready-start').hidden=true;
   $('pause').disabled=false;
   $('pause').textContent=playing?'暂停回放':index===frames.length-1?'重新播放':'继续回放';
-  $('connection').textContent='Apex-18M · 本地回放';
+  $('connection').textContent=f.opponent+' · 本地回放';
   bar.value=index;
   if(playing) timer=setTimeout(()=>{index++;render()},250/rate);
 }
@@ -411,6 +511,8 @@ class ArenaServer(ThreadingHTTPServer):
             else:
                 if name=='new_game':
                     g.new_game(payload)
+                elif name=='rewind':
+                    g.rewind(payload)
                 else:
                     g.control(payload)
                 data = g.state()
@@ -498,7 +600,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(item[1],kind='text/html; charset=utf-8',filename=name)
         else:
             p = self.body()
-            if url.path in ('/api/action','/api/control','/api/new_game'):
+            if url.path in ('/api/action','/api/control','/api/new_game','/api/rewind'):
                 return self.send(s.command(url.path[5:],p))
             if url.path=='/api/export_replay':
                 filename = s.export()
@@ -521,23 +623,22 @@ class Handler(BaseHTTPRequestHandler):
     do_POST = do_GET
 
 
-def serve(port=8790, policies=None):
+def serve(port=0, policies=None):
     if port == 8788 or not 0 <= port <= 65535:
         raise ValueError('Choose a free port other than 8788')
     actors = {}
-    for spec in policies or [str(ACTOR)]:
-        source,depth = split_depth(spec)
-        name,sep,path = source.partition('=')
+    if not policies:
+        raise ValueError('Specify a published policy with --policy [NAME=]PATH.npz')
+    for spec in policies:
+        name, sep, path = str(spec).partition('=')
         if not sep:
-            path = source
-            name = PROFILES[0] if Path(path).resolve() == ACTOR else Path(path).stem
-            if depth is not None:
-                name += f' #L={depth}'
+            path, name = name, Path(name).stem
         if not name.strip() or name in actors:
             raise ValueError('Expected a unique, nonempty policy name')
-        actors[name] = policy(path,'cuda',mode=COMPENSATED,think_loops=depth)
+        actors[name] = policy(path, 'cuda', mode=COMPENSATED)
+        load_heads(path, actors[name])
     with Engine(web=True) as engine:
-        game = Match(engine, actors)
+        game = PlayableMatch(engine, actors)
         try:
             with ArenaServer(('127.0.0.1', port), game) as server:
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -551,4 +652,4 @@ def serve(port=8790, policies=None):
                     server.shutdown()
                     thread.join()
         finally:
-            game.battle.close()
+            game.close()
