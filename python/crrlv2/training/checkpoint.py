@@ -14,8 +14,8 @@ from threading import RLock
 
 import numpy as np
 
-FORMAT = "cr_clean_checkpoint_v1"
-_POOL = "cr_clean_frozen_v1"
+FORMAT = "crrlv2_joint_checkpoint_v1"
+_POOL = "crrlv2_joint_frozen_v1"
 _POINTER = "latest.json"
 _PREVIOUS = "latest.prev.json"
 _SHA = re.compile("[0-9a-f]{64}")
@@ -241,6 +241,10 @@ def _pool_index(folder: Path, key: str, checksum: str) -> dict:
 
 
 def validate_ppg_opt(learner: dict):
+    if not learner['schedule']['ppg_every']:
+        if 'ppg_opt' in learner:
+            raise ValueError('Unexpected PPG optimizer')
+        return
     opt = learner.get("ppg_opt")
     if not isinstance(opt, dict) or set(opt) != {"m", "v", "t"}:
         raise ValueError("missing or invalid PPG optimizer")

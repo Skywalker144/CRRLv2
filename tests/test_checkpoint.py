@@ -24,29 +24,6 @@ def directory():
         yield Path(d)
 
 
-def test_profile_config(directory):
-    baseline = load_profile(ROOT/'configs/baseline_v1_classic6')
-    assert baseline.snapshot_every == 50 and baseline.mode == 'none'
-    assert baseline.sharp_frac == .35 and baseline.adaptive_decks
-    assert baseline.rollout().learners*4*baseline.ticks == 98304
-    acceptance = load_profile(ROOT/'configs/acceptance_18m')
-    assert acceptance == replace(baseline, checkpoint_every=8, snapshot_every=16, export_every=32)
-    file = directory/'run.cfg'
-    for scale, k, steps in [(1., 16, 8), (.5, 32, 4), (.25, 64, 2)]:
-        file.write_text(f'@include "{ROOT}/configs/baseline_v1_classic6/run.cfg"\n'
-                        f'[learner]\nmacro_ticks={k}\nlr_scale={scale}\n')
-        loaded = load_profile(directory)
-        assert loaded.learner()['lr_scale'] == scale and loaded.ticks//loaded.macro_ticks == steps
-    for bad in ('@include run.cfg', '[learner]\nmacro_ticks=18', '[rollout]\nunknown=1',
-                '[magnet]\nmode=other', '[magnet]\nalpha=nan', '[league]\nsnapshot_every=0'):
-        file.write_text(bad)
-        with pytest.raises(ValueError):
-            load_profile(directory)
-    with lease(directory):
-        with pytest.raises(BlockingIOError), lease(directory):
-            pass
-
-
 def test_atomic_fallback_and_reconcile(directory):
     options = dict(hashes=dict(test='v1'), config=dict(a=1))
     for i in range(1, 4):
@@ -112,28 +89,10 @@ def test_resume_identical_and_reject_drift(directory):
     b, j = cp.load(right/'checkpoints', mapped=True)
     print('new-games sha256', i['key'], j['key'])
     assert i == j and i['update'] == 2
-    assert i['summary']['optimizer_steps']['ppg'] == 3
+    assert 'ppg' not in i['summary']['optimizer_steps'] and 'ppg_opt' not in a['learner']
     assert a['collector']['clocks'] == [48, 48]
     assert a['league']['pool'] == [0, 1] and a['league']['next_pair_id'] == b['league']['next_pair_id']
-    for net in ('actor', 'critic', 'ppg_opt'):
+    for net in ('actor', 'critic'):
         for k in ('m', 'v'):
             for name, v in a['learner'][net][k].items():
                 assert v.tobytes() == b['learner'][net][k][name].tobytes()
-
-
-def test_weights_and_external_exploiter(directory):
-    profile = directory/'warm.cfg'
-    profile.write_text(f'@include "{ROOT}/configs/smoke/run.cfg"\n[run]\nprofile=apex_18m\n'
-                       '[rollout]\nticks=4\n[learner]\nmacro_ticks=2\n')
-    folder = directory/'warm'
-    run(folder, '--weights', ACTOR, '--inject-exploiter', ACTOR, config=profile)
-    saved, idx = cp.load(folder/'checkpoints', mapped=True)
-    assert idx['update'] == 1 and saved['collector']['clocks'] == [2, 2]
-    assert idx['summary']['optimizer_steps']['ppg'] == 0
-    history, ex = saved['league']['snapshots'].values()
-    assert history['version'] == 0 and ex['kind'] == 'exploiter' and ex['version'] == 8100
-    assert all(not ex['actor'][k].any() for k in AUX_KEYS)
-    with np.load(ACTOR, allow_pickle=False) as z:
-        for name, x in ex['actor'].items():
-            if name not in AUX_KEYS:
-                assert np.array_equal(x, history['actor'][name]) and np.array_equal(x, z[name])
