@@ -25,19 +25,23 @@ def effective_config(cfg):
 def fingerprints(cfg=None):
     with Engine() as tables:
         engine = tables.hashes_v4()
-    versions = {} if cfg is None or cfg.observation == Observation() else cfg.observation.versions
+    versions = Observation().versions
     if cfg is not None:
-        from .models.registry import PROFILES, layout_digest
-        if cfg.profile in PROFILES:
-            versions = dict(versions, policy_layout=layout_digest(cfg.profile))
+        from .models.registry import layout_digest
+        versions['policy_layout'] = layout_digest(cfg.profile)
+        if cfg.emagnet_weight:
+            versions['emagnet_clock'] = 'post-ppo-epoch-v1'
+    if cfg is not None and cfg.eval_every and cfg.elo_ladder:
+        from .global_elo import load_ladder, joint_fingerprint
+        versions['elo_ladder'] = (joint_fingerprint(cfg) if cfg.elo_ladder == 'joint'
+                                  else load_ladder(cfg, verify_all=True)['id'])
     return dict(**versions, engine=engine, contract=CONTRACT, inventory=ASSET_SHA256,
                 classic=digest(ASSET.with_name('classic6.json')), rng=RNG_VERSION,
-                torch=str(torch.__version__), algorithm='crrlv2-cosine-prior-v2')
+                torch=str(torch.__version__), algorithm='crrlv2-joint-ppo-open80-replay-v3')
 
 
-def identity(cfg, hashes, weights, exploiters):
-    origin = dict(weights=digest(weights) if weights else None,
-                  exploiters=[digest(x) for x in exploiters])
+def identity(cfg, hashes, weights):
+    origin = dict(weights=digest(weights) if weights else None)
     body = dict(config=effective_config(cfg), hashes=hashes, origin=origin)
     return dict(body, run_id=hashlib.sha256(canonical(body)).hexdigest())
 
@@ -80,7 +84,7 @@ def _training_row(row):
 
     try:
         targets, learn = row['targets'], row['learn']
-        chips, k3 = row['chip_memory'], learn['mb0_k3']
+        chips, k3 = row['chip_memory'], learn['initial_policy_kl']
         if not (isinstance(targets, dict) and isinstance(learn, dict)
                 and isinstance(chips, list) and chips
                 and all(isinstance(c, dict) and number(c['conservative_gib'])
@@ -97,19 +101,18 @@ def _training_row(row):
         if not (isinstance(row['profile'], str) and row['profile'] and count(row['frames'])
                 and learn['update'] == row['update'] and learn['frames'] == row['frames']
                 and all(number(row[k]) and row[k] >= 0 for k in (
-                    'wall_s', 'learner_sps', 'total_sps', 'peak_allocated_gib', 'peak_reserved_gib'))
+                    'wall_s', 'training_frames_per_second', 'all_player_decisions_per_second', 'peak_allocated_gib', 'peak_reserved_gib'))
                 and row['peak_reserved_gib'] <= 28.0
                 and row['wall_s'] > 0 and isinstance(row['collector'], dict)
                 and count(row['actions']['full'])
                 and all(number(row['actions'][k]) for k in ('play_rate', 'full_wait_rate'))
-                and all(row['league'][k] is None or number(row['league'][k])
-                        for k in ('normal_score', 'sharp_score'))):
+                and number(row['league']['normal_score'])):
             return False
         # Match trainer._telemetry, allowing roundoff well below a single seat.
         wall = row['wall_s']
-        if not (math.isclose(row['learner_sps'], targets['valid_seats']/wall,
+        if not (math.isclose(row['training_frames_per_second'], targets['valid_seats']/wall,
                              rel_tol=1e-9, abs_tol=1e-12)
-                and math.isclose(row['total_sps'], 2*targets['engine_steps']/wall,
+                and math.isclose(row['all_player_decisions_per_second'], 2*targets['engine_steps']/wall,
                                  rel_tol=1e-9, abs_tol=1e-12)):
             return False
         # Python's JSON decoder also accepts NaN, Infinity and overflowing exponents.
@@ -204,7 +207,7 @@ def reconcile(directory, completed, committed=None, *, run_id=None):
         health.unlink(missing_ok=True)
 
     # Auxiliary logs may contain multiple events per update and have their own schema.
-    for name in ('eval_metrics.jsonl', 'eval_errors.jsonl'):
+    for name in ('eval_metrics.jsonl', 'probe_metrics.jsonl', 'eval_errors.jsonl'):
         file = directory/name
         if not file.exists():
             continue
