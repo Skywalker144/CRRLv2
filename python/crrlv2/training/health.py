@@ -82,7 +82,33 @@ def opening(rollout):
     unit_tiles = ctile[~spell]
     hist = np.bincount(unit_tiles, minlength=576)
 
+    # One player per historical match, both players for live self-play.
+    stale = rollout.get('stale', np.zeros_like(accepted))
+    stale = np.concatenate((stale[..., 0], stale[..., :slot.shape[2]-joint.shape[2], 1]), axis=-1)
+    repeated = played & (slot == rollout.get('previous_slots', -1))
+    failed = played & stale
+    successes = played & ~failed
+    valid_minutes = valid.sum()/240
     by_card = {}
+    card_stats = {}
+    if 'hand_ids' in rollout:
+        ids = rollout['hand_ids']
+        names = load_schema_v2().card_names
+        legal = (flags[...,None] & (1 << np.arange(4))) != 0
+        available = valid[...,None] & (ids != 0)
+        chosen = card_mask[...,None] & (slot[...,None] == np.arange(1,5))
+        accepted_cards = chosen & ~failed[...,None]
+        def histogram(mask):
+            return np.bincount(ids[mask],minlength=256)
+        in_hand, playable, attempts, success = map(histogram,
+            (available, available & legal, chosen, accepted_cards))
+        costs_sum = np.bincount(ids[accepted_cards],weights=mana[card_mask & ~failed],minlength=256)
+        for i in np.flatnonzero(in_hand):
+            card_stats[names[i]] = dict(in_hand=int(in_hand[i]), legal=int(playable[i]),
+                                        attempts=int(attempts[i]), accepted=int(success[i]))
+            if success[i]:
+                by_card[names[i]] = [int(success[i]),float(costs_sum[i]/success[i]/10000)]
+    mean_cost = None
     if len(idx) and "card_id" in rollout:
         ids = rollout["card_id"].reshape(-1)[idx]
         counts = np.bincount(ids)
@@ -97,6 +123,7 @@ def opening(rollout):
     if len(idx) and "hand_cost_u16" in rollout:
         hc_u16 = rollout["hand_cost_u16"].reshape(-1, 4)[idx, opt]
         costs = (hc_u16.astype(np.uint32) << np.uint32(16)).view(np.float32) * 10.0
+        mean_cost = float(costs.mean())
         by_cost = {
             "1_2": int(np.count_nonzero(costs < 2.5)),
             "3_4": int(np.count_nonzero((costs >= 2.5) & (costs < 4.5))),
@@ -107,6 +134,16 @@ def opening(rollout):
     return dict(
         play_rate=p/max(n, 1), full_wait_rate=(full-full_play)/max(full, 1),
         free=n, played=p, full=full, full_play=full_play,
+        forced_wait=int(valid.sum()-n), voluntary_wait=n-p,
+        voluntary_wait_rate=(n-p)/n if n else None,
+        accepted_actions=int(successes.sum()), accepted_cards=int((successes & card_mask).sum()),
+        cards_per_minute=float((successes & card_mask).sum()/valid_minutes) if valid_minutes else None,
+        repeated_slot_intents=int(repeated.sum()), stale_intents=int(failed.sum()),
+        stale_repeated_slot=int((repeated & failed).sum()),
+        repeated_slot_rate=float(repeated.sum()/p) if p else None,
+        rejected_intent_rate=float(failed.sum()/p) if p else None,
+        mean_card_cost=mean_cost, card_counts=card_stats,
+        unit_tile_histogram=hist.tolist(),
         play_by_mana=by_mana, play_by_cost=by_cost, play_by_card=by_card,
         mixed_plays=mixed_n, mixed_spell_plays=mixed_sp,
         spell_share_mixed=mixed_sp / max(1, mixed_n),
@@ -132,14 +169,14 @@ def analyze(rows):
         engine_faults += tar["engine_faults"]
         if lm["rollback"]["nonfinite"]:
             failures.append("nonfinite")
-        k3 = lm.get("mb0_k3")
+        k3 = lm.get("initial_policy_kl")
         if k3 is None or any(not math.isfinite(v) or v > 1.e-4 for v in k3):
-            failures.append("mb0_k3")
+            failures.append("initial_policy_kl")
     fault_rate = engine_faults / max(engine_steps, 1)
     if engine_faults > 1 and fault_rate > MAX_FAULT_RATE:
         failures.append("engine")
     return dict(
-        updates=len(rows), valid_seats=seats, sd_s=speed,
+        updates=len(rows), valid_seats=seats, training_frames_per_second=speed,
         seconds=sum(durations),
         update_seconds_p50_p95_p99=np.percentile(durations, [50, 95, 99]).tolist(),
         peak_conservative_gib=limit, engine_steps=engine_steps,
