@@ -5,17 +5,17 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.env.schema import encode_h2c
-from crrlv2.models.apex import ApexActor
+from crrlv2.env.schema import OPENING_TICKS
+from crrlv2.models import registry
 from crrlv2.models.critic import DualLaneCritic
-from crrlv2.training.collector import Collector, RolloutConfig, benchmark, expand_h2
-from crrlv2.training.rng import action_keys, card_caps, first_sides, sample, threefry
+from crrlv2.training.collector import Collector, RolloutConfig, benchmark
+from crrlv2.training.rng import action_keys, first_sides, sample, threefry
 
 
 @pytest.fixture(scope='module')
 def models():
     torch.set_num_threads(1)
-    return ApexActor('apex_6m').cuda(), DualLaneCritic().cuda()
+    return registry.build('rs_3m_gru', seed=1).eval().cuda(), DualLaneCritic().eval().cuda()
 
 
 def cuda(words):
@@ -43,25 +43,6 @@ def test_rng():
     assert not lp[~legal, 1].any()
 
 
-@pytest.mark.parametrize('cap', card_caps(128))
-def test_h2_boundary(cap):
-    rng = np.random.default_rng(123)
-    u = np.zeros((1024, 3712), np.uint32)
-    h = np.zeros((1024, 4, 576, 4), np.uint32)
-    eligible = np.zeros((4, 1024), bool)
-    for i, n in enumerate((cap, cap-1, cap//2+1, 0)):
-        eligible[i, rng.permutation(1024)[:n]] = True
-    mask = eligible.reshape(-1, 4)
-    u[:, 176] = mask @ (1 << np.arange(4))
-    u[:, 1:5] = mask*65536
-    u[:, 104:176].reshape(-1, 4, 18)[:, :, 1] = mask
-    h[mask] = rng.integers(2**32, size=(mask.sum(), 576, 4), dtype=np.uint32)
-    cards, counts = encode_h2c(u, h)
-    assert cards.shape[1] == counts.max() == cap
-    result = expand_h2(cuda(u).reshape(4, 256, -1), cuda(cards))
-    assert torch.equal(result.reshape(h.shape), cuda(h))
-
-
 def advance(bank, n):
     # Real simultaneous WAIT transitions to reach the desired part of a match quickly.
     zero = np.zeros(bank.env.num_envs, dtype=np.int32)
@@ -73,47 +54,33 @@ def advance(bank, n):
     bank.current = bank.env.pack_v4(**bank.options())
 
 
-def test_drop_and_h1(models):
-    with Collector(*models, RolloutConfig(128, 2, workers=12)) as c:
-        bank = c.banks[0]
-        for steps in (0, 40):
-            advance(bank, steps)
-            compact = bank.current
-            dense = bank.env.pack_v4(**bank.options(mode=1))
-            u = cuda(compact.packed).reshape(4, 256, -1)
-            h = expand_h2(u, cuda(compact.oracle))
-            assert np.array_equal(compact.packed, dense.packed)
-            assert torch.equal(h.reshape(dense.oracle.shape), cuda(dense.oracle))
-            print('native bucket', compact.cap, compact.counts)
-        drop = (dense.packed[:, 176] & (1 << 18)) != 0
-        assert not drop.reshape(4, -1)[:, 192:].any() and drop.any()
-        opts = bank.options(mode=1)
-        opts['drop'].fill(0)
-        full = bank.env.pack_v4(**opts)
-        bank.env.set_ghost_options(0, god=False, ability=False, idle_mode=1)
-        no_ghost = bank.env.pack_v4(**opts)
-        actual = dense.packed.copy()
-        actual[:, 176] &= np.uint32(0xfffbffff)
-        for mask, ref in ((drop, no_ghost), (~drop, full)):
-            assert np.array_equal(actual[mask], ref.packed[mask])
-            assert np.array_equal(dense.oracle[mask], ref.oracle[mask])
-        # The projected state itself differs, even outside the Oracle planes.
-        assert np.any(actual[drop, 384:3200] != full.packed[drop, 384:3200])
-    with Collector(*models, RolloutConfig(4, 4, evaluation=True, oracle_mode=1)) as c:
-        b = c.collect()
-        assert not ((b.packed[..., 176] >> 18) & 1).any()
+def compare_rollouts(x, y):
+    for key, a in vars(x).items():
+        b = getattr(y, key)
+        if key == 'sequences':
+            assert a.starts.keys() == b.starts.keys()
+            for t, states in a.starts.items():
+                assert states.keys() == b.starts[t].keys()
+                for name, value in states.items():
+                    assert torch.equal(value, b.starts[t][name]), name
+            assert torch.equal(a.reset_before, b.reset_before)
+            assert torch.equal(a.prev_actions, b.prev_actions)
+        elif torch.is_tensor(a):
+            assert torch.equal(a, b), key
+        else:
+            assert a == b, key
 
 
 @torch.no_grad()
 def test_multiple_opponents_and_reset(models):
     a, critic = models
-    opponents = {3: a, 17: ApexActor('apex_6m', seed=777).cuda()}
+    opponents = {3: a, 17: registry.build('rs_3m_gru', seed=777).cuda().eval()}
     cfg = RolloutConfig(4, 12, workers=4, pool='classic6')
 
     def run():
         with Collector(a, critic, cfg, opponents=opponents) as c:
             for bank in c.banks:
-                advance(bank, 1211-bank.index)
+                advance(bank, (6055 - OPENING_TICKS)//5 - bank.index)
                 for x, y in zip(bank.active[::2], bank.active[1::2]):
                     assert x.pair == y.pair and x.seed == y.seed and x.oid == y.oid
                     assert y.swap == (y.oid == -1)
@@ -122,40 +89,63 @@ def test_multiple_opponents_and_reset(models):
             assert c.metrics['done'] == 32 and set(c.cache) == {3, 17}
             assert first.dones[:, 4].all() and first.dones[:, 7].all()
             assert first.valid.all() and torch.equal(first.transition_mask, ~first.dones)
-            assert torch.equal(first.decision_index*5, first.packed[:, :, :4, 177])
+            assert torch.equal(OPENING_TICKS + first.decision_index*5, first.critic_packed[:, :, :4, 177])
             assert torch.equal(first.episode_id//2, first.pair_id)
             assert torch.equal(first.episode_id % 2, torch.arange(4, device='cuda').expand_as(first.episode_id) % 2)
+            # Check both learners of self-play games and the learner in each PFSP game.
+            reset = torch.cat((first.dones[:, :-2], first.dones[:, :-2, :2]), -1)
+            assert torch.equal(first.reset_before[:, 2:], reset)
+            assert not first.obs_belief[:, 2:][reset.cpu()].any()
+            assert not first.prev_actions[:, 2:][reset].any()
+            assert not first.actions[:, 2:][reset].any()
+            assert not first.packed[:, 2:, :cfg.learners][reset][:, :178].any()
+            assert first.critic_packed[:, 2:, :cfg.learners][reset][:, 177].eq(80).all()
             second = c.collect()
-            assert torch.equal(first.tail_packed, second.packed[:, :2])
+            assert torch.equal(first.tail_packed, second.critic_packed[:, :2])
             assert torch.equal(first.episode_id[:, -2:], second.episode_id[:, :2])
             assert torch.equal(first.decision_index[:, -2:]+1, second.decision_index[:, :2])
             assert torch.equal(first.tail_v, second.v[:, :2])
             return first
 
     x, y = run(), run()
-    for key in vars(x):
-        assert torch.equal(getattr(x, key), getattr(y, key)), key
+    compare_rollouts(x, y)
     print('reproduced resets', int(x.dones.sum()), 'all fields')
     sides = torch.from_numpy(first_sides(4).reshape(4, 4)).cuda()
     assert (x.first_side == sides[:, None]).all()
 
     # Independently replay each frozen group with its source weights and RNG keys.
-    with Collector(a, critic, RolloutConfig(4, 4), opponents=opponents) as c:
+    cfg_short = RolloutConfig(4, 8)
+    with Collector(a, critic, cfg_short, opponents=opponents) as c:
         for bank in c.banks:
             advance(bank, 42)
-        root = [b.env.pack_v4(**b.options(mode=1)) for b in c.banks]
         batch = c.collect()
-        for i, dense in enumerate(root):
-            keys = cuda(action_keys(cfg.seed, i, batch.episode_id[:, i].cpu().numpy(),
-                                    batch.decision_index[:, i].cpu().numpy()))
+        for i in (0, 1):
             for oid, source in opponents.items():
                 mask = batch.opponent_slots[:, i, 2:] == oid
                 assert mask.any()
-                u = cuda(dense.packed).reshape(4, 8, -1)[:, 6:][mask]
-                o = cuda(dense.oracle).reshape(4, 8, 4, 576, 4)[:, 6:][mask]
-                z = source(u, o, auxiliary=False)
-                act, _ = sample(z.act, z.tile, keys[:, 6:][mask])
-                assert torch.equal(act, batch.both_actions[:, i, 6:][mask])
+                state = None
+                for tick in range(i, cfg_short.ticks, 2):
+                    keys = cuda(action_keys(cfg.seed, i, batch.episode_id[:, tick].cpu().numpy(),
+                                            batch.decision_index[:, tick].cpu().numpy()))
+                    u = batch.packed[:, tick, 6:][mask]
+                    z, state = registry.step(source, u, state)
+                    act, _ = sample(z.act, z.tile, keys[:, 6:][mask])
+                    assert torch.equal(act, batch.both_actions[:, tick, 6:][mask])
+                    state = registry.record_action(state, u, act)
+
+
+def test_no_supervision_has_no_belief_storage(models):
+    from crrlv2.training.replay import TerminalReplay
+    from crrlv2.training.returns import prepare_targets
+    with Collector(*models, RolloutConfig(4, 4, enabled_aux=frozenset())) as c:
+        assert all(bank.belief is None for bank in c.banks)
+        batch = c.collect()
+        assert batch.obs_belief is None
+    replay = TerminalReplay()
+    actor, critic, metrics = prepare_targets(batch, replay, seed=7, replay_mix_frac=0.)
+    assert set(actor) == {"packed", "actions", "old_logp", "valid", "g", "adv", "sequences"}
+    assert not critic["is_replay"].any() and not metrics["need_aux"]
+    assert not replay._pending and not replay._data
 
 
 @pytest.mark.parametrize('pool', ['fixed', 'full900', 'mixed900'])
@@ -167,36 +157,14 @@ def test_other_pools(models, pool):
 @pytest.mark.parametrize('pool', ['classic6', 'core80'])
 def test_full_rollout(pool):
     torch.set_num_threads(1)
-    metrics = benchmark(pool=pool)
+    metrics = benchmark(pool=pool, prepack=True, value_micro=256)
     print('full rollout', json.dumps(metrics))
     assert '5090' in metrics['gpu']
     assert metrics['learners'] == 98304 and metrics['frozen'] == 32768
     assert metrics['free'] > 0 and metrics['envs'] == 1024
     assert metrics['action_d2h_bytes'] == 1048576
-    assert sum(metrics['buckets'].values()) == 128
-    assert .045 < metrics['learner_drop']/98304 < .055
-    assert not any(metrics[k] for k in ('frozen_drop', 'faults', 'refused', 'nonfinite'))
-
-
-def test_first_nonempty_bucket_checks_cuda_expansion(models, monkeypatch):
-    from crrlv2.training import collector
-    with Collector(*models, RolloutConfig(4, 2, workers=2)) as c:
-        c.collect()
-        assert not c.verified_caps
-        for bank in c.banks:
-            advance(bank, 40)
-        expected = {b.current.cap for b in c.banks}
-        c.collect()
-        assert c.verified_caps == expected
-        c.verified_caps.clear()
-        original = collector.expand_h2
-
-        def corrupt(*args):
-            x = original(*args)
-            x.flatten()[0] ^= 1
-            return x
-
-        monkeypatch.setattr(collector, 'expand_h2', corrupt)
-        with pytest.raises(RuntimeError, match='differs from H1'):
-            c.collect()
-        assert not c.verified_caps
+    assert metrics['frozen_inference_rows'] == metrics['frozen']
+    assert metrics['rollout_steps_per_env'] == 64
+    assert metrics['frozen_inference_calls'] == 2*metrics['rollout_steps_per_env']
+    assert 0 <= metrics['wasted_elixir'] <= metrics['leak_seats']
+    assert not any(metrics[k] for k in ('faults', 'refused', 'nonfinite'))
