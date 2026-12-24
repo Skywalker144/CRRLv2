@@ -9,25 +9,18 @@ from torch.nn import functional as F
 from ..env.schema import WEIGHTS, CONTRACT
 from ._parameters import ApexConfig, init_critic
 from .apex_deploy import _xy, load_static_table
-from .distribution import expectation, wdl_prior_logits
+from .distribution import expectation
 from .primitives import BF16, attention, precision, project, rms
 
 
 @dataclass
 class ValueOutput:
-    long_51: torch.Tensor
-    short_51: torch.Tensor
-    wdl: torch.Tensor
-    baseline: torch.Tensor
-    scale: torch.Tensor
+    value_main_51: torch.Tensor
+    win_loss: torch.Tensor
 
     @property
     def value(self):
-        return (self.baseline+self.scale*expectation(self.long_51)).clamp(-1., 1.)
-
-    @property
-    def short_value(self):
-        return expectation(self.short_51)
+        return expectation(self.value_main_51).clamp(-1., 1.)
 
 
 def _lane_order(x, xy, ok, valid, tokens, ids):
@@ -64,14 +57,13 @@ class DualLaneCritic(nn.Module):
         tab = torch.from_numpy(load_static_table(WEIGHTS/"static_tab_v4.npy", CONTRACT["static_tab_sha256"]))
         self.register_buffer('static', tab.clamp(-4, 4).bfloat16().float())
 
-    def _decode(self, u, priors):
+    def _decode(self, u):
         u = u.reshape(-1, 3712).view(torch.int32)
         h = u[:, self.indices]
         ids, valid = (h & 65535).long(), (h & 65536) != 0
         fields = u[:, 384:].reshape(-1, 104, 32)[:, self.indices]
         fields[:, 76, 15] &= -65536  # never train on the elixir target
         dyn = fields.view(torch.bfloat16).float()
-        dyn[:, 76, 24:29] = priors
         hand = ((1 <= self.indices) & (self.indices <= 4)) | ((88 <= self.indices) & (self.indices <= 91))
         index = torch.where(hand & (ids == 124), 229+(dyn[..., 16] > 0).long(), ids)
         tokens = torch.cat((dyn, self.static[index]), -1)
@@ -81,32 +73,21 @@ class DualLaneCritic(nn.Module):
             xy[:, start:end], ok[:, start:end] = _xy(u[:, offset:offset+end-start], valid[:, start:end])
         return tokens, ids, valid, xy, ok
 
-    def forward(self, packed, z_eff_ab=0., b_t_ab=0., draw_rate=.015, *, mode=None):
+    def forward(self, packed, *, mode=None):
         if packed.ndim == 2 and len(packed) % 2 == 0:
             packed = packed.reshape(2, -1, 3712).transpose(0, 1)
         if packed.shape[1:] != (2, 3712) or packed.dtype not in (torch.uint32, torch.int32):
             raise ValueError('Expected [B,2,3712] int32 pairs or [2B,3712] role-major')
         mode = mode or self.mode
         with precision(mode):
-            return self._value(packed, z_eff_ab, b_t_ab, draw_rate, mode)
+            return self._value(packed, mode)
 
-
-    def _value(self, packed, z, b, draw, mode):
+    def _value(self, packed, mode):
         p = self.p
-
-        def prior(v):
-            if torch.is_tensor(v):
-                return v.detach().to(device=packed.device, dtype=torch.float32).expand(len(packed))
-            return torch.full((len(packed),), v, device=packed.device, dtype=torch.float32)
-
         def lin(x, key):
             return project(x, p[key], mode)
 
-        z, b, draw = map(prior, (z, b, draw))
-        v, scale = (.5*z).tanh(), 1+b.abs()
-        a = torch.stack((z, v, 1-v*v, b, scale), -1)
-        other = torch.stack((-z, -v, 1-v*v, -b, scale), -1)
-        tok, ids, vm, xy, ok = self._decode(packed, torch.stack((a, other), 1).flatten(0, 1))
+        tok, ids, vm, xy, ok = self._decode(packed)
         table = p['0_input/ids']
         embedded = F.embedding(ids,table) if self.fast_embedding and torch.is_grad_enabled() else table[ids]
         x = lin(torch.cat((tok, embedded), -1), '0_input/tok_in')
@@ -141,6 +122,6 @@ class DualLaneCritic(nn.Module):
             k = f'2_bro/{i}/'
             r = F.silu(lin(rms(h, p[k+'n1']), k+'w1'))
             h = h + .5*lin(F.silu(rms(r, p[k+'n2'])), k+'w2')
-        raw = lin(rms(h, p['2_bro/final_n']), '3_out/heads').reshape(-1, 2, 105)
-        long, short, wdl = (.5*(t[:, 0]+t[:, 1].flip(-1)) for t in raw.split((51, 51, 3), -1))
-        return ValueOutput(long, short, wdl+wdl_prior_logits(v, draw), b, scale)
+        raw = lin(rms(h, p['2_bro/final_n']), '3_out/heads').reshape(-1, 2, 52)
+        main, wl = raw.split((51, 1), -1)
+        return ValueOutput(.5*(main[:,0]+main[:,1].flip(-1)), .5*(wl[:,0]-wl[:,1]))
