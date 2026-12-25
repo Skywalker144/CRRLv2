@@ -24,7 +24,6 @@ from crrlv2.env.engine import Battle, Engine, OpeningReaction
 from crrlv2.env.schema import STRIDE_U32, WEIGHTS, OPENING_TICKS
 from crrlv2.env.reaction import legal_intents
 from crrlv2.models import registry
-from crrlv2.models.recurrent_state import record_action
 from crrlv2.models.apex_deploy import PRESETS, init_seat_rng, sample_logits
 from crrlv2.models.primitives import COMPENSATED
 from crrlv2.publication import observation_from_manifest, policy
@@ -65,9 +64,9 @@ class View:
             raise RuntimeError(f'snapshot rc={rc} {battle.lib.crsim_v2_last_error()!r}')
         return json.loads(self.buf.value)
 
-    def strict(self, battle, seat):
+    def strict(self, battle, seat, *, board=False):
         words = np.empty(STRIDE_U32,np.uint32)
-        if self.fn(battle.ptr,seat,2,words.ctypes.data,words.nbytes) != words.nbytes:
+        if self.fn(battle.ptr,seat,3 if board else 2,words.ctypes.data,words.nbytes) != words.nbytes:
             raise RuntimeError('Strict public observation failed')
         return words
 
@@ -267,7 +266,8 @@ class Match:
     def _predict(self, analyze=False):
         # Prepare exactly one pre-submit forward. Polls never consume memory, time or RNG.
         delay = copy(self.delay)
-        words = delay.push(self.view.strict(self.battle, self.ai)[None]).packed
+        packet = self.view.strict(self.battle,self.ai,board=registry.is_board(self.actor.model))
+        words = delay.push(packet[None]).packed
         then = time.perf_counter()
         heads = self.actor.model.enabled_aux if analyze else frozenset()
         u = torch.from_numpy(words.view(np.int32)).to(self.actor.device)
@@ -275,7 +275,8 @@ class Match:
         logits, tiles = out.act.cpu().numpy(), out.tile.cpu().numpy()
         self.inference_ms = round(1000*(time.perf_counter()-then),3)
         if analyze:
-            prob, points = placements(words[0],logits[0],tiles[0],PRESETS[self.sampling])
+            prob, points = placements(words[0],logits[0],tiles[0],PRESETS[self.sampling],
+                                      board=registry.is_board(self.actor.model))
             self.prediction = dict(observed_tick=int(words[0,177]), card_probability=prob, placements=points)
             if heads:
                 self.prediction.update(predictions(out, heads, self.view.names))
@@ -285,10 +286,11 @@ class Match:
     def _intent(self):
         words, u, state, logits, tiles, self.delay = self.prepared or self._predict()
         self.prepared = None
-        s,t,self.rng = sample_logits(words[0],logits[0],tiles[0],PRESETS[self.sampling],self.rng)
+        s,t,self.rng = sample_logits(words[0],logits[0],tiles[0],PRESETS[self.sampling],self.rng,
+                                     board=registry.is_board(self.actor.model))
         if s and not legal_intents(words,np.array([s]),np.array([t]))[0]:
             raise RuntimeError('Policy intent outside consumed mask')
-        self.memory = record_action(state,u,u.new_tensor([[s,t]]))
+        self.memory = registry.record_action(state,u,u.new_tensor([[s,t]]))
         return s,t
 
     def step(self):
