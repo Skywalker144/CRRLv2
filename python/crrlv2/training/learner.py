@@ -196,7 +196,7 @@ def _macro(data, q, phase):
     if phase == 'critic':
         keys = ('valid','win_loss_valid','is_replay')
     else:
-        keys = ('packed','actions','valid') + tuple(k for k in ('belief_valid','opp_cycle','self_cycle') if k in data)
+        keys = ('packed','actions','valid') + tuple(k for k in ('action_flags','belief_valid','opp_cycle','self_cycle') if k in data)
     idx = q.index if isinstance(q,sequences.SeatShard) else torch.as_tensor(q, device=data['valid'].device)
     b = {}
     for key in keys:
@@ -314,7 +314,7 @@ class Learner:
     def _evaluate(self, model, b):
         def evaluate(batch):
             out = sequences.forward(model,batch)
-            masks = ppo.legal_masks(batch['packed'])
+            masks = ppo.actor_masks(batch)
             return ppo.logps(out,*masks), masks
         if self.graphs is not None and model is self.actor:
             return self.graphs.evaluate(b,evaluate)
@@ -424,7 +424,7 @@ class Learner:
             return {'policy_norm':0., 'skipped':'no_free_actions'}
         active = tuple(self.weights['ppo'])
         out = sequences.forward(self.actor,b,active)
-        masks = ppo.legal_masks(b['packed'])
+        masks = ppo.actor_masks(b)
         lp = ppo.logps(out,*masks)
         joint,_ = ppo.policy_stats(lp,b,masks[0],n)
         free = b['valid'] & masks[0].any(-1)
@@ -563,7 +563,8 @@ class Learner:
         start = perf_counter()
         # pack_v4 sets each card bit only after filtering even-footprint cells.
         # capi_v4_worker also flags any slot/mask inconsistency as a fault.
-        free = actor['valid'] & ((actor['packed'][..., 176] & 63) != 0)
+        flags = actor.get('action_flags', actor['packed'][..., 176])
+        free = actor['valid'] & ((flags & 63) != 0)
         actor['adv'], moments = normalize_advantages(actor['adv'], free)
         metrics['advantage'] = dict(zip(('samples','mean','std'),moments.tolist()))
         rng = np.random.default_rng(seed_for(self.rng, 10))

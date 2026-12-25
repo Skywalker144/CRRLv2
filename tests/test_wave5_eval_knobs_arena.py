@@ -97,7 +97,7 @@ def test_mix_and_targets(fast):
         dones=x.bool(),faults=x,accepted=torch.ones((1,16,8,2),dtype=torch.bool),episode_id=x,opponent_slots=x,
         decision_index=x+torch.arange(16)[None,:,None]//2,v=x.float(),tail_v=torch.ones(1,2,8),
         actions=torch.zeros(1,16,12,2,dtype=torch.int32),old_logp=torch.zeros(1,16,12),
-        learner_valid=torch.ones(1,16,12,dtype=torch.bool),sequences=None)
+        learner_valid=torch.ones(1,16,12,dtype=torch.bool),action_flags=pair[:, :, :12, 176],sequences=None)
     cfg = dict(seed=81,fast_data=fast,enabled_aux=frozenset())
     def prepare(**kw):
         # Isolate NumPy view writes when the CPU is standing in for a device.

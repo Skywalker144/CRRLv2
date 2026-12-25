@@ -1,7 +1,7 @@
 """Auxiliary phase with frozen post-PPO log-probabilities."""
 import torch
 from .ppo import (FREE, LEGAL_CARDS, counts, exact_kl,
-                  legal_masks, logps, mean, tile_weights, z_loss)
+                  actor_masks, logps, mean, tile_weights, z_loss)
 
 KL_LIMITS = (.020, .050)
 
@@ -15,7 +15,7 @@ def ppg_kl_sums(anchor, lp, opt, tile, valid):
 
 
 def ppg_loss(out,b,n,anchor,*,ppg_action_kl_weight=1.,ppg_tile_kl_weight=.5,ppg_z_weight=.001):
-    opt, tile = legal_masks(b['packed'])
+    opt, tile = actor_masks(b)
     valid = b['valid']
     free = valid & opt.any(-1)
     lp = logps(out, opt, tile)

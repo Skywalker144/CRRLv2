@@ -76,8 +76,12 @@ def counts(*rows):
     return torch.stack([r.sum(dtype=torch.float32) for r in rows]).detach()
 
 
+def actor_masks(b):
+    return legal_masks(b['packed'], b.get('action_flags'))
+
+
 def actor_counts(b):
-    opt, tile = legal_masks(b['packed'])
+    opt, tile = actor_masks(b)
     valid, free, play, card = masks(b, opt)
     multi = tile.sum(-1) >= 2
     rows = [free, card, valid, free[..., None] & multi, free[..., None] & tile.any(-1),
@@ -157,7 +161,7 @@ def ev_sums(logits, targets, mask):
 def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0., clip_ratio=.2, ppo_log_ratio_limit=15.,
              full_elixir_leak_weight=0., full_elixir_threshold=9.5, elixir_play_probs=MANA_PLAY_PROBS,
              ppo_z_weight=.001, wait_entropy_weight=0., card_entropy_weight=0., card_uniform_kl_weight=.002):
-    opt, tile = legal_masks(b['packed'])
+    opt, tile = actor_masks(b)
     valid, free, play, card = masks(b, opt)
     lp = logps(out, opt, tile)
     delta, k3 = policy_stats(lp, b, opt, n)

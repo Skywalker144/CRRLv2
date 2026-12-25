@@ -43,7 +43,8 @@ def _centerline(raw, obs, temperature):
     """Compare P(x=9 | even building, symmetric history) before/after evaluation sharpening."""
     u = obs.flatten(0, 1)
     z = distribution(raw.flatten_time(), u, penalty=False).tile
-    playable, _ = legal_masks(u)
+    flags = getattr(raw, 'action_flags', None)
+    playable, _ = legal_masks(u, None if flags is None else flags.flatten())
     legal = even_hands(u) & playable[:, :4] & raw.symmetric.reshape(-1, 1)
     if temperature == 0:
         ties = z == z.amax(-1, keepdim=True)

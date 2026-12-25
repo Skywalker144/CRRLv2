@@ -377,7 +377,7 @@ class Collector:
             while len(bank.commands) > keep:
                 bank.commands.popleft()
             buf.tail_packed[:, bank.index].copy_(self._upload(bank.current.packed).reshape(4, 2*self.e, -1))
-        batch = buf.finish()
+        batch = buf.finish(click_feedback=getattr(policy.cfg, 'click_feedback', False))
         torch.cuda.synchronize(self.device)
         actor_end = perf_counter()
         self._values(critic, batch.critic_packed, batch.v)

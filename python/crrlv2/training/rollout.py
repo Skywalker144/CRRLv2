@@ -6,6 +6,7 @@ from .auxiliary import AUX_TASKS, BELIEFS, BeliefDelay
 import torch
 
 from ..env.schema import Observation
+from ..policy import clicked_hand, decision_flags
 
 
 def self_play_rows(envs, fraction):
@@ -86,6 +87,7 @@ class RolloutBatch:
     tail_v: torch.Tensor          # [4,2,E]
     sequences: SequenceRollout
     enabled_aux: frozenset[str]
+    action_flags: torch.Tensor  # learner choices after local click feedback, raw packets stay intact
     obs_belief: torch.Tensor | None = None  # CPU [4,T,L,BeliefDelay.WIDTH]
 
     @property
@@ -110,7 +112,7 @@ class RolloutBatch:
 
     @property
     def action_info(self):
-        return self.packed[:, :, :self.old_logp.size(2), 176:187:10]
+        return torch.stack((self.action_flags, self.packed[:, :, :self.old_logp.size(2), 186]), -1)
 
     @property
     def hand_cost_u16(self):
@@ -158,15 +160,20 @@ class RolloutBuffer:
         self.meta['stale_rejected'] = torch.zeros_like(self.meta['accepted'])
         self.host = {key: val.numpy() for key, val in self.meta.items()}
 
-    def finish(self):
+    def finish(self, *, click_feedback=False):
         fields = {k: v.to(self.packed.device, non_blocking=True) for k, v in self.meta.items()}
         valid = (fields['accepted'] | fields['stale_rejected']).all(-1) & (fields['faults'] == 0)
         fields['rewards'].masked_fill_(~valid, 0)
-        can_act = (self.packed[:, :, :self.old_logp.size(2), 176] & 63) != 0
+        public = self.packed[:, :, :self.old_logp.size(2)]
+        flags = public[..., 176]
+        if click_feedback:
+            clicked = clicked_hand(public, self.sequences.prev_actions)
+            flags = decision_flags(public, clicked & ~self.sequences.reset_before[..., None])
+        can_act = (flags & 63) != 0
         free = can_act & torch.cat((valid, valid[..., :self.old_logp.size(2)-valid.size(2)]), -1)
         return RolloutBatch(packed=self.packed, critic_packed=self.critic_packed,
                             both_actions=self.both_actions, old_logp=self.old_logp, **fields,
                             valid=valid, transition_mask=valid & ~fields['dones'], free=free,
                             v=self.v, tail_packed=self.tail_packed,
                             tail_v=self.tail_v, enabled_aux=self.enabled_aux, sequences=self.sequences,
-                            obs_belief=self.obs_belief)
+                            obs_belief=self.obs_belief, action_flags=flags)

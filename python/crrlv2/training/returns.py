@@ -103,7 +103,7 @@ def prepare_targets(batch, replay: TerminalReplay, *, seed, fast_data=True,
     returns = compute_returns(r, lam_policy=gae_lambda_policy, lam_value=gae_lambda_value, gamma=gamma)
     valid = returns.valid
     terminal = valid & r["done"]
-    actor = dict(packed=batch.packed[:, :, :rows], actions=batch.actions,
+    actor = dict(packed=batch.packed[:, :, :rows], actions=batch.actions, action_flags=batch.action_flags,
                  old_logp=batch.old_logp, valid=batch.learner_valid,
                  adv=_learners(returns.adv, rows, signed=True).astype(np.float32),
                  g=_learners(returns.g, rows, signed=True).astype(np.float32))

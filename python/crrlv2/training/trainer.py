@@ -28,6 +28,30 @@ from .returns import prepare_targets
 from .rng import RNG_VERSION
 
 
+def _click_audit(b):
+    """Post-rollout only. Adjacent decisions of one bank are two rows apart."""
+    packed = b.packed[:, :, :b.actions.size(2)]
+    raw = packed[..., 176]
+    valid = b.learner_valid
+    removed = (raw ^ b.action_flags) & 15
+    masked = valid & (removed != 0)
+    forced = masked & ((b.action_flags & 63) == 0)
+    # For a click blocked at t we can audit the first attempt at t-2 and
+    # the actual pre-submit view of t only once it is delivered at t+2.
+    # Exclude truncated windows and episode boundaries from the denominator.
+    prev_stale = b.stale_rejected
+    prev_stale = torch.cat((prev_stale[..., 0], prev_stale[..., :b.actions.size(2)-prev_stale.size(2), 1]), -1)
+    checked = (masked[:, 2:-2] & valid[:, :-4] & valid[:, 4:]
+               & ~b.reset_before[:, 2:-2] & ~b.reset_before[:, 4:])
+    rejected = checked & prev_stale[:, :-4]
+    slot = b.prev_actions[:, 2:-2, :, 0].long().clamp(1, 4)
+    identity = packed[:, 4:, :, :5].gather(-1, slot[..., None]).squeeze(-1) & 65535
+    retry = ((raw[:, 4:] & removed[:, 2:-2]) != 0) & (identity == b.prev_actions[:, 2:-2, :, 2])
+    names = ('masked', 'forced_wait', 'checked', 'previous_rejected', 'retry_available')
+    counts = torch.stack([x.sum() for x in (masked, forced, checked, rejected, checked & retry)])
+    return dict(zip(names, counts.tolist()))
+
+
 def _actions(b):
     data = {k: getattr(b, k).cpu().numpy() for k in ('actions', 'accepted', 'action_info', 'hand_cost_u16')}
     # Delayed hand f22 is base ID / 256. Count legal opportunities separately
@@ -38,7 +62,9 @@ def _actions(b):
     data['previous_slots'] = b.prev_actions[...,0].cpu().numpy()
     data['stale'] = b.stale_rejected.cpu().numpy()
     data['accepted'] = data['accepted'] | data['stale']
-    return opening(dict(data, fault=b.faults.cpu().numpy()))
+    result = opening(dict(data, fault=b.faults.cpu().numpy()))
+    result['click_feedback'] = _click_audit(b)
+    return result
 
 
 def _rng_host():

@@ -15,6 +15,8 @@ _AUX = ('belief_valid','opp_deck','opp_cycle','opp_elixir','self_cycle')
 
 
 def _inputs(batch, keys):
+    if 'packed' in keys and 'action_flags' in batch:
+        keys = (*keys, 'action_flags')
     return {**{k:batch[k] for k in keys}, **{'state.'+k:v for k,v in batch['state'].items()}}
 
 
