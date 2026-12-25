@@ -11,13 +11,13 @@ def cosine_decay(update, initial, floor, start, end):
     return floor+(initial-floor)*.5*(1.+math.cos(math.pi*x))
 
 
-def training_schedule(update: int, frames: int, total_frames: int, *, warmup_updates=40,
-                      lr_schedule_frames=0, lr_peak=1.5e-4, lr_floor=1.5e-5, lr_hold_fraction=.2,
+def training_schedule(update: int, frames: int, total_frames: int, *, warmup_updates=50,
+                      lr_schedule_frames=0, lr_peak=1.5e-4, lr_floor=1.5e-4, lr_hold_fraction=.2,
                       prior_decay_start_frames=15_000_000, prior_decay_end_frames=90_000_000,
                       elixir_prior_kl_weight=0., elixir_prior_kl_floor=0.,
                       tile_decay_start_frames=15_000_000, tile_decay_end_frames=90_000_000,
-                      tile_entropy_weight=.008, tile_entropy_mid_ratio=.25,
-                      tile_entropy_end_ratio=.0625, tile_knot_fraction=5/24) -> dict:
+                      tile_entropy_weight=.002, tile_entropy_mid_ratio=1.,
+                      tile_entropy_end_ratio=1., tile_knot_fraction=5/24) -> dict:
     """Use frames collected before this update. Only warmup uses the update clock."""
     if total_frames < 1 or frames < 0 or update < 0:
         raise ValueError("invalid schedule position")
