@@ -10,7 +10,6 @@ import torch
 from .env.schema import match_protocol
 from .models import registry
 from .models.export import ACTOR_FORMAT, _actor_digest, contract, export_actor
-from .models._parameters import AUX_KEYS
 from .models.primitives import BF16, COMPENSATED
 
 
@@ -27,13 +26,15 @@ def observation_from_manifest(doc):
     return registry.A1
 
 
-def check_opponent(path, observation):
+def check_opponent(path, observation, profile=None):
     opponent = policy(path, 'cpu')
     match_protocol((observation, opponent.observation))
+    if profile is not None and registry.is_board(profile) != registry.is_board(opponent.model):
+        raise ValueError('Cannot mix Board and V4 player packets in one evaluation')
 
 
 def public_digest(params):
-    return _actor_digest({k: v for k, v in params.items() if k not in AUX_KEYS})
+    return _actor_digest({k: v for k, v in params.items() if not k.startswith(('aux/', 'aux.'))})
 
 
 def publish(folder, actor, update):
@@ -44,16 +45,17 @@ def publish(folder, actor, update):
 
 def load_tensors(model, payload, keys):
     """Validate exact keys, shapes and values before replacing any weights."""
+    params = registry.parameter_map(model)
     with np.load(BytesIO(payload), allow_pickle=False) as weights:
         if sorted(weights.files) != sorted(keys):
             raise ValueError('Snapshot contains unexpected tensors')
         arrays = {k:weights[k] for k in keys}
     for k, x in arrays.items():
-        if x.shape != model.p[k].shape or x.dtype != np.float32 or not np.isfinite(x).all():
+        if k not in params or x.shape != params[k].shape or x.dtype != np.float32 or not np.isfinite(x).all():
             raise ValueError(f'Invalid policy parameter {k}')
     with torch.no_grad():
         for k, x in arrays.items():
-            model.p[k].copy_(torch.from_numpy(x))
+            params[k].copy_(torch.from_numpy(x))
 
 
 class ResearchPolicy:
