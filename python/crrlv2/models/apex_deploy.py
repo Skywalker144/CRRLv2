@@ -15,6 +15,7 @@ EVEN_OK = (np.arange(576) % 18 != 0) & (np.arange(576) >= 18)
 STANDARD = (1.0, 0.5, 0.5)  # (T_wait_unused_1.0, T_opt, T_tile)
 SHARP = (1.0, 0.25, 0.25)
 GREEDY = (1.0, 0., 0.)
+TILE_STREAM = 0x632BE59BD9B4E019
 PRESETS = dict(standard=STANDARD, sharp=SHARP, greedy=GREEDY)
 
 
@@ -133,7 +134,7 @@ def load_static_table(path: str | Path, expected_sha256: str | None = None) -> n
     return arr
 
 
-def sample_logits(packet, act, tiles_logits, temps, rng_state):
+def sample_logits(packet, act, tiles_logits, temps, rng_state, *, board=False):
     temps = temperatures(temps)
     legal, tiles = extract_legal_masks(packet)
     next_state, draw_seed = _splitmix64(int(rng_state) & _U64)
@@ -142,7 +143,16 @@ def sample_logits(packet, act, tiles_logits, temps, rng_state):
         if not legal.any() or draw_seed / 2**64 < float(torch.from_numpy(act).softmax(0)[0]):
             return 0, 0, next_state
         i = int(np.where(legal, act[1:], -np.inf).argmax())
-        tid = int(np.where(tiles[i], tiles_logits[i], -np.inf).argmax()) if i < 4 else 0
+        tid = 0
+        if i < 4:
+            z = np.where(tiles[i], tiles_logits[i], -np.inf)
+            tid = int(z.argmax())
+            if board:
+                # Mirror averaging can produce multiple exact maxima. Reuse
+                # the tile stream without advancing the next decision's RNG.
+                tied = np.flatnonzero(tiles[i] & (z == z[tid]))
+                u = (_splitmix64(int(rng_state) ^ TILE_STREAM)[1] >> 11) * 2.**-53
+                tid = int(tied[int(u * len(tied))])
         return i + 1, tid, next_state
     gen = torch.Generator(device="cpu").manual_seed(draw_seed)
     act_t = apply_eval_temp_7way(act, legal, float(temps[1]))
