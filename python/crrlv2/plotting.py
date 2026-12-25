@@ -214,11 +214,11 @@ def _training_data(folder):
               'all_player_decisions_per_second free_decisions_per_second peak_allocated_gib peak_reserved_gib')
         if _number(row.get('equivalent_5090_factor')) and _number(row.get('wall_s')):
             _append(data, 'equivalent_s', u, row['equivalent_5090_factor']*row['wall_s'])
-        group(learn, 'lr critic_lr wait_entropy_weight card_entropy_weight tile_entropy_weight '
+        group(learn, 'lr critic_lr wait_entropy_weight card_entropy_weight card_uniform_kl_weight tile_entropy_weight '
               'actor_steps critic_steps ppo_planned_steps ppo_rollback_fraction ppo_s ppg_s critic_s')
         group(learn.get('ppo') or {}, 'loss policy_loss value actor_value_explained_variance wait_entropy '
               'non_wait_action_entropy card_entropy legal_card_tile_entropy chosen_card_tile_entropy '
-              'weighted_tile_entropy weighted_card_entropy emagnet_kl z_loss grad_norm clip_fraction gradient_clip_fraction '
+              'weighted_tile_entropy weighted_card_entropy weighted_card_uniform_kl emagnet_kl z_loss grad_norm clip_fraction gradient_clip_fraction '
               'opp_deck opp_cycle opp_elixir deck_recall cycle_accuracy elixir_mae', 'ppo.')
         group(learn.get('critic') or {}, 'loss main win_loss critic_value_explained_variance grad_norm '
               'gradient_clip_fraction online_main replay_main replay_win_loss '
@@ -248,7 +248,8 @@ def _training_data(folder):
         for kind in ('normal',):
             if league.get(kind+'_pairs') != 0:
                 group(league, kind+'_score')
-        for key in ('expired_pairs', 'fault_pairs'):
+        for key in ('expired_pairs', 'fault_pairs', 'expired_age_pairs', 'expired_overflow_pairs',
+                    'expired_sp_pairs', 'expired_pfsp_pairs'):
             count = league.get(key)
             if _number(count):
                 previous = previous_league.get(key, 0 if u == 1 else None)
@@ -662,8 +663,11 @@ def _optimization(data, status, cfg):
            ('ppo.gradient_clip_fraction','Actor grad'),('critic.gradient_clip_fraction','Critic grad')],fmt='.1%')
     _panel(a[5],'Gradient norm before clipping',data,[('ppo.grad_norm','Actor'),('critic.grad_norm','Critic')],
            refs=[cfg['max_grad_norm']] if cfg.get('max_grad_norm') else [])
-    _panel(a[6],'Learning rate and entropy weights',data,[('lr','Actor'),('critic_lr','Critic')],
-           right=[('card_entropy_weight','Card'),('tile_entropy_weight','Tile')],fmt='.2e',smooth=False)
+    exploration = [('card_uniform_kl_weight','Card KL'), ('card_entropy_weight','Card H'),
+                   ('tile_entropy_weight','Tile H')]
+    _panel(a[6],'Learning rate and exploration weights',data,[('lr','Actor'),('critic_lr','Critic')],
+           right=[(k,n) for k,n in exploration if data.get(k) and any(_xy(data,k)[1])],
+           fmt='.2e',rfmt='.2e',smooth=False,styles=('-','-','-','--',':'))
     _panel(a[7],'Auxiliary loss before weighting',data,[('ppo.opp_deck','Deck'),('ppo.opp_cycle','Cycle'),
            ('ppo.opp_elixir','Elixir'),('ppo.value','Value')])
     if cfg.get('aux_grad_every'):
@@ -693,8 +697,10 @@ def _performance(data, evaluation, probe, status):
            right=[('frozen_inference_calls','Calls')],fmt=',.0f',rfmt=',.0f')
     _panel(a[7],'Frozen inference  ·  batching',data,[('opponent_batch','Rows per call')],
            right=[('graph_hit_rate','Graph hits')],rfmt='.1%')
+    expired = ([('expired_age_pairs','Timeout'), ('expired_overflow_pairs','Overflow')]
+               if data.get('expired_age_pairs') else [('expired_pairs','Expired')])
     _panel(a[8],'Faults and dropped pairs',data,[('faults','Engine'),('nonfinite','Nonfinite'),
-           ('fault_pairs','Fault pairs'),('expired_pairs','Expired')],fmt=',.0f',smooth=False)
+           ('fault_pairs','Fault pairs'),*expired],fmt=',.0f',smooth=False,columns=3)
     return fig
 
 
