@@ -22,17 +22,19 @@ def inputs():
         z=np.zeros(2,np.int32)
         for _ in range(26):
             env.step_v4(z,z,z,z)
-        def take(private):
-            packet = env.pack_v4(include_privileged=private).packed.copy()
+        def take(private, board=False):
+            packet = env.pack_v4(include_privileged=private, board=board).packed.copy()
             return torch.from_numpy(packet.view(np.int32)).cuda()
-        return take(False),take(True).view(2,2,-1)
+        return take(False), take(True).view(2,2,-1), take(False,True)
 
 
 @pytest.mark.parametrize("profile",registry.PROFILES)
 def test_actor(inputs,profile):
-    u,_=inputs
+    u = inputs[2] if registry.is_board(profile) else inputs[0]
     model=registry.build(profile,enabled_aux=AUX_DIMS).cuda()
-    assert model.p['4_heads/wait_bias'].item()==0.
+    params = registry.parameter_map(model)
+    wait = 'readout.wait.bias' if registry.is_board(profile) else '4_heads/wait_bias'
+    assert params[wait].item() == 0.
     b=len(u)
     state=model.initial_state(b,u.device)
     assert isinstance(state,dict) and all(x.size(0)==b for x in state.values())
@@ -50,12 +52,18 @@ def test_actor(inputs,profile):
     assert torch.all(p.tile[tile].abs()<=10.)
     assert torch.all(p.tile.masked_select(~tile) < -1e6)
     assert torch.all(raw.tile_logits.abs()<1.e6)
-    sum(x.square().mean() for x in vars(raw).values()).backward()
-    for key in AUX_KEYS:
-        assert model.p[key].grad.isfinite().all() and model.p[key].grad.abs().sum()>0
+    sum(x.square().mean() for k,x in vars(raw).items() if k.endswith('_logits')).backward()
+    heads = set(params) - registry.public_parameter_keys(model)
+    if registry.is_board(profile):
+        assert {k.split('.')[1] for k in heads} == set(AUX_DIMS)
+    else:
+        assert heads == AUX_KEYS
+    for key in heads:
+        assert params[key].grad.isfinite().all() and params[key].grad.abs().sum()>0
     pure=registry.build(profile).cuda()
-    assert not (set(pure.p)&AUX_KEYS)
-    assert all(torch.equal(x,model.p[k]) for k,x in pure.p.items())
+    only = registry.parameter_map(pure)
+    assert not (set(only)&heads)
+    assert all(torch.equal(x,params[k]) for k,x in only.items())
     with torch.no_grad():
         q,_=registry.step(pure,u)
         assert torch.equal(p.act,q.act) and torch.equal(p.tile,q.tile)
@@ -80,7 +88,7 @@ def test_phase_exclusive_head_unchanged():
 
 
 def test_value(inputs):
-    _,pair=inputs
+    _,pair,_=inputs
     critic=DualLaneCritic(seed=103).cuda()
     a,b=critic(pair),critic(pair.flip(1))
     assert a.value_main_51.shape==(2,51) and a.win_loss.shape==(2,1)
