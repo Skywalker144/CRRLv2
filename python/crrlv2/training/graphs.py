@@ -11,7 +11,7 @@ from ..cuda_graph import capture
 
 _OBS = ('packed','reset_before','prev_actions')
 _TARGET = ('valid','actions','old_logp','adv','g')
-_AUX = ('belief_valid','opp_deck','opp_cycle','opp_elixir')
+_AUX = ('belief_valid','opp_deck','opp_cycle','opp_elixir','self_cycle')
 
 
 def _inputs(batch, keys):

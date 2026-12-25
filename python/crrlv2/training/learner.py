@@ -153,6 +153,7 @@ def _records(rows):
                      ('replay_brier',1), ('h_gate', ppo.FREE), ('h_opt', ppo.MULTI_OPT), ('h_tile', ppo.MULTI_TILE),
                      ('h_chosen', ppo.CHOSEN_MULTI), ('online_main',2), ('replay_main',3),
                      ('replay_win_loss',1), ('cycle_accuracy',ppo.CYCLE),
+                     ('self_cycle_accuracy',ppo.SELF_CYCLE),
                      ('deck_recall',ppo.BELIEF), ('elixir_mae',ppo.BELIEF)):
         if k in means:
             total = sum(r['counts'][index] for r in rows)
@@ -173,7 +174,7 @@ def _records(rows):
         counts = np.sum([s['counts'] for s in rows],axis=0).astype(int)
         actor_labels = ('free_decisions','card_plays','valid_decisions','multi_tile_cards',
                         'legal_cards','chosen_multi_tile','non_wait_with_choice',
-                        'valid_beliefs','valid_cycle_cards','multi_card_decisions')
+                        'valid_beliefs','valid_cycle_cards','multi_card_decisions','valid_self_cycles')
         critic_labels = ('valid_positions','known_outcomes','online_positions','replay_positions')
         labels = critic_labels if 'online_main' in means else actor_labels
         means['sample_counts'] = dict(zip(labels,counts.tolist()))
@@ -194,7 +195,7 @@ def _macro(data, q, phase):
     if phase == 'critic':
         keys = ('valid','win_loss_valid','is_replay')
     else:
-        keys = ('packed','actions','valid') + tuple(k for k in ('belief_valid','opp_cycle') if k in data)
+        keys = ('packed','actions','valid') + tuple(k for k in ('belief_valid','opp_cycle','self_cycle') if k in data)
     idx = q.index if isinstance(q,sequences.SeatShard) else torch.as_tensor(q, device=data['valid'].device)
     b = {}
     for key in keys:
