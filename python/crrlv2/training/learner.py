@@ -51,7 +51,8 @@ class AdamW:
         self.inactive = []
         offset = 0
         for name,p in parameter_map(model).items():
-            if name.startswith('aux/') and name[4:] not in enabled_aux:
+            # A head can be a single legacy tensor or a tree of named modules.
+            if name.startswith(('aux/', 'aux.')) and name[4:].partition('.')[0] not in enabled_aux:
                 self.inactive.append(slice(offset,offset+p.numel()))
             offset += p.numel()
         self.m = torch.zeros_like(self.vector())
@@ -430,7 +431,7 @@ class Learner:
         pg = ppo.mean(ppo.joint_surrogate(joint,b['adv'],self.loss_options.get('clip_ratio',.2),
                                         self.loss_options.get('ppo_log_ratio_limit',15.)),free,n[ppo.FREE])
         losses = ppo.auxiliary_losses(out,b,n,**self.labels)
-        shared = [p for k,p in parameter_map(self.actor).items() if not k.startswith('aux/')]
+        shared = [p for k,p in parameter_map(self.actor).items() if not k.startswith(('aux/', 'aux.'))]
         def grad(loss):
             parts = torch.autograd.grad(loss,shared,retain_graph=True,allow_unused=True)
             return torch.cat([(torch.zeros_like(p) if g is None else g).flatten() for g,p in zip(parts,shared)])
