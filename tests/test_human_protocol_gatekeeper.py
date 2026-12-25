@@ -1,6 +1,7 @@
 """A1 gates. Test-only state injection is linked outside both shipping DSOs."""
 import ctypes
 from dataclasses import asdict, replace
+from itertools import permutations
 import json
 import os
 import shutil
@@ -29,7 +30,7 @@ from crrlv2.training.returns import compute_returns, host_rollout, prepare_targe
 
 VIEW = Observation()
 STRICT = dict(strict_human_obs=True, include_privileged=False)
-PROFILE = ROOT/'configs/human_s0_smoke'
+PROFILE = ROOT/'configs/smoke'
 DECK = fixed('GoblinBarrel Fireball Tesla Poison Ghost Knight Archer Skeletons'.split())
 
 
@@ -187,7 +188,7 @@ def invariant(actor, w):
     u = cuda(w[:2])
     out, state = registry.step(actor, u, enabled_aux=AUX_TASKS)
     for x in (out.act, out.tile, out.value_logits, out.opp_deck_logits, out.opp_cycle_logits,
-              out.opp_elixir_logits, *state.values()):
+              out.opp_elixir_logits, out.self_cycle_logits, *state.values()):
         assert torch.equal(x[0], x[1]) and torch.isfinite(x).all()
 
 
@@ -274,7 +275,7 @@ def test_native_view_guard(probe):
     assert (raw[:, 100] & 65536).all() and not (raw[:, 178] & (1 << 20)).any()
     # Invalid public markers must fail before transfer to a device. Deliberately
     # firing a device-side assertion would poison every subsequent CUDA test.
-    with pytest.raises(RuntimeError, match='Strict Human-S0'):
+    with pytest.raises(RuntimeError, match='Player View'):
         sanitize_public_obs(torch.from_numpy(raw.view(np.int32)))
     with pytest.raises(ValueError):
         probe.pack_v4(strict_human_obs=False)
@@ -518,6 +519,8 @@ def test_belief_delay_against_independent_engine_state():
     decks = (fixed('hog-cycle'), fixed('Mirror Fireball Archer Knight Skeletons Xbow Tesla Log'.split()))
     sides = first_sides(4)
     delay = BeliefDelay(6)
+    solo = BeliefDelay(6, {'self_cycle'})
+    previous_queue, draws, own_truth = {}, {}, []
     seen, truth = [], []
     with Engine() as tables, CrSimVecEnvV2(16, tables_handle=tables, include_privileged=True,
                                           num_threads=1, auto_reset=False) as env:
@@ -525,12 +528,16 @@ def test_belief_delay_against_independent_engine_state():
             env.set_env_decks(i, *decks)
             env.set_env_next_seed(i, 642+i)
         blue, red, _ = env.reset()
-        for tick in range(32):
+        for tick in range(46):
             packet = env.pack_v4(layout=2, n_chip=4, first_side=sides, include_privileged=True)
             old = np.empty_like(delay.previous)
             delay.push(packet.packed, old)
+            other = np.empty_like(old)
+            solo.push(packet.packed, other)
+            np.testing.assert_array_equal(old[..., 18], other[..., 18])
             seen.append(old)
             states = []
+            orders = []
             for chip in range(4):
                 for row in range(6):
                     i = chip*4 + row % 4
@@ -544,7 +551,20 @@ def test_belief_delay_against_independent_engine_state():
                                 card = 123 if form == 3 else tables.schema.v2_card_to_base[cid]
                                 cycle[card-1] = (j+1) if label else 0
                     states.append((decks[1-side].card_ids, cycle, obs['priv_global'][i, 0]))
+                    # Independent V2 export. Read our own order from the other
+                    # perspective and count actual queue rotations, not clicks.
+                    reverse = (red, blue)[side]
+                    q = tuple(123 if f == 3 else int(tables.schema.v2_card_to_base[c])
+                              for c,f in zip(reverse['opp_queue_ids'][i],reverse['opp_queue_forms'][i]))
+                    key = (i,side)
+                    filled = all(reverse['opp_hand_ids'][i]) and all(q)
+                    if filled:
+                        draws[key] = draws.get(key,0) + (q != previous_queue.get(key,q))
+                        previous_queue[key] = q
+                    orders.append(list(permutations(sorted(q[1:]))).index(q[1:])
+                                  if filled and draws.get(key,0) >= 2 else -1)
             truth.append(states)
+            own_truth.append(orders)
             move = np.zeros((2, 2, 16), np.int32)
             if tick == 3:  # tick 95
                 # Force a visible cycle and a copied Mirror ID in the private queue.
@@ -553,6 +573,14 @@ def test_belief_delay_against_independent_engine_state():
                     legal, tiles = extract_legal_masks(public[seat*16])
                     slot = np.flatnonzero(legal[:4])[0]
                     move[seat, :, 0] = (slot+1, np.flatnonzero(tiles[slot])[0])
+            if tick in (12, 21, 30, 39):
+                public = env.pack_v4().packed
+                for k, words in enumerate(public):
+                    legal, tiles = extract_legal_masks(words)
+                    choices = np.flatnonzero(legal[:4])
+                    if len(choices):
+                        slot = choices[-1]
+                        move[k//16, :, k%16] = (slot+1, np.flatnonzero(tiles[slot])[0])
             blue, red, _ = env.step(*move.reshape(4, 16))
             assert env.last_accepted().all()
 
@@ -560,6 +588,11 @@ def test_belief_delay_against_independent_engine_state():
     valid = torch.ones(buf.shape[:-1], dtype=torch.bool, device=buf.device)
     out = {k: t.cpu().numpy() for k, t in belief_labels(buf, valid, AUX_TASKS).items()}
     assert not out['belief_valid'][0].any() and out['belief_valid'][1:].all()
+    expected = np.array(own_truth[:-1]).reshape(len(seen)-1,4,6)
+    assert (out['self_cycle'][0] == -1).all()
+    np.testing.assert_array_equal(out['self_cycle'][1:],expected)
+    assert (expected[..., 2:4] >= 0).any() and (expected[..., 4:] >= 0).any()
+    assert len(np.unique(expected[expected >= 0])) == 6
     assert not np.array_equal(out['opp_cycle'][8], out['opp_cycle'][9])
     assert out['opp_cycle'][9, 0, 0, 122] == 2
     for tick, states in enumerate(truth[:-1], 1):
@@ -582,7 +615,7 @@ def test_belief_masks_and_head_selection():
     # Missing card during draw, duplicated position, invalid deck, invalid frame.
     buf = torch.zeros((4, BeliefDelay.WIDTH), device='cuda')
     buf[:, :8] = buf[:, 8:16] = torch.arange(1, 9, device=buf.device)
-    buf[:, 16:] = buf.new_tensor([8.25, 1.])
+    buf[:, 16:18] = buf.new_tensor([8.25, 1.])
     buf[0, 8] = 0
     buf[1, 12] = 2
     buf[2, 2] = 1
@@ -596,3 +629,23 @@ def test_belief_masks_and_head_selection():
     elixir = belief_labels(buf, valid, {'opp_elixir'})
     assert set(elixir) == {'opp_elixir', 'belief_valid'}
     assert elixir['opp_elixir'].tolist() == [8.25, 8.25, 8.25, 0.]
+
+
+def test_self_cycle_only_after_two_deployments_with_a_complete_deck():
+    from crrlv2.training.auxiliary import _self_cycle
+    deck = np.tile(np.arange(1,9), (12,1))
+    cards = deck.copy()
+    cards[:6,5:] = list(permutations((6,7,8)))
+    plays = np.full(12,2)
+    plays[6:8] = [0,1]
+    cards[8,0] = 0
+    cards[9,6] = cards[9,5]
+    cards[10,7] = 9
+    deck[11,1] = cards[11,1] = 1
+    codes = _self_cycle(deck,cards,plays)
+    np.testing.assert_array_equal(codes, [1,2,3,4,5,6,0,0,0,0,0,0])
+    buf = torch.zeros(12,BeliefDelay.WIDTH)
+    buf[:,18] = torch.from_numpy(codes)
+    valid = torch.arange(12) != 2
+    result = belief_labels(buf,valid,{'self_cycle'})
+    assert result['self_cycle'].tolist() == [0,1,-1,3,4,5,-1,-1,-1,-1,-1,-1]
