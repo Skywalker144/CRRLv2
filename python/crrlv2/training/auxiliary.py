@@ -7,7 +7,8 @@ from ..env.schema import STRIDE_U32, OPENING_TICKS
 
 
 BELIEFS = frozenset(("opp_deck", "opp_cycle", "opp_elixir"))
-AUX_TASKS = BELIEFS | {"value"}
+AUX_WEIGHT_KEYS = {k: f"{k}_weight" for k in BELIEFS} | {"value": "actor_value_weight"}
+AUX_TASKS = frozenset(AUX_WEIGHT_KEYS)
 _CARDS = 124
 _MIRROR = 123
 _PRESENT = 1 << 16
