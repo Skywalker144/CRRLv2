@@ -265,7 +265,7 @@ class TrainConfig:
             value_micro=self.critic_inference_batch_size,
             **self._options('envs_per_chip seed pool deck exclude7 exclude8 command_delay_ticks '
                             'reaction_delay_ticks strict_human_obs bptt_steps prepack frozen_graph_rows '
-                            'frozen_graph_budget_rows self_play_frac enabled_aux'))
+                            'frozen_graph_budget_rows self_play_frac enabled_aux cuda_graphs'))
 
     def learner(self):
         return dict(
