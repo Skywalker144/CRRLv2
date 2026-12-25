@@ -21,7 +21,7 @@ def profile_name(profile):
 
 def build(profile, *, observation=None, **kwargs):
     if observation is not None and observation != A1:
-        raise ValueError("Expected Strict Human-S0 + D20 + 5")
+        raise ValueError("Expected Player View with 20 command ticks and 5 reaction ticks")
     return RecurrentActor(profile_name(profile), **kwargs)
 
 

@@ -38,7 +38,7 @@ def _public(u):
 def sanitize_public_obs(packed):
     """Reject privileged or unmarked packets before orientation and decoding."""
     u = _public(packed.view(torch.int32))
-    torch._assert_async(((u[:,178] & (1 << 20)) != 0).all(), 'Expected native Strict Human-S0')
+    torch._assert_async(((u[:,178] & (1 << 20)) != 0).all(), 'Expected native Player View')
     # Reserved words must not even influence the canonical horizontal orientation.
     for a,b in ((15,23),(24,40)):
         u[:,a:b] = 0
