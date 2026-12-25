@@ -67,7 +67,7 @@
             f[60+i] = norm(troops[i], 20, 2);
             f[62+i] = norm(hp[i], 10000, 3);
         }
-        for (int j : {16,19,22,25,28,31,34,37,46,48,50,52})
+        if (!seat.board) for (int j : {16,19,22,25,28,31,34,37,46,48,50,52})
             if (f[j] > f[j+1]) std::swap(f[j], f[j+1]);
         if (seat.strict) {
             std::fill(f.begin()+7, f.begin()+12, 0.f);
