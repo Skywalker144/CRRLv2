@@ -11,7 +11,7 @@ from ..policy import centered_soft_cap
 KL_LIMITS = (.025, .025, .090)
 MANA_PLAY_PROBS = (.025, .04, .08, .25, .65)
 FREE, CARD, VALID, MULTI_TILE, LEGAL_CARDS, CHOSEN_MULTI, MULTI_OPT = range(7)
-BELIEF, CYCLE, MULTI_CARD = 7, 8, 9
+BELIEF, CYCLE, MULTI_CARD, SELF_CYCLE = 7, 8, 9, 10
 
 
 def _logp(z, legal):
@@ -85,6 +85,8 @@ def actor_counts(b):
     belief = valid & b.get('belief_valid',False)
     cycle = belief[...,None] & (b['opp_cycle'] >= 0) if 'opp_cycle' in b else belief
     rows.extend((belief, cycle, free & (opt[..., :4].sum(-1) >= 2)))
+    if 'self_cycle' in b:
+        rows.append(valid & (b['self_cycle'] >= 0))
     return counts(*rows)
 
 
@@ -236,6 +238,12 @@ def auxiliary_losses(out, b, n, *, sigma=.35, pos_weight=1.):
         g = torch.where(valid,b['g'],0.)
         terms['value'] = mean(cross_entropy(out.value_logits,hl_targets(g)),valid,n[VALID])
         terms['ev_sums'] = ev_sums(out.value_logits,g,valid)
+    if out.self_cycle_logits is not None:
+        y = b['self_cycle'].long()
+        active = valid & (y >= 0)
+        z = out.self_cycle_logits
+        terms['self_cycle'] = mean(cross_entropy(z, y.clamp_min(0)), active, n[SELF_CYCLE])
+        terms['self_cycle_accuracy'] = mean((z.argmax(-1) == y).float(), active, n[SELF_CYCLE])
     mask = valid & b.get('belief_valid',False)
     if out.opp_deck_logits is not None:
         z = out.opp_deck_logits.float()

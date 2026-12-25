@@ -159,7 +159,7 @@ def test_21_bins_and_auxiliary_masks():
     def score(*shape):
         return torch.zeros(*shape,device='cuda',requires_grad=True)
     out=SimpleNamespace(value_logits=score(2,51),opp_deck_logits=score(2,124),
-                        opp_cycle_logits=score(2,124,5),opp_elixir_logits=score(2,21))
+                        opp_cycle_logits=score(2,124,5),opp_elixir_logits=score(2,21),self_cycle_logits=None)
     b=dict(valid=x[:2]>=0,belief_valid=x[:2]==0,opp_elixir=x[:2],g=x[:2],
            opp_deck=score(2,124).detach(),opp_cycle=torch.full((2,124),-1,device='cuda'))
     b['opp_cycle'][0,:2]=torch.tensor([0,4],device='cuda')
@@ -173,6 +173,26 @@ def test_21_bins_and_auxiliary_masks():
     for z in (out.opp_deck_logits,out.opp_elixir_logits,out.opp_cycle_logits):
         assert z.grad[0].abs().sum()>0 and not z.grad[1].any()
     assert not out.opp_cycle_logits.grad[:,2:].any()
+
+
+def test_self_cycle_mask_is_independent_and_normalized_over_the_macro():
+    z = torch.zeros((4,6), device='cuda', requires_grad=True)
+    out = SimpleNamespace(value_logits=None, opp_deck_logits=None, opp_cycle_logits=None,
+                          opp_elixir_logits=None, self_cycle_logits=z)
+    b = dict(valid=torch.tensor([True,True,True,False],device='cuda'),
+             self_cycle=torch.tensor([0,5,-1,1],device='cuda'),
+             belief_valid=torch.zeros(4,device='cuda',dtype=torch.bool),
+             actions=torch.zeros(4,2,device='cuda',dtype=torch.long),
+             packed=torch.zeros(4,177,device='cuda',dtype=torch.int32))
+    n = ppo.actor_counts(b)
+    assert n[ppo.SELF_CYCLE] == 2 and n[ppo.BELIEF] == 0
+    aux = ppo.auxiliary_losses(out,b,n)
+    assert aux['self_cycle'].item() == pytest.approx(math.log(6))
+    assert aux['self_cycle_accuracy'].item() == .5
+    aux['self_cycle'].backward()
+    assert z.grad[0,0] < 0 and z.grad[1,5] < 0 and not z.grad[2:].any()
+    b['self_cycle'].fill_(-1)
+    assert ppo.auxiliary_losses(out,b,ppo.actor_counts(b))['self_cycle'] == 0
 
 
 def test_score_denominator_and_draw():
