@@ -5,6 +5,7 @@ import math
 from .env.decks import POOLS, CLASSIC6
 from .env.schema import Observation
 from .models.registry import profile_name
+from .training.auxiliary import AUX_WEIGHT_KEYS
 from .training.rollout import RolloutConfig
 
 
@@ -45,10 +46,10 @@ class TrainConfig:
     cuda_graphs: bool = True
     fast_embedding: bool = True
 
-    warmup_updates: int = 40
+    warmup_updates: int = 50
     lr_schedule_frames: int = 120_000_000
     lr_peak: float = 1.5e-4
-    lr_floor: float = 1.5e-5
+    lr_floor: float = 1.5e-4
     lr_hold_fraction: float = .2
     lr_scale: float = 1.
     critic_lr_mult: float = 2.
@@ -71,12 +72,13 @@ class TrainConfig:
     elixir_play_prob_9_65: float = .25
     elixir_play_prob_10: float = .65
     wait_entropy_weight: float = 0.
-    card_entropy_weight: float = .006
-    tile_entropy_weight: float = .008
+    card_entropy_weight: float = 0.
+    card_uniform_kl_weight: float = .002
+    tile_entropy_weight: float = .002
     tile_decay_start_frames: int = 15_000_000
     tile_decay_end_frames: int = 90_000_000
-    tile_entropy_mid_ratio: float = .25
-    tile_entropy_end_ratio: float = .0625
+    tile_entropy_mid_ratio: float = 1.
+    tile_entropy_end_ratio: float = 1.
     tile_knot_fraction: float = 5/24
 
     clip_ratio: float = .2
@@ -85,10 +87,10 @@ class TrainConfig:
     ppo_action_kl_limit: float = .025
     ppo_tile_kl_limit: float = .090
     ppo_z_weight: float = .001
-    ppo_value_weight: float = .05
+    actor_value_weight: float = .02
     opp_deck_weight: float = .02
     opp_cycle_weight: float = .03
-    opp_elixir_weight: float = .03
+    opp_elixir_weight: float = .02
     opp_deck_pos_weight: float = 1.
     opp_elixir_sigma: float = .35
     emagnet_weight: float = .01
@@ -101,7 +103,7 @@ class TrainConfig:
     ppg_action_kl_weight: float = 1.
     ppg_tile_kl_weight: float = .5
     ppg_z_weight: float = .001
-    ppg_value_weight: float = 1.
+    ppg_actor_value_weight: float = 1.
     ppg_opp_deck_weight: float = .03
     ppg_opp_cycle_weight: float = .03
     ppg_opp_elixir_weight: float = .03
@@ -128,7 +130,7 @@ class TrainConfig:
     milestone_limit: int = 8
     milestone_every_updates: int = 600
     snapshot_every: int = 50
-    max_pending_pairs_per_slot: int = 8
+    max_pending_pairs_per_queue: int = 64
     max_pair_age_updates: int = 64
 
     eval_every: int = 0
@@ -209,7 +211,7 @@ class TrainConfig:
         if (self.self_play_frac != .5 or self.history_limit < 3
                 or not 0 <= self.milestone_limit <= self.history_limit or self.pfsp_prior_pairs <= 0
                 or min(self.snapshot_every, self.milestone_every_updates, self.pfsp_reuse_pairs,
-                       self.max_pending_pairs_per_slot, self.max_pair_age_updates) < 1):
+                       self.max_pending_pairs_per_queue, self.max_pair_age_updates) < 1):
             raise ValueError('Invalid balanced PFSP settings')
         from .models.apex_deploy import temperatures
         temperatures(self.eval_temperature)
@@ -247,10 +249,8 @@ class TrainConfig:
 
     @property
     def enabled_aux(self):
-        ppo = dict(value=self.ppo_value_weight, opp_deck=self.opp_deck_weight,
-                   opp_cycle=self.opp_cycle_weight, opp_elixir=self.opp_elixir_weight)
-        return frozenset(k for k, w in ppo.items()
-                         if w or (self.ppg_every and getattr(self, f'ppg_{k}_weight')))
+        return frozenset(head for head, key in AUX_WEIGHT_KEYS.items()
+                         if getattr(self, key) or (self.ppg_every and getattr(self, 'ppg_' + key)))
 
     def targets(self):
         return self._options('enabled_aux fast_data replay_mix_frac replay_ramp_samples critic_win_loss_self_play_only '
@@ -279,10 +279,10 @@ class TrainConfig:
                 'tile_entropy_end_ratio tile_knot_fraction'),
             ppo_options=self._options(
                 'elixir_play_probs clip_ratio ppo_log_ratio_limit full_elixir_leak_weight full_elixir_threshold '
-                'ppo_z_weight ppo_value_weight opp_deck_weight opp_cycle_weight opp_elixir_weight '
-                'wait_entropy_weight card_entropy_weight'),
+                'ppo_z_weight actor_value_weight opp_deck_weight opp_cycle_weight opp_elixir_weight '
+                'wait_entropy_weight card_entropy_weight card_uniform_kl_weight'),
             ppg_options=self._options(
-                'ppg_action_kl_weight ppg_tile_kl_weight ppg_value_weight ppg_z_weight '
+                'ppg_action_kl_weight ppg_tile_kl_weight ppg_actor_value_weight ppg_z_weight '
                 'ppg_opp_deck_weight ppg_opp_cycle_weight ppg_opp_elixir_weight'),
             critic_options=self._options('critic_main_weight critic_win_loss_weight critic_win_loss_floor'),
             ppo_limits=(self.ppo_joint_kl_limit, self.ppo_action_kl_limit, self.ppo_tile_kl_limit),
