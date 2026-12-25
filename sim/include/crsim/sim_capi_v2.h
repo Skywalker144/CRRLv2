@@ -508,6 +508,8 @@ CRSIM_V2_API uint64_t crsim_v2_vecenv_get_env_state_hash(
 //        bit4=per-seat Ghost Drop (layout 2 only), append drop[2*i+s] to first_side[N].
 //        bit5=Player View (public, no Oracle, no Drop, forces H0).
 #define CRSIM_V4_STRICT_HUMAN (1u << 5)
+// bit6 requests Board v1 in the same transport. Only valid with bit5.
+#define CRSIM_V4_BOARD (1u << 6)
 typedef struct CrSimV4Out {
     uint32_t struct_size, schema_major, schema_minor, layout;
     uint32_t n_env, n_chip, flags, oracle_mode;
