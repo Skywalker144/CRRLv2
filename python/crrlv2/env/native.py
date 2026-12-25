@@ -1,4 +1,4 @@
-"""Fixed native transport for D20 training and public Strict Human-S0 play."""
+"""Fixed native transport for D20 training and public Player View play."""
 from sim.crsim_vecenv_v2 import CrSimVecEnvV2 as _VecEnv
 
 from .schema import OPENING_TICKS
@@ -42,7 +42,7 @@ class CrSimVecEnvV2(_VecEnv):
             raise ValueError("include_privileged must be boolean")
         strict = not include_privileged
         if strict_human_obs is not None and strict_human_obs is not strict:
-            raise ValueError("Strict Human-S0 is mandatory for public packets")
+            raise ValueError("Player View is mandatory for public packets")
         return super()._begin_v4(stepped=stepped, layout=layout, n_chip=n_chip, first_side=first_side,
                                  out=out, include_privileged=include_privileged, strict_human_obs=strict,
                                  oracle_mode=0)

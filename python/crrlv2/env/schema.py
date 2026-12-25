@@ -43,7 +43,7 @@ class Observation:
                               ('strict_human_obs', True)):
             value = getattr(self, key)
             if type(value) is not type(expected) or value != expected:
-                raise ValueError(f'Strict Human-S0 requires {key}={expected}')
+                raise ValueError(f'Player View requires {key}={expected}')
 
     @property
     def versions(self):
