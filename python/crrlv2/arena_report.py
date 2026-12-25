@@ -33,6 +33,19 @@ def _key(value):
     return sha256(cp.canonical(value)).hexdigest()
 
 
+def _recorded_config(config):
+    """Read archived arm metadata without changing run identity or training inputs."""
+    fields = dict(config)
+    fields.setdefault('card_uniform_kl_weight', 0.)
+    for old, new in (('ppo_value_weight', 'actor_value_weight'), ('ppg_value_weight', 'ppg_actor_value_weight'),
+                     ('max_pending_pairs_per_slot', 'max_pending_pairs_per_queue')):
+        if old in fields:
+            if new in fields:
+                raise ValueError(f'Ambiguous archived settings: {old}, {new}')
+            fields[new] = fields.pop(old)
+    return TrainConfig(**fields)
+
+
 def _export(root, output, update):
     """Read a verified CR-Clean checkpoint without restoring an optimizer or RNG."""
     if not (root/'checkpoints').is_dir():
@@ -40,7 +53,7 @@ def _export(root, output, update):
     state, info = cp.load(root/'checkpoints',mapped=True)
     if update is not None and info['update'] != update:
         raise ValueError(f'No published actor at u{update} in {root}, checkpoint is u{info["update"]}')
-    cfg = TrainConfig(**info['config'])
+    cfg = _recorded_config(info['config'])
     if cfg.observation != registry.A1:
         raise ValueError('Checkpoint export requires A1')
     actor = registry.build(cfg.profile,observation=cfg.observation,enabled_aux=cfg.enabled_aux)
@@ -103,7 +116,7 @@ def _purity(config):
         return dict.fromkeys(('Prior','PrivStateAux','PrivCritic','ValueAux','PPG'))
     def yn(flag):
         return 'Yes' if flag else 'No'
-    cfg = TrainConfig(**config)
+    cfg = _recorded_config(config)
     return dict(Prior=yn(cfg.wait_bias_init or cfg.elixir_prior_kl_weight or cfg.full_elixir_leak_weight),
                 PrivStateAux=yn(cfg.enabled_aux - {'value'}), PrivCritic='Yes',
                 ValueAux=yn('value' in cfg.enabled_aux), PPG=yn(cfg.ppg_every))
