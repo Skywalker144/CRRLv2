@@ -40,12 +40,13 @@ class BoardFrames:
     hand: Tensor        # [N,4], indices into the eight cards, -1 for gaps
     preview: Tensor     # [N], index into the eight cards, -1 if unavailable
     even: Tensor        # [N,4], even footprint for each displayed hand
-    legal: Tensor       # [N,4,576], delayed, canonical placement masks
+    legal: Tensor       # [N,4,576], canonical placements after local exclusions
     skills: Tensor      # [N,2], available on the delayed frame
     direction: Tensor   # [N], 0 symmetric history, +1 original, -1 reflected
 
     areas: Marks | None = None    # [N,A] compact area identities, not per-pixel embeddings
     cover: Tensor | None = None   # [N,2405,A] spatial incidence matrix
+    action_flags: Tensor | None = None  # [N] effective choices in physical slot order
 
     def visible_cards(self):
         idx = torch.arange(8, device=self.hand.device)

@@ -14,7 +14,7 @@ from torch.nn import functional as F
 from ..env._tables import (ENT_AOE_OFFSET, ENT_PROJ_OFFSET, ENT_UNIT_OFFSET,
                            _CRTBData, load_schema_v2)
 from ..env.schema import Observation, TABLES
-from ..policy import legal_masks
+from ..policy import clicked_hand, decision_flags, legal_masks
 from .apex import ActorOutput
 from .board_actor import BoardActor
 from .board_input import BoardFrames, Marks
@@ -28,11 +28,13 @@ BOARD_VERSION = 0x424F4101
 @dataclass(frozen=True)
 class BoardConfig:
     name: str
+    click_feedback: bool = True
 
 
 @dataclass
 class BoardOutput(ActorOutput):
     symmetric: torch.Tensor | None = None
+    action_flags: torch.Tensor | None = None  # public policy metadata, no learned head
 
     def flatten_time(self):
         return BoardOutput(**{k: x.flatten(0, 1) for k, x in vars(self).items() if x is not None})
@@ -167,13 +169,14 @@ def _density(unit, unit_pos, moving, moving_pos, areas, cover, offsets):
 
 class BoardPlayer(BoardActor):
     """Registered actor with a stateless packet decoder and explicit player memory."""
-    def __init__(self, name, *, seed=0, mode=BF16, wait_bias_init=0., enabled_aux=()):
+    def __init__(self, name, *, seed=0, mode=BF16, wait_bias_init=0., enabled_aux=(),
+                 click_feedback=True):
         if isinstance(seed, np.random.SeedSequence):
             seed = seed.generate_state(1, dtype=np.uint64)[0]
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(int(seed))
             super().__init__(name.removeprefix('board_'), enabled_aux)
-        self.cfg, self.mode = BoardConfig(name), mode
+        self.cfg, self.mode = BoardConfig(name, click_feedback), mode
         self.enabled_aux = frozenset(enabled_aux)
         self.observation = Observation()
         with torch.no_grad():
@@ -193,7 +196,7 @@ class BoardPlayer(BoardActor):
     def deploy_count(self):
         return sum(p.numel() for k,p in self.named_parameters() if not k.startswith('aux.'))
 
-    def _semantics(self, u, echo, flip):
+    def _semantics(self, u, echo, flip, last_click):
         dyn = u[:, 384:1152].contiguous().view(torch.bfloat16).view(-1, 24, 64).float()
         meta = dyn[:, 23]
         deck = (meta[:, 2:10]*256).round().long()
@@ -224,6 +227,10 @@ class BoardPlayer(BoardActor):
         attrs[:, :8, 32:58] = details
         attrs[:, :8, 58] = meta[:, 10:18]
         attrs[:, :8, 59] = current != deck
+        if last_click is not None:
+            # Bind by displayed slot AND identity, then follow slot -> base card.
+            # Mirror and its source may display the same ID on different rows.
+            attrs[:, :8, 60] = (match[:, :, :4] & last_click[:, None]).any(-1)
         # Only clock, elixir, crowns, towers and tower troop identities.
         attrs[:, 8, :7] = dyn[:, 0, :7]
         attrs[:, 8, 7:11] = dyn[:, 0, 12:16]
@@ -277,12 +284,17 @@ class BoardPlayer(BoardActor):
         maps = self.grid_xy.new_zeros((len(u), 65, 37, 5))
         maps[:, 1::2, 1::2, :3] = choose(flip, planes.flip(2), planes)
         maps[..., 3:] = self.grid_xy
-        options, mask = legal_masks(u)
+        last_click = flags = None
+        if self.cfg.click_feedback:
+            last_click = clicked_hand(u, echo)
+            flags = decision_flags(u, last_click)
+        options, mask = legal_masks(u, flags)
         even = even_hands(u)
         legal = choose(flip, mirror_tiles(mask, even), mask)
         return BoardFrames(units=unit, effects=moving, traces=traces, maps=maps, occupancy=occupancy,
                            even=even, legal=legal, skills=options[:, 4:], direction=direction,
-                           areas=areas, cover=cover, **self._semantics(u, echo, flip))
+                           areas=areas, cover=cover, action_flags=flags,
+                           **self._semantics(u, echo, flip, last_click))
 
     def forward(self, obs, state, prev_actions, reset_mask, enabled_aux=()):
         if obs.ndim != 3 or obs.shape[-1] != 3712 or obs.dtype not in (torch.int32, torch.uint32):
@@ -307,4 +319,6 @@ class BoardPlayer(BoardActor):
         tile = out.tile_logits.flatten(0, 1)
         out.tile_logits = choose(frames.direction < 0, mirror_tiles(tile, frames.even), tile).view_as(out.tile_logits)
         nxt.update(orientation=direction[:, -1].clone(), echo=echo[:, -1].clone())
-        return BoardOutput(**vars(out), symmetric=direction == 0), nxt
+        flags = frames.action_flags
+        return BoardOutput(**vars(out), symmetric=direction == 0,
+                           action_flags=None if flags is None else flags.view_as(reset_mask)), nxt

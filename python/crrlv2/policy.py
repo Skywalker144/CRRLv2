@@ -21,9 +21,26 @@ class Policy:
     self_cycle_logits: torch.Tensor | None
 
 
-def legal_masks(u):
+def clicked_hand(u, echo):
+    """Match the last submitted intent to a still-visible hand slot, never a receipt."""
+    slot, _, identity, _, _, _, submitted = echo.unbind(-1)
+    hand = u[..., 1:5]
+    same = (hand & 65535) == identity[..., None]
+    slots = torch.arange(1, 5, device=u.device, dtype=slot.dtype)
+    return ((slot[..., None] == slots) & same & ((hand & 65536) != 0)
+            & (submitted.bool() & (identity != 0))[..., None])
+
+
+def decision_flags(u, clicked):
+    """Subtract only the previous click. Preserve skills, geometry and spell bits."""
+    bits = 1 << torch.arange(4, device=u.device, dtype=torch.int32)
+    return u[..., 176] & ~(clicked * bits).sum(-1, dtype=torch.int32)
+
+
+def legal_masks(u, action_flags=None):
     shifts = torch.arange(32, dtype=torch.int32, device=u.device)
-    flags = ((u[..., 176, None] >> shifts[:16]) & 1).bool()
+    word = u[..., 176] if action_flags is None else action_flags
+    flags = ((word[..., None] >> shifts[:16]) & 1).bool()
     cells = ((u[..., 104:176, None] >> shifts) & 1).bool().unflatten(-2, (4, 18)).flatten(-2)
     i = torch.arange(576, device=u.device)
     playable = flags[..., :4] & ((u[..., 1:5] & 65536) != 0)
@@ -53,7 +70,7 @@ def centered_soft_cap(logits, legal, cap, *, zloss_thresh=6., penalty=True, even
 
 
 def distribution(raw, packed, *, penalty=True):
-    opt, tiles = legal_masks(packed)
+    opt, tiles = legal_masks(packed, getattr(raw, 'action_flags', None))
     valid = torch.cat((torch.ones_like(opt[..., :1]), opt), -1)
     act, za = centered_soft_cap(raw.action_logits, valid, ACTION_CAP,
                                 zloss_thresh=6., penalty=penalty)
