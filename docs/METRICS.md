@@ -35,6 +35,8 @@
 
 - **Waiting** 中 By choice 是有非等待选项时选择等待的比例。Forced 是所有有效决策中只能等的比例。At 9.65+ 只看圣水至少 9.65 且能行动的机会。**Action intent** 分五个费用区间统计想行动的概率。
 - **Execution** 的分母是非等待意图，Rejected 统计过期被拒，Same slot 统计与上拍相同的非等待槽位。Repeats / rejects 的分母改为被拒意图。`actions.stale_intents` 只数学习席，`collector.stale_rejected` 包括历史对手。
+- 新棋盘模型的可选动作、熵和出牌机会均按[屏蔽上一拍点击之后](BOARD.md#刚点过的牌能再点吗)统计。`actions.click_feedback.masked` 记录从候选中移除一张牌的次数，`forced_wait` 记录其中只剩等待的次数。两者都不代表模型真的尝试连点。
+- `actions.click_feedback.checked` 只计同局、同一采集批内有前后两拍可核对的屏蔽。以它为分母，`previous_rejected` 统计上次被拒，`retry_available` 统计本拍提交时该槽同牌实际仍可选。后者利用下一拍送到的延迟画面事后复查，不参与决策。
 - **Pace** 用成功提交的卡牌数和引擎实测溢费量，除以有效学习席分钟数。每分钟有 240 次决策。技能不计入卡牌。溢费单位是费/分钟。**Card intents** 按卡费统计意图的构成，含被拒意图。
 - **Normalized entropy** 归一化到 0–1。Wait 看有选择时的等与动。Card 只看至少两张合法手牌之间的选择。Chosen tile 看实际选中的手牌，All tiles 看所有合法手牌，均限有多个合法格的牌。图里是未乘系数的分布统计。
 - **Location and spell preferences** 看非法术意图最集中的 4 格占比，以及法术和非法术都可用时选法术的比例。**Unit tile intents** 是当轮部队与建筑的落点意图在 18×32 棋盘的分布，颜色取 log(1+次数)。
