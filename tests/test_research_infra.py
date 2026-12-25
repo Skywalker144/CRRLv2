@@ -67,19 +67,23 @@ def test_defaults_and_budget(folder):
     cfg = TrainConfig()
     assert effective_config(cfg) == asdict(cfg)
     assert effective_config(replace(cfg, wait_bias_init=2.75)) != effective_config(cfg)
-    for frames, tile in [(0,.008), (15_000_000,.008), (30_625_000,.002), (90_000_000,.0005)]:
+    for frames in (0,15_000_000,30_625_000,90_000_000):
         s = training_schedule(0, frames, cfg.total_frames)
-        assert s['beta_prior'] == 0. and s['beta_tile'] == pytest.approx(tile)
+        assert s['beta_prior'] == 0. and s['beta_tile'] == .002
         if not frames:
-            assert s['lr'] == 1.5e-4/40
+            assert s['lr'] == pytest.approx(1.5e-4/50)
     path = folder/'run.cfg'
     path.write_text("""[learner]
 warmup_updates=4
 lr_schedule_frames=100
+lr_floor=0.000015
 prior_decay_start_frames=10
 prior_decay_end_frames=20
 tile_decay_start_frames=30
 tile_decay_end_frames=40
+tile_entropy_weight=.008
+tile_entropy_mid_ratio=.25
+tile_entropy_end_ratio=.0625
 full_elixir_leak_weight=.03
 wait_entropy_weight=.02
 card_entropy_weight=.01
@@ -123,7 +127,7 @@ def test_prior_and_entropy(monkeypatch):
     out = distribution(ActorOutput(z, z.new_zeros(2,4,576)), u)
     b['old_logp'] = ppo.selected(ppo.logps(out, *ppo.legal_masks(u)), b['actions']).detach()
     args = (out, b, ppo.actor_counts(b), .04, .008)
-    loss, t = ppo.ppo_loss(*args, full_elixir_leak_weight=.06, card_entropy_weight=0.)
+    loss, t = ppo.ppo_loss(*args, full_elixir_leak_weight=.06, card_uniform_kl_weight=0.)
     assert t['prior'] > 0 and t['leak'] > 0
     expected = t['pg']+.04*t['prior']+.06*t['leak']-.008*t['tile_entropy']+.001*t['z']
     assert torch.equal(loss, expected)
@@ -134,10 +138,10 @@ def test_prior_and_entropy(monkeypatch):
     for name in ('mana_prior_7way','full_mana_leak_kl'):
         monkeypatch.setattr(ppo, name, lambda *_:pytest.fail('prior still active'))
     args = (*args[:3], 0., .008)
-    clean, t = ppo.ppo_loss(*args, card_entropy_weight=0.)
+    clean, t = ppo.ppo_loss(*args, card_uniform_kl_weight=0.)
     assert t['prior'] == t['leak'] == 0.
     for key in ('card_entropy_weight','wait_entropy_weight'):
-        neutral, _ = ppo.ppo_loss(*args, full_elixir_leak_weight=0., **{'card_entropy_weight':0.,key:.01})
+        neutral, _ = ppo.ppo_loss(*args, full_elixir_leak_weight=0., card_uniform_kl_weight=0., **{key:.01})
         assert neutral < clean
         grad, = torch.autograd.grad(neutral, z, retain_graph=True)
         assert grad[0].abs().sum() > 0 and not grad[1].any() and torch.isfinite(grad).all()
