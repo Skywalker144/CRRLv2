@@ -19,6 +19,7 @@ from ..models.registry import gather_rows, reset_rows
 from .rng import action_keys, first_sides, sample
 from .rollout import RolloutBatch, RolloutBuffer, RolloutConfig
 from .auxiliary import BELIEFS, BeliefDelay
+from . import live
 
 
 @dataclass(frozen=True)
@@ -32,7 +33,7 @@ class Opening:
 
 
 class _Bank:
-    def __init__(self, collector, index, env):
+    def __init__(self, collector, index, env, saved=None):
         self.owner, self.index, self.env = collector, index, env
         self.clock = collector.clocks[index]
         if collector.league is None:
@@ -41,7 +42,8 @@ class _Bank:
             env.reset()
             self.staged = [self._install(i) for i in range(env.num_envs)]
         else:
-            collector.league.start(index, env)
+            if saved is None:
+                collector.league.start(index, env)
             self.active = collector.league.active[index]
             self.staged = collector.league.next[index]
         self.reaction = OpeningReaction()
@@ -49,13 +51,18 @@ class _Bank:
         self.belief = BeliefDelay(collector.l, tasks) if tasks else None
         self.eligible = self.public = self.prepared = None
         self.public_ready = False
-        self.current = env.pack_v4(**self.options())
         self.pending = self.spare = None
+        self.commands = deque()
         self.decision = np.zeros((4, collector.e), np.int32)
         self._columns()
         self.learner_state = registry.initial_state(collector.actor, 4*collector.l, collector.device)
         self.frozen_state = registry.initial_state(collector.actor, 4*(collector.e-collector.sp), collector.device)
         self.reset_before = torch.ones(4*collector.l, device=collector.device, dtype=torch.bool)
+        if saved is None:
+            self.current = env.pack_v4(**self.options())
+        else:
+            self.current = live.rebuild(self, saved)
+            self._reset_states(self.decision.ravel() == 0)
 
     def _reset_states(self, done):
         c = self.owner
@@ -172,7 +179,9 @@ def _cache_expanded(model):
 
 class Collector:
     def __init__(self, actor, critic, cfg=RolloutConfig(), *, opponents=None, selector=None,
-                 league=None, clocks=(0, 0)):
+                 league=None, clocks=(0, 0), banks=None):
+        if banks is not None and (league is None or len(banks) != 2):
+            raise ValueError('Expected both live training banks')
         self.league, self.clocks = league, clocks
         self.actor, self.critic, self.cfg = actor, critic, cfg
         self.device = next(actor.parameters()).device
@@ -209,7 +218,7 @@ class Collector:
                     4*self.e, tables_handle=tables, seed=cfg.seed+i, num_threads=cfg.workers,
                     decision_ticks=5, command_delay_ticks=cfg.command_delay_ticks, auto_reset=False,
                     include_privileged=True))
-                self.banks.append(_Bank(self, i, env))
+                self.banks.append(_Bank(self, i, env, None if banks is None else banks[i]))
             # Registered last, so the executor drains before the banks close.
             self.packer = self._stack.enter_context(ThreadPoolExecutor(1)) if cfg.prepack else None
             self.frozen_graph = None
@@ -307,6 +316,8 @@ class Collector:
         bank.eligible = legal_intents(words, wire[::2].T.ravel(), wire[1::2].T.ravel(),
                                       rows=self.physical).reshape(-1, 2)
         bank.env.step_async_v4(*wire, **bank.options(), out=bank.spare)
+        if self.league is not None:
+            bank.commands.append(wire)
         bank.pending = t
         if self.packer is not None:
             bank.prepared = self.packer.submit(bank._prepare)
@@ -349,6 +360,9 @@ class Collector:
             self._act(policy, bank, buf, t)
         for bank in self.banks:
             bank.drain(buf)
+            keep = int(bank.decision.max())
+            while len(bank.commands) > keep:
+                bank.commands.popleft()
             buf.tail_packed[:, bank.index].copy_(self._upload(bank.current.packed).reshape(4, 2*self.e, -1))
         batch = buf.finish()
         torch.cuda.synchronize(self.device)
@@ -389,11 +403,17 @@ class Collector:
         self._poisoned = False
         return batch
 
-    def state_dict(self):
+    def clock_state(self):
         from .rng import RNG_VERSION
         if self._poisoned or any(b.pending is not None for b in self.banks):
             raise RuntimeError("Collector is not drained")
         return dict(seed=self.cfg.seed, clocks=[b.clock for b in self.banks], rng_version=RNG_VERSION)
+
+    def state_dict(self):
+        state = self.clock_state()
+        if self.league is not None:
+            state['banks'] = [live.snapshot(b) for b in self.banks]
+        return state
 
     def close(self):
         self._poisoned = True
