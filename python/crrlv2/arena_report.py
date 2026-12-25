@@ -63,11 +63,12 @@ def _export(root, output, update):
     if hashes.get('policy_layout') != registry.layout_digest(actor):
         raise ValueError('Checkpoint policy layout mismatch')
     tree = state['learner']['actor']['p']
-    if (state['learner']['update'] != info['update'] or set(tree) != set(actor.p)
-            or any(v.dtype != np.float32 or tuple(actor.p[k].shape)!=v.shape or not np.isfinite(v).all()
+    params = registry.parameter_map(actor)
+    if (state['learner']['update'] != info['update'] or set(tree) != set(params)
+            or any(v.dtype != np.float32 or tuple(params[k].shape)!=v.shape or not np.isfinite(v).all()
                    for k,v in tree.items())):
         raise ValueError('Invalid checkpoint actor')
-    actor.p.load_state_dict({k:torch.from_numpy(v) for k,v in tree.items()})
+    registry.load_parameters(actor, tree)
     return publish(output/'exported'/info['key'],actor,info['update'])
 
 
