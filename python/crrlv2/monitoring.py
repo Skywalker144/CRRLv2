@@ -45,6 +45,11 @@ def analyze(a):
     # refer to submission time, including when it crosses a stage boundary.
     value_stages = _bins(seconds+.25,valid,[60,120],['early','middle','late'])
     result = dict(valid_decisions=int(valid.sum()), belief_decisions=int(belief.sum()))
+    if 'self_cycle_pred' in a:
+        target = a['self_cycle']
+        known = valid & (target >= 0)
+        result.update(self_cycle_decisions=int(known.sum()),
+                      self_cycle_accuracy=_mean(a['self_cycle_pred'][known] == target[known]))
     if 'deck' in a or 'cycle' in a:
         deck = a['opp_deck'].astype(bool)
     if 'deck' in a:
@@ -181,6 +186,8 @@ def fixed_probe(cfg, actor, critic):
                 data['deck'] = raw.opp_deck_logits.float().sigmoid()
             if raw.opp_cycle_logits is not None:
                 data['cycle'] = raw.opp_cycle_logits.float().softmax(-1)
+            if raw.self_cycle_logits is not None:
+                data['self_cycle_pred'] = raw.self_cycle_logits.argmax(-1)
             if raw.opp_elixir_logits is not None:
                 p = raw.opp_elixir_logits.float().softmax(-1)
                 data['elixir'] = (p*torch.linspace(0,10,21,device=device)).sum(-1)

@@ -105,6 +105,8 @@ def test_fixed_probe_cuda_is_read_only_and_reproducible():
     second = monitoring.fixed_probe(cfg,actor,critic)
     for result in (first,second):
         assert result.pop('seconds')>0
+        assert 0 < result['self_cycle_decisions'] < result['valid_decisions']
+        assert 0 <= result['self_cycle_accuracy'] <= 1
         assert result['valid_decisions']==result['belief_decisions']>1000
         assert result['return_events']>0 and result['full_hands']>0
         assert sum(b['samples'] for b in result['calibration'])==result['valid_decisions']
