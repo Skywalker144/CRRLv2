@@ -43,6 +43,7 @@ def _entries(policies):
                              layout_sha256=doc['layout_sha256'])
     if len(entries) < 2:
         raise ValueError('At least two policies required')
+    autoelo.packet_protocol(e['architecture'] for e in entries.values())
     return entries
 
 
