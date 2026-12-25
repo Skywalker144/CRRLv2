@@ -191,7 +191,7 @@ def policies(tmp_path_factory):
     for i,name in enumerate(('rs_3m_gru','rs_10m_gru','rs_3m_gru','rs_3m_gru')):
         cfg = replace(load_profile(SMOKE),profile=name,wait_bias_init=1. if i else 0.)
         if i==1:
-            cfg = replace(cfg, opp_deck_weight=0.,opp_cycle_weight=0.,opp_elixir_weight=0.,actor_value_weight=0.)
+            cfg = replace(cfg, self_cycle_weight=0.,opp_deck_weight=0.,opp_cycle_weight=0.,opp_elixir_weight=0.,actor_value_weight=0.)
         model = registry.build(name,seed=23+i,wait_bias_init=cfg.wait_bias_init,enabled_aux=cfg.enabled_aux)
         cfg = effective_config(cfg)
         folder = root/('arm'+str(i))

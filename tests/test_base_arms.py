@@ -1,4 +1,4 @@
-"""Base recipes, paired long BPTT, Strict-S0 browser and absolute anchor checks."""
+"""Base recipes, paired long BPTT, Player View browser and absolute anchor checks."""
 from dataclasses import replace
 import json
 import shutil
@@ -102,7 +102,7 @@ def test_shards_cover_full_update_and_macro_denominators(length):
     packed[...,104] = packed[...,122] = 3
     packed[...,176] = (ids%2)*3
     data = dict(valid=valid,packed=packed,actions=torch.ones(*shape,2,dtype=torch.int32),
-                belief_valid=ids%5!=0,opp_cycle=torch.stack((ids%5,ids%6-1),-1),
+                belief_valid=ids%5!=0,opp_cycle=torch.stack((ids%5,ids%6-1),-1),self_cycle=ids%7-1,
                 sequences=tape,ids=ids)
     seen = []
     for q in groups:
@@ -113,7 +113,7 @@ def test_shards_cover_full_update_and_macro_denominators(length):
                 rows = set(chip)
                 assert {j^1 for j in rows} == rows
                 assert {j+128 for j in rows if j<64} == {j for j in rows if j>=128}
-        count = torch.zeros(ppo.MULTI_CARD+1)
+        count = torch.zeros(ppo.SELF_CYCLE+1)
         for b in sequences.microbatches(data,q,128):
             chunk = b['ids'].reshape(-1,length)
             assert b['ids'].numel()==128 and torch.all(chunk.diff(dim=1)==384)
@@ -123,6 +123,7 @@ def test_shards_cover_full_update_and_macro_denominators(length):
             count += ppo.actor_counts(b)
             seen.append(b['ids'])
         assert count[ppo.MULTI_CARD] == count[ppo.FREE] > 0
+        assert 0 < count[ppo.SELF_CYCLE] < count[ppo.VALID]
         assert torch.equal(count,_macro(data,q,'ppg'))
         assert torch.equal(count,_macro(data,q,'ppo'))
     assert torch.equal(torch.cat(seen).sort().values,ids.flatten())
@@ -203,6 +204,7 @@ def test_cuda_gru_bptt64_training():
     from crrlv2.training.returns import prepare_targets
     cfg = replace(load_profile(CLASSIC),envs_per_chip=16,bptt_steps=64,ppg_every=1,critic_minibatches=4,
                   critic_inference_batch_size=32,frozen_graph_rows=32,opp_deck_weight=0.,opp_elixir_weight=0.,
+                  self_cycle_weight=0.,ppg_self_cycle_weight=0.,
                   opp_cycle_weight=0.,ppg_opp_deck_weight=0.,ppg_opp_cycle_weight=0.,ppg_opp_elixir_weight=0.)
     actor,critic = registry.build(cfg.profile,enabled_aux=cfg.enabled_aux).cuda(),DualLaneCritic().cuda()
     learner = Learner(actor,critic,**cfg.learner())
