@@ -189,7 +189,7 @@ def test_random_phase_covers_overtime_and_is_independent_of_rollout_cuts():
                 fault=zeros, accepted=np.ones((*shape, 2), bool), done=done, winner=done,
                 v=zeros, tail_v=zeros[:, :2])
 
-    def collect(chunk, seed):
+    def collect(chunk, seed, resume=False):
         replay = TerminalReplay(capacity=80, seed=seed)
         for i in range(0, n, chunk):
             part = {k: x[:, 2*i:2*(i+chunk)] if k != 'tail_v' else x for k, x in game.items()}
@@ -199,10 +199,14 @@ def test_random_phase_covers_overtime_and_is_independent_of_rollout_cuts():
             if i+chunk < n:
                 assert count == len(replay) == 0
                 assert not replay.state_dict()['data']
+                if resume and i == 2*chunk:
+                    restored = TerminalReplay(capacity=80)
+                    restored.load_state_dict(replay.state_dict())
+                    replay = restored
         assert count == len(replay) == 52 and not replay._pending
         return replay.state_dict()['data']
 
-    data = collect(64, 642)
+    data = collect(64, 642, resume=True)
     other = collect(n, 642)
     for key in data:
         np.testing.assert_array_equal(data[key], other[key])
