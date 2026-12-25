@@ -474,6 +474,8 @@ def save(root: Path | str, state: dict, *, update: int, hashes: dict, config: di
 
 def _save(root: Path, state: dict, update: int, hashes: dict, config: dict, summary: dict,
          metrics=None) -> dict:
+    if update and "collector" in state and not state["collector"].get("banks"):
+        raise ValueError("Training checkpoint missing live games")
     root.mkdir(parents=True, exist_ok=True)
     previous = None
     keep = set()
@@ -509,7 +511,9 @@ def _save(root: Path, state: dict, update: int, hashes: dict, config: dict, summ
         if not _matches(blob, size, data, fast=True):
             raise IOError("snapshot write verification failed")
         record = dict(format=FORMAT, update=update, hashes=hashes, config=config, summary=summary,
-                      data=data, size=size, tree=tree, pool=refs, restart="new-games")
+                      data=data, size=size, tree=tree, pool=refs)
+        if "collector" in state:
+            record["restart"] = "live-games" if update else "initial"
         raw = canonical(record)
         key = hashlib.sha256(raw).hexdigest()
         atomic(_file(root, key, ".json"), raw)
