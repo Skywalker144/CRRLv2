@@ -36,6 +36,7 @@ def test_baseline_and_size_override():
     assert (cfg.actor_value_weight, cfg.opp_deck_weight, cfg.opp_cycle_weight, cfg.opp_elixir_weight
             ) == (.02, .02, .03, .02)
     assert cfg.ppg_actor_value_weight == 1. and cfg.ppg_opp_elixir_weight == .03
+    assert cfg.self_cycle_weight == cfg.ppg_self_cycle_weight == .01
     assert (cfg.opp_deck_pos_weight, cfg.opp_elixir_sigma) == (1., .35)
     assert (cfg.wait_entropy_weight, cfg.card_entropy_weight, cfg.card_uniform_kl_weight,
             cfg.ppo_z_weight) == (0., 0., .002, .001)
@@ -99,11 +100,13 @@ def test_independent_weights_and_report(tmp_path):
     path.write_text(f'@include "{BASE}/run.cfg"\n[learner]\nopp_deck_weight=0\nactor_value_weight=0\n')
     changed = load_profile(path)
     assert changed == replace(cfg, opp_deck_weight=0., actor_value_weight=0.)
-    assert changed.targets()['enabled_aux'] == {'opp_cycle', 'opp_elixir'}
+    assert changed.targets()['enabled_aux'] == {'opp_cycle', 'opp_elixir', 'self_cycle'}
     assert changed.learner()['ppo_options']['actor_value_weight'] == 0.
     assert changed.learner()['ppg_options']['ppg_actor_value_weight'] == 1.
     assert _purity(asdict(changed))['PrivStateAux'] == 'Yes'
-    off = replace(changed, opp_elixir_weight=0., opp_cycle_weight=0.)
+    own = replace(changed, opp_elixir_weight=0., opp_cycle_weight=0.)
+    assert own.enabled_aux == {'self_cycle'} and _purity(asdict(own))['PrivStateAux'] == 'Yes'
+    off = replace(own, self_cycle_weight=0.)
     assert not off.rollout().enabled_aux and not off.targets()['enabled_aux']
     info = _purity(asdict(off))
     assert all(info[k] == 'No' for k in ('Prior', 'PrivStateAux', 'ValueAux', 'PPG'))
@@ -111,10 +114,10 @@ def test_independent_weights_and_report(tmp_path):
     assert _purity(asdict(replace(off, full_elixir_leak_weight=.06)))['Prior'] == 'Yes'
 
 
-@pytest.mark.parametrize('head', ['value', 'opp_deck', 'opp_cycle', 'opp_elixir'])
+@pytest.mark.parametrize('head', ['value', 'opp_deck', 'opp_cycle', 'opp_elixir', 'self_cycle'])
 def test_inactive_heads_absent_and_ppg_independent(head):
     cfg = load_profile(BASE)
-    assert cfg.enabled_aux == {'value', 'opp_deck', 'opp_cycle', 'opp_elixir'}
+    assert cfg.enabled_aux == {'value', 'opp_deck', 'opp_cycle', 'opp_elixir', 'self_cycle'}
     key = 'actor_value_weight' if head == 'value' else f'{head}_weight'
     off = replace(cfg, **{key: 0.})
     assert off.enabled_aux == cfg.enabled_aux - {head}
@@ -132,8 +135,8 @@ def test_actor_value_weight_routing():
                   actor_value_weight=.07, ppg_actor_value_weight=.8, ppg_opp_elixir_weight=0.)
     actor = registry.build(cfg.profile, enabled_aux=cfg.enabled_aux)
     learner = Learner(actor, DualLaneCritic(), **cfg.learner())
-    assert learner.weights['ppo'] == dict(value=.07, opp_deck=.02, opp_cycle=.03, opp_elixir=.02)
-    assert learner.weights['ppg'] == dict(value=.8, opp_deck=.03, opp_cycle=.03)
+    assert learner.weights['ppo'] == dict(value=.07, opp_deck=.02, opp_cycle=.03, opp_elixir=.02, self_cycle=.01)
+    assert learner.weights['ppg'] == dict(value=.8, opp_deck=.03, opp_cycle=.03, self_cycle=.01)
     assert 'actor_value_weight' not in learner.loss_options
     assert 'ppg_actor_value_weight' not in learner.ppg_options
 
@@ -143,6 +146,7 @@ def test_archived_value_keys_are_only_read_by_reports():
     saved = dict(ppo_value_weight=0., ppg_value_weight=1., ppg_every=0,
                  max_pending_pairs_per_slot=8, card_entropy_weight=.006)
     archive = _recorded_config(saved)
+    assert not archive.self_cycle_weight and not archive.ppg_self_cycle_weight
     assert archive.card_uniform_kl_weight == 0. and archive.card_entropy_weight == .006
     assert _purity(saved)['ValueAux'] == 'No'
     assert _purity(dict(saved, ppg_every=2))['ValueAux'] == 'Yes'
@@ -199,6 +203,7 @@ def test_single_cosine_and_independent_tile():
 
 @pytest.mark.parametrize('kwargs', [
     dict(opp_cycle_weight=-.1), dict(opp_elixir_weight=float('nan')), dict(ppg_actor_value_weight=float('inf')),
+    dict(self_cycle_weight=-.1), dict(ppg_self_cycle_weight=float('nan')),
     dict(actor_value_weight=-.1),
     dict(card_uniform_kl_weight=-.1), dict(max_pending_pairs_per_queue=0),
     dict(elixir_prior_kl_floor=.05), dict(elixir_play_prob_10=1.01), dict(wait_bias_init=float('inf')),
