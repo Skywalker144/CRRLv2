@@ -1,4 +1,4 @@
-"""Synchronous single-GPU trainer. Checkpoints resume into fresh paired games."""
+"""Synchronous single-GPU training with rollout-boundary live game recovery."""
 from contextlib import contextmanager
 import json
 import math
@@ -56,7 +56,8 @@ def _save(root, learner, league, replay, collector, config, hashes, metrics=None
            dict(seed=config['seed'], clocks=[0, 0], rng_version=RNG_VERSION))
     state = dict(learner=learner.state_dict(), league=league.state_dict(), replay=replay.state_dict(),
                  collector=col, random=_rng_host())
-    summary = dict(frames=learner.frames, clocks=col, replay_size=len(replay), rng=learner.rng,
+    summary = dict(frames=learner.frames, clocks={k: v for k, v in col.items() if k != 'banks'},
+                   replay_size=len(replay), rng=learner.rng,
                    optimizer_steps={k: opt.t for k, opt in learner.optimizers.items()})
     if origin is not None:
         summary['origin'] = origin
@@ -66,18 +67,18 @@ def _save(root, learner, league, replay, collector, config, hashes, metrics=None
 
 def _restore(root, learner, league, replay, config, hashes):
     state, index = cp.load(root, hashes=hashes, config=config, mapped=True)
+    col = state['collector']
+    if index['update'] and (index.get('restart') != 'live-games' or not col.get('banks')):
+        raise ValueError('Checkpoint lacks live games. Cannot resume without resetting the matches.')
     learner.load_state_dict(state['learner'])
     league.load_state_dict(state['league'])
     replay.load_state_dict(state['replay'])
-    col = state['collector']
     if (col['rng_version'] != RNG_VERSION or col['seed'] != config['seed'] or
             league.update != learner.update_index or index['update'] != learner.update_index or
             league.frames != learner.frames or col['clocks'] != [league.update*config['rollout_steps_per_env']]*2):
         raise ValueError('Inconsistent checkpoint clocks')
     _restore_rng(state['random'])
-    print(json.dumps(dict(event='resumed', restart='new-games', update=league.update,
-                          key=index['key'], rejected=index['rejected'], **index['summary'])), flush=True)
-    return col['clocks'], index
+    return col, index
 
 
 @contextmanager
@@ -196,6 +197,8 @@ def train(cfg, run_dir, *, updates=None, max_hours=None, resume=False, weights=N
         updates = cfg.updates or None
     if max_hours is None:
         max_hours = cfg.max_hours or None
+    elif resume and max_hours == 0:
+        max_hours = None
     if max_hours is not None and (max_hours <= 0 or not math.isfinite(max_hours)):
         raise ValueError('Expected a positive finite hour budget')
     if shared_init and weights:
@@ -247,9 +250,7 @@ def _train(cfg, folder, updates, resume, weights, max_hours, stopping,
     torch.manual_seed(cfg.seed)
     torch.use_deterministic_algorithms(True)
     torch.utils.deterministic.fill_uninitialized_memory = False
-    if resume:
-        record_resume(folder)
-    else:
+    if not resume:
         capture_source(folder, config_dict=dict(config, updates=updates or 0, max_hours=max_hours or 0.))
     a_seed, c_seed = np.random.SeedSequence(cfg.seed).spawn(2)
     actor = build(cfg.profile, seed=a_seed, wait_bias_init=cfg.wait_bias_init,
@@ -281,12 +282,13 @@ def _train(cfg, folder, updates, resume, weights, max_hours, stopping,
                     pfsp_score_decay=cfg.pfsp_score_decay, pfsp_matchup_decay=cfg.pfsp_matchup_decay,
                     pfsp_reuse_pairs=cfg.pfsp_reuse_pairs, history_limit=cfg.history_limit,
                     milestone_limit=cfg.milestone_limit, milestone_every_updates=cfg.milestone_every_updates,
-                    max_pending_pairs_per_slot=cfg.max_pending_pairs_per_slot,
+                    max_pending_pairs_per_queue=cfg.max_pending_pairs_per_queue,
                     max_pair_age_updates=cfg.max_pair_age_updates)
-    clocks = (0, 0)
+    col = dict(clocks=[0, 0])
     health = Health(folder)
     if resume:
-        clocks, index = _restore(root, learner, league, replay, config, hashes)
+        col, index = _restore(root, learner, league, replay, config, hashes)
+        record_resume(folder)
         health.rows = reconcile(folder, learner.update_index, cp.read_metrics(root, index),
                                 run_id=doc['run_id'])
     else:
@@ -325,10 +327,15 @@ def _train(cfg, folder, updates, resume, weights, max_hours, stopping,
         if cfg.auto_plot:
             _optional(folder, u, 'plot', _plot, folder)
     limit = learner.update_index+updates if updates else None
-    print(json.dumps(dict(event='ready', run_id=doc['run_id'], config=config,
-                          gpu=torch.cuda.get_device_name(), clocks=clocks)), flush=True)
     deadline = perf_counter()+3600*max_hours if max_hours else math.inf
-    with Collector(actor, critic, cfg.rollout(), league=league, clocks=clocks) as collector:
+    with Collector(actor, critic, cfg.rollout(), league=league, clocks=col['clocks'],
+                   banks=col.get('banks')) as collector:
+        del col
+        if resume:
+            print(json.dumps(dict(event='resumed', restart=index['restart'], update=league.update,
+                                  key=index['key'], rejected=index['rejected'], **index['summary'])), flush=True)
+        print(json.dumps(dict(event='ready', run_id=doc['run_id'], config=config,
+                              gpu=torch.cuda.get_device_name(), clocks=collector.clocks)), flush=True)
         while learner.frames < cfg.total_frames and (limit is None or learner.update_index < limit):
             start = perf_counter()
             batch = collector.collect()
@@ -353,7 +360,7 @@ def _train(cfg, folder, updates, resume, weights, max_hours, stopping,
                        peak_allocated_gib=alloc/2**30, peak_reserved_gib=reserve/2**30,
                        chip_memory=[dict(chip=0, peak_used=alloc, peak_reserved=reserve,
                                          conservative_gib=reserve/2**30)],
-                       league=league.metrics(), clocks=collector.state_dict()['clocks'],
+                       league=league.metrics(), clocks=collector.clock_state()['clocks'],
                        optimizer_steps={k: opt.t for k, opt in learner.optimizers.items()},
                        checkpoint=None)
             row['actions']['wasted_elixir_per_minute'] = (
