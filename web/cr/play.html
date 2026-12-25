@@ -582,7 +582,7 @@ function applyState(data) {
     seenNoticeId = data.action_notice.id;
     feedback(data.action_notice.message, 'warn', 2400);
   }
-  $('connection').textContent = `${data.device.toUpperCase()} · D${data.command_delay_ticks} + ${data.reaction_delay_ticks*50} ms · Strict S0`;
+  $('connection').textContent = `${data.device.toUpperCase()} · D${data.command_delay_ticks} + ${data.reaction_delay_ticks*50} ms · Player View`;
   $('connection').title = '引擎 ' + data.rules;
   $('connection').removeAttribute('data-offline');
   offline = false;

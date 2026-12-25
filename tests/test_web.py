@@ -21,7 +21,7 @@ from crrlv2.publication import policy, publish
 @pytest.fixture
 def server(tmp_path):
     path = publish(tmp_path/'policies', registry.build('rs_3m_gru'), 0)
-    enabled = {'value','opp_deck','opp_cycle','opp_elixir'}
+    enabled = {'value','opp_deck','opp_cycle','opp_elixir','self_cycle'}
     diagnostic = publish(tmp_path/'policies',registry.build('rs_3m_gru',enabled_aux=enabled),1)
     assert os.environ.get('CONDA_DEFAULT_ENV') == 'pytorch'
     child = subprocess.Popen(['bash', 'scripts/run.sh', 'web', '--port', '0', '--policy', f'test={path}',
@@ -65,6 +65,7 @@ def test_arena(server):
             page.goto(server)
             page.locator('#start-match').click(timeout=6000)
             page.wait_for_function('state.tick>=95 && !state.paused', timeout=10000)
+            assert 'Player View' in page.locator('#connection').inner_text()
             page.locator('#pause').click()
             page.wait_for_function('state.paused')
             f = api('state?perspective=1')

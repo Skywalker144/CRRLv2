@@ -71,7 +71,7 @@ def test_optional_head_binding_and_disabled_republish(tmp_path):
 
 @pytest.mark.cuda
 def test_rewind_same_branch_and_changed_inputs(tmp_path):
-    enabled = {'value','opp_deck','opp_cycle','opp_elixir'}
+    enabled = {'value','opp_deck','opp_cycle','opp_elixir','self_cycle'}
     model = registry.build('rs_3m_gru', seed=8, enabled_aux=enabled)
     path = publish(tmp_path/'policies', model, 24)
     actor = policy(path, 'cuda')
