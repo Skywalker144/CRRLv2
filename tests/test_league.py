@@ -68,11 +68,11 @@ def test_league_native_and_fault():
         saved = league.state_dict()
         fresh = League(642, 4, deck_pool='classic6')
         fresh.load_state_dict(saved)
-        # New-games recovery intentionally discards all in-flight legs.
-        assert fresh.metrics() == dict(league.metrics(), max_fifo_len=0, pending_pairs=0, oldest_pair_age=0)
-        assert fresh.next_pair_id == league.next_pair_id and not fresh._pins()
-        assert fresh.active == [[], []] and not fresh._pairs
-        assert fresh.matchmaker(1, 0).pair_id == saved['next_pair_id']
+        assert fresh.metrics() == league.metrics()
+        assert fresh.next_pair_id == league.next_pair_id and fresh._in_use == league._in_use
+        assert fresh.active == league.active and fresh.next == league.next
+        assert fresh._pairs == league._pairs and fresh.fifo == league.fifo
+        assert fresh.matchmaker(1, 0) == league.matchmaker(1, 0)
 
 
 def test_pool_limits_and_pinning():
@@ -148,7 +148,7 @@ def test_classic6_independent_sampling_with_mirrors():
 
 
 def test_bounded_fifo_and_age_preserve_live_pins():
-    league = League(123,4,deck_pool='classic6',max_pending_pairs_per_slot=8,max_pair_age_updates=4)
+    league = League(123,4,deck_pool='classic6',max_pending_pairs_per_queue=8,max_pair_age_updates=4)
     oid = league.register(_weights(1))
     for i in range(500):
         for row in ([2,3] if i%5 else [2]):
@@ -160,6 +160,8 @@ def test_bounded_fifo_and_age_preserve_live_pins():
     print('500 vs 400',stats)
     assert stats['pfsp_pairs']==400 and 0 < stats['pending_pairs'] <= 8
     assert stats['expired_pairs']+stats['pending_pairs']==100
+    assert stats['expired_overflow_pairs'] == stats['expired_pfsp_pairs'] == stats['expired_pairs']
+    assert stats['expired_age_pairs'] == stats['expired_sp_pairs'] == 0
     league.commit(None,3,0)
     assert league.metrics()['oldest_pair_age']==3
     live = league.matchmaker(0,2)
@@ -170,3 +172,42 @@ def test_bounded_fifo_and_age_preserve_live_pins():
     league._close(0,2,live,-1)
     assert not league._pins() and not league._pairs and not league._in_use[0][0]
     assert league.metrics()['pfsp_pairs']==400 and league.metrics()['expired_pairs']==101
+    stats = league.metrics()
+    assert stats['expired_pfsp_pairs'] == stats['expired_age_pairs'] + stats['expired_overflow_pairs'] == 101
+
+
+def test_shared_queues_swap_on_different_rows_and_resume():
+    league = League(642, 16, deck_pool='classic6')
+    for i in range(5):
+        league.register(_weights(i), i)
+    first = league.matchmaker(0, 8)
+    second = league.matchmaker(0, 10)
+    # Neither another bank, another chip nor a self-play row can steal leg 1.
+    other = [league.matchmaker(bank, row) for bank, row in [(1,9), (0,25), (0,1)]]
+    assert len({s.pair_id for s in [first, second, *other]}) == 5
+    saved = league.state_dict()
+    restored = League(642, 16, deck_pool='classic6')
+    restored.load_state_dict(saved)
+    for sched in (league, restored):
+        for row, orig, dest in [(8,first,15), (10,second,13)]:
+            swapped = sched.matchmaker(0, dest)
+            assert (swapped.leg, swapped.p, swapped.oid) == (1,1,orig.oid)
+            assert (swapped.pair_id, swapped.seed, swapped.blue, swapped.red) == (
+                orig.pair_id, orig.seed, orig.blue, orig.red)
+            sched._close(0, dest, swapped, -1)
+            sched._close(0, row, orig, 1)
+        assert not sched._in_use[0][0]
+        assert sched.metrics()['pfsp_pairs'] == 2
+        sp = sched.matchmaker(0, 6)
+        assert sp.sp and sp.pair_id == other[2].pair_id and not sp.swap_player_words
+        assert sp.blue == other[2].red and sp.red == other[2].blue
+        sched.commit(None, 64, 0)
+        assert sched.metrics()['expired_sp_pairs'] == 1
+        assert sched.metrics()['expired_pfsp_pairs'] == 2
+        assert sched.metrics()['expired_age_pairs'] == 3
+        for bank, row, s in [(1,9,other[0]),(0,25,other[1])]:
+            sched._close(bank, row, s, 1)
+        assert not sched._pins()
+    assert restored.metrics() == league.metrics()
+    with pytest.raises(ValueError, match='Incompatible'):
+        restored.load_state_dict(dict(saved, schema=4))
