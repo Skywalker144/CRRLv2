@@ -1,11 +1,12 @@
 """Construction, public layout and the single-step rollout adapter."""
+from functools import lru_cache
 from hashlib import sha256
 import json
 import torch
 
 from ..env.schema import Observation
 from ._parameters import AUX_KEYS
-from .recurrent_state import (PROFILES, ECHO_WIDTH as ACTION_HISTORY_WIDTH, gather_rows, reset_rows,
+from .recurrent_state import (BOARD_PROFILES, PROFILES, ECHO_WIDTH as ACTION_HISTORY_WIDTH, gather_rows, reset_rows,
                               record_action, state_schema as _schema, zero_state)
 from .recurrent_actor import RecurrentActor, research_shapes
 
@@ -19,9 +20,16 @@ def profile_name(profile):
     return name
 
 
+def is_board(profile):
+    return profile_name(profile) in BOARD_PROFILES
+
+
 def build(profile, *, observation=None, **kwargs):
     if observation is not None and observation != A1:
         raise ValueError("Expected Player View with 20 command ticks and 5 reaction ticks")
+    if is_board(profile):
+        from .board_player import BoardPlayer
+        return BoardPlayer(profile_name(profile), **kwargs)
     return RecurrentActor(profile_name(profile), **kwargs)
 
 
@@ -68,21 +76,38 @@ def load_parameters(model, arrays):
 
 
 def training_parameter_keys(model):
-    return frozenset(model.p) if hasattr(model,'p') else public_parameter_keys(model)
+    return public_parameter_keys(model) if isinstance(model,str) else frozenset(parameter_map(model))
+
+
+@lru_cache(maxsize=2)
+def _board_shapes(name):
+    from .board_actor import BoardActor
+    with torch.random.fork_rng(devices=[]):
+        model = BoardActor(name.removeprefix('board_'))
+    return {k:tuple(p.shape) for k,p in model.named_parameters()}
+
+
+def public_shapes(profile):
+    name = profile_name(profile)
+    return dict(_board_shapes(name)) if is_board(name) else research_shapes(name)
 
 
 def public_parameter_keys(model):
-    return frozenset(research_shapes(profile_name(model)))
+    return frozenset(public_shapes(model))
 
 
 def layout_digest(model):
     name = profile_name(model)
-    spec = dict(profile=name, public=research_shapes(name), dtype='float32',
+    spec = dict(profile=name, public=public_shapes(name), dtype='float32',
                 state=state_schema(name), semantics='strict-d20-r5-open80-joint-v2')
+    if is_board(name):
+        spec['semantics'] = 'player-board-1-d20-r5-open80-rope64-probability'
     return sha256(json.dumps(spec,sort_keys=True,separators=(',',':')).encode()).hexdigest()
 
 
 def expand_frozen_weights(model):
     if model.training or any(w.requires_grad for w in model.parameters()):
         raise ValueError('Expected frozen policy')
+    if is_board(model):
+        return {}
     return {k:model.expand_weight(k,w) for k,w in model.p.items() if k not in AUX_KEYS}
