@@ -162,8 +162,14 @@ class FrozenGraph:
             self.owner = ref(model)
         if self.owner() is not model:
             # All graphs see the same private weight addresses. Sources stay immutable.
-            dst, src = self.model._rollout_weights, model._rollout_weights
-            torch._foreach_copy_(list(dst.values()),[src[k] for k in dst])
+            if registry.is_board(model):
+                dst, src = registry.parameter_map(self.model), registry.parameter_map(model)
+                # The same policy layout can have different auxiliary heads.
+                keys = [k for k in dst if not k.startswith('aux.')]
+                torch._foreach_copy_([dst[k] for k in keys], [src[k] for k in keys])
+            else:
+                dst, src = self.model._rollout_weights, model._rollout_weights
+                torch._foreach_copy_(list(dst.values()),[src[k] for k in dst])
             self.owner = ref(model)
         if graph is None:
             x, sub = packed, state
