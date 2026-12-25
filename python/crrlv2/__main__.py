@@ -17,7 +17,8 @@ def main():
         if name == "run":
             sub.add_argument("--run-dir", type=Path)
             sub.add_argument("--updates", type=int)
-            sub.add_argument("--max-hours", type=float)
+            sub.add_argument("--max-hours", type=float, help="Wall-clock budget for this invocation. "
+                             "With --resume, 0 disables the configured time limit.")
             sub.add_argument("--eval-every", type=int)
             sub.add_argument("--shared-init", type=Path, help=argparse.SUPPRESS)
             sub.add_argument("--publish-history", action=argparse.BooleanOptionalAction, default=True, help="Publish policy and enabled analysis heads at each checkpoint")
