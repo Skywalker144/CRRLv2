@@ -82,15 +82,20 @@ def test_markerless_trend_and_extrema():
 
 def test_dashboard_counts_and_missing_samples(folder):
     _write(folder/'metrics.jsonl',
-           dict(update=3, league=dict(expired_pairs=10, fault_pairs=2, normal_pairs=0, normal_score=0),
+           dict(update=3, league=dict(expired_pairs=10, expired_age_pairs=6, expired_overflow_pairs=4,
+                                     fault_pairs=2, normal_pairs=0, normal_score=0),
                 actions=dict(free=0, play_rate=0, unit_plays=0, unit_top4_tile_share=0),
                 learn=dict(rollback=dict(ppo=1), ppg_attempted=False, ppg_steps=0)),
-           dict(update=4, league=dict(expired_pairs=13, fault_pairs=2, normal_pairs=1, normal_score=0),
+           dict(update=4, league=dict(expired_pairs=13, expired_age_pairs=8, expired_overflow_pairs=5,
+                                     fault_pairs=2, normal_pairs=1, normal_score=0),
                 collector=dict(stale_rejected=3), targets=dict(engine_steps=100),
-                learn=dict(rollback=dict(ppo=1), ppg_attempted=True, ppg_steps=8)))
+                learn=dict(rollback=dict(ppo=1), ppg_attempted=True, ppg_steps=8,
+                           card_uniform_kl_weight=.002,ppo=dict(weighted_card_uniform_kl=.015))))
     data, _, _ = plots._training_data(folder)
     assert 'play_rate' not in data and 'unit_top4_tile_share' not in data
     for key, value in [('expired_pairs', 3), ('fault_pairs', 0), ('normal_score', 0),
+                       ('expired_age_pairs', 2), ('expired_overflow_pairs', 1),
+                       ('card_uniform_kl_weight', .002), ('ppo.weighted_card_uniform_kl', .015),
                        ('ppg_steps', 8), ('stale_rate', .015)]:
         np.testing.assert_allclose(plots._xy(data, key), [[4], [value]])
     np.testing.assert_allclose(plots._xy(data, 'rollback.ppo'), [[3, 4], [1, 2]])
