@@ -31,7 +31,7 @@ def check_shards(cfg, macro, micro):
         raise ValueError('Long bptt_steps must divide rollout_steps_per_env and be a multiple of the PPO minibatch length')
     shards = length//macro
     if any(count % (2*shards) for count in (cfg.self_play, cfg.envs_per_chip-cfg.self_play)):
-        raise ValueError('Seat shards require equal numbers of opening pairs per chip and role')
+        raise ValueError('Seat shards require equal numbers of even and odd rows per chip and role')
     if micro <= 0 or micro % length or (4*cfg.learners*macro) % micro:
         raise ValueError('actor_microbatch_size must contain whole sequences and divide the PPO minibatch')
 
@@ -44,8 +44,8 @@ class SeatShard:
 
 
 def _shards(ticks, macro, length, rng, tape):
-    # Chip rows are [self first, frozen matchup, self second]. Interleave
-    # adjacent pairs within each stratum and mirror the self row selection.
+    # Chip rows are [self first, frozen matchup, self second]. Balance physical
+    # sides by parity. Adjacent rows no longer imply paired openings.
     chips,_,rows = tape.reset_before.shape
     envs = tape.envs
     parts = length//macro
