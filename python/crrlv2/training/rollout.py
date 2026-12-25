@@ -33,6 +33,7 @@ class RolloutConfig:
     frozen_graph_budget_rows: int = 0
     self_play_frac: float = .5
     enabled_aux: frozenset[str] = AUX_TASKS
+    cuda_graphs: bool = False
 
     def __post_init__(self):
         Observation(command_delay_ticks=self.command_delay_ticks, reaction_delay_ticks=self.reaction_delay_ticks,
