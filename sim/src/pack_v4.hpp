@@ -262,6 +262,10 @@ struct Writer {
             f[11] = r.valid() && eng.deploy_card(r.row).can_deploy_on_enemy_side;
             f[12] = r.form / 4.f;
             f[13] = r.lvl / 16.f;
+            if (seat.board) {
+                f[14] = r.base / 256.f;
+                f[15] = r.mirror() && r.valid();
+            }
         }
         if (visible) {
             std::sort(q + 1, q + 4, [](const QueueEntry& a, const QueueEntry& b) {
@@ -278,6 +282,7 @@ struct Writer {
 #include "pack_v4_events.hpp"
 #include "pack_v4_entities.hpp"
 #include "pack_v4_global.hpp"
+#include "pack_board.hpp"
 
     void write() {
         const auto& time = st.match.timeline;
@@ -300,8 +305,9 @@ struct Writer {
             w[178] = (w[178] & 3u) | (1u << 20); // native strict selection marker
             std::fill(w + 366, w + 384, 0u);
         } else opponent_history();
-        entities();
+        if (!seat.board) entities();
         global();
+        if (seat.board) board_entities();
         deck_meta();
         if (seat.priv) {
             cards(opp);
