@@ -1,4 +1,4 @@
-"""Exercise the actual trainer entry point, including independent new-games restarts."""
+"""Compare the actual uninterrupted trainer to two independent live restores."""
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -58,9 +58,9 @@ def test_shared_mapping_with_independent_small_leaves(directory):
     assert not cp.load(directory, mapped=True)[0]['leaves'][0].any()
 
 
-def run(folder, *extra, config='configs/smoke', error=None):
+def run(folder, *extra, config='configs/smoke', error=None, updates=1):
     p = subprocess.run(['bash', 'scripts/run.sh', 'run', '--config', config, '--run-dir', folder,
-                        '--updates', '1', *extra], cwd=ROOT, text=True,
+                        '--updates', str(updates), *extra], cwd=ROOT, text=True,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
     if error:
         assert p.returncode and error in p.stdout, p.stdout
@@ -81,14 +81,20 @@ def test_resume_identical_and_reject_drift(directory):
     assert (path/'latest.json').read_bytes() == original
     shutil.copytree(left, right)
     for folder in (left, right):
-        lines = run(folder, '--resume').splitlines()
+        lines = run(folder, '--resume', '--max-hours', '0').splitlines()
         resume = next(json.loads(s) for s in lines if '"event": "resumed"' in s)
-        assert resume['restart'] == 'new-games' and resume['update'] == 1
+        assert resume['restart'] == 'live-games' and resume['update'] == 1
         assert resume['clocks']['clocks'] == [24, 24] and not resume['rejected']
     a, i = cp.load(path, mapped=True)
     b, j = cp.load(right/'checkpoints', mapped=True)
-    print('new-games sha256', i['key'], j['key'])
-    assert i == j and i['update'] == 2
+    continuous = directory/'continuous'
+    run(continuous, updates=2)
+    _, ref = cp.load(continuous/'checkpoints', verify_only=True)
+    print('live-games sha256', i['key'], j['key'], ref['key'])
+    assert i == j == ref and i['update'] == 2
+    assert len(a['collector']['banks']) == 2 and a['replay']['pending']['games']
+    assert all(b['commands'].shape == (48, 4, 16) for b in a['collector']['banks'])
+    assert json.loads((left/'metrics.jsonl').read_text().splitlines()[-1])['collector']['state_reset_rows'] == 0
     assert 'ppg' not in i['summary']['optimizer_steps'] and 'ppg_opt' not in a['learner']
     assert a['collector']['clocks'] == [48, 48]
     assert a['league']['pool'] == [0, 1] and a['league']['next_pair_id'] == b['league']['next_pair_id']
