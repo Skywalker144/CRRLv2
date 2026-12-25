@@ -20,7 +20,7 @@ from .provenance import effective_config, fingerprints, lease, reconcile, valida
 from .training import checkpoint as cp
 from .training.learner import host_params, load_params
 from .publication import observation_from_manifest, policy, public_digest, publish
-from .training.trainer import graceful_stop
+from .training.trainer import graceful_stop, shared_actor_weights
 
 SCHEMA = dict(experiment=dict(updates=int, max_hours=float, shared_init=bool, gpus=str),
               arms=None, evaluation=dict(config=str, enabled=bool))
@@ -113,8 +113,7 @@ def _ensure_policies(folder, cfg, initial, doc, update, current):
                               config=dict(profile=profile, seed=cfg.seed), hashes=fingerprints())
         if info['key'] != initial['key'] or info['data'] != initial['sha256']:
             raise ValueError('Shared initialization digest mismatch')
-        start = {**host_params(actor), **state['actor']}
-        start = {**start, '4_heads/wait_bias': np.full_like(start['4_heads/wait_bias'], cfg.wait_bias_init)}
+        start = shared_actor_weights(actor, state['actor'])
     elif update == 0:
         start = current
     elif doc['origin']['weights']:
