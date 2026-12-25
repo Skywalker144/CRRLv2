@@ -106,7 +106,8 @@ class _Bank:
         return dict(layout=2, n_chip=4, first_side=self.owner.sides, include_privileged=True)
 
     def pack_public(self):
-        return self.env.pack_v4(layout=2, n_chip=4, first_side=self.owner.sides, out=self.public)
+        return self.env.pack_v4(layout=2, n_chip=4, first_side=self.owner.sides,
+                                board=self.owner.board, out=self.public)
 
     def _prepare(self):
         # Do not touch Reaction, terminal metadata or league state here.
@@ -174,7 +175,8 @@ class _Bank:
 
 def _cache_expanded(model):
     """Only private, immutable snapshots may reuse expanded Z2 weights."""
-    model._rollout_weights = registry.expand_frozen_weights(model)
+    if not registry.is_board(model):
+        model._rollout_weights = registry.expand_frozen_weights(model)
 
 
 class Collector:
@@ -184,6 +186,7 @@ class Collector:
             raise ValueError('Expected both live training banks')
         self.league, self.clocks = league, clocks
         self.actor, self.critic, self.cfg = actor, critic, cfg
+        self.board = registry.is_board(actor)
         self.device = next(actor.parameters()).device
         if self.device.type != 'cuda' or next(critic.parameters()).device != self.device:
             raise ValueError('Actor and Critic must reside on the same CUDA device')
@@ -221,10 +224,13 @@ class Collector:
                 self.banks.append(_Bank(self, i, env, None if banks is None else banks[i]))
             # Registered last, so the executor drains before the banks close.
             self.packer = self._stack.enter_context(ThreadPoolExecutor(1)) if cfg.prepack else None
-            self.frozen_graph = None
-            if cfg.frozen_graph_rows:
+            self.frozen_graph = self.learner_graph = None
+            if cfg.frozen_graph_rows or self.board and cfg.cuda_graphs:
                 from .graphs import FrozenGraph
-                self.frozen_graph = FrozenGraph(cfg.frozen_graph_rows,cfg.frozen_graph_budget_rows)
+                if cfg.frozen_graph_rows:
+                    self.frozen_graph = FrozenGraph(cfg.frozen_graph_rows, cfg.frozen_graph_budget_rows)
+                if self.board and cfg.cuda_graphs:
+                    self.learner_graph = FrozenGraph(4 * self.l)
         except BaseException:
             self.close()
             raise
@@ -240,7 +246,14 @@ class Collector:
         active = {oid for b in self.banks for oid in b.groups}
         for oid in self.cache.keys()-active:
             del self.cache[oid]
-        alive, bank.learner_state = registry.step(policy, u[:, :self.l].flatten(0, 1), bank.learner_state)
+        learner_u = u[:, :self.l].flatten(0, 1)
+        if self.learner_graph is None:
+            alive, bank.learner_state = registry.step(policy, learner_u, bank.learner_state)
+        else:
+            alive, nxt = self.learner_graph.step(policy, learner_u, bank.learner_state)
+            # Another bank reuses the capture immediately. The state and the
+            # sequence-start tape must retain their own copies across replays.
+            bank.learner_state = {k: v.clone() for k, v in nxt.items()}
         frozen_u = u[:, self.l:].flatten(0, 1)
         act = alive.act.new_empty(len(frozen_u), 7)
         tile = alive.tile.new_empty(len(frozen_u), 4, 576)
@@ -252,7 +265,7 @@ class Collector:
                     frozen = deepcopy(self.sources[oid]).to(self.device)
                 else:
                     # League snapshots contain only published parameters.
-                    frozen = registry.build(registry.profile_name(policy), mode=policy.mode)
+                    frozen = registry.build(registry.profile_name(policy), mode=policy.mode, enabled_aux=())
                     weights = self.league.weights(oid)
                     registry.load_parameters(frozen, weights)
                     frozen = frozen.to(self.device).eval().requires_grad_(False)
@@ -419,7 +432,7 @@ class Collector:
         self._poisoned = True
         self._stack.close()
         self.cache.clear()
-        self.frozen_graph = None
+        self.frozen_graph = self.learner_graph = None
 
     def __enter__(self):
         return self
