@@ -120,8 +120,8 @@ def test_mix_and_targets(fast):
     assert not torch.equal(other['adv'],a['adv']) and not torch.equal(c['y'],b['y'])
 
 
-@pytest.fixture(scope='module')
-def opening():
+@pytest.fixture
+def opening(profile):
     public = []
     with vector(1,workers=1,seed=83) as env:
         env.set_env_decks(0,fixed('xbow'),fixed('hog-cycle'))
@@ -129,7 +129,7 @@ def opening():
         env.reset()
         delay = Reaction()
         for i in range(100):
-            a = env.pack_v4()
+            a = env.pack_v4(board=registry.is_board(profile))
             assert not a.fault.any()
             public.append(delay.push(a.packed,None).packed.copy())
             cmd = np.zeros((2,2),np.int32)
@@ -147,7 +147,8 @@ def opening():
 
 def _frozen(profile,seed):
     model = registry.build(profile,observation=registry.A1,seed=seed).eval().requires_grad_(False)
-    model._rollout_weights = registry.expand_frozen_weights(model)
+    if not registry.is_board(model):
+        model._rollout_weights = registry.expand_frozen_weights(model)
     return model
 
 
@@ -172,13 +173,16 @@ def test_permanent_flat_storage_and_masked_step(profile,opening):
         wire,state = executor.forward()
         assert not wire[0].any() and state['echo'][0,-1]==1 and not state['echo'][0,:6].any()
         if owner:
-            for k,w in y.p.items():
-                assert torch.equal(w,x.p[k])
-                assert torch.equal(x._rollout_weights[k],y._rollout_weights[k])
-                assert x._rollout_weights[k].stride()==y._rollout_weights[k].stride()
+            params = registry.parameter_map(x)
+            for k,w in registry.parameter_map(y).items():
+                assert torch.equal(w,params[k])
+                if not registry.is_board(profile):
+                    assert torch.equal(x._rollout_weights[k],y._rollout_weights[k])
+                    assert x._rollout_weights[k].stride()==y._rollout_weights[k].stride()
             actual,_ = registry.step(x,inputs,executor.prev)
             assert torch.equal(ref.act,actual.act) and torch.equal(ref.tile,actual.tile)
-            assert torch.equal(state['h_inv'],ref_state['h_inv'])
+            for name in ref_state.keys()-{'echo','orientation'}:
+                assert torch.equal(state[name],ref_state[name])
         else:
             assert torch.equal(wire,first[0])
             assert all(torch.equal(v,first[1][k]) for k,v in state.items())
@@ -331,7 +335,8 @@ def test_cuda_graph_switch_reset_padding(tmp_path,opening,profile,precision):
     paths = []
     for i,bias in enumerate((-12.,12.)):
         actor = registry.build(profile,seed=i+97)
-        actor.p['4_heads/wait_bias'].fill_(bias)
+        key = 'readout.wait.bias' if registry.is_board(actor) else '4_heads/wait_bias'
+        registry.parameter_map(actor)[key].fill_(bias)
         paths.append(publish(tmp_path,actor,i))
     entries = list(eval_suite._entries(paths).values())
     options = dict(autoelo.DEFAULTS,precision=precision,pool_envs=32)
@@ -380,7 +385,7 @@ def test_cuda_graph_switch_reset_padding(tmp_path,opening,profile,precision):
         if t<=1:
             assert not a.any() and bank.states[profile]['echo'][:,-1].all()
             if t:
-                assert bank.states[profile]['g_init'].all()
+                assert bank.states[profile]['ready' if registry.is_board(profile) else 'g_init'].all()
         if t==2:
             assert not a[::3].any()
         if t==4:
