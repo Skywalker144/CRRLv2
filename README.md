@@ -4,21 +4,21 @@
 
 **为什么速弩模型对机器人 48 局全胜，却几乎不用火球？** [研究记录](docs/RESEARCH.md)从最近两次长训出发，记录模型学会了什么、哪些判断还缺证据，以及为什么改变训练方法。
 
-[目标与玩家视角](docs/GOAL.md) · [下一步想法](docs/IDEAS.md) · [怎么看训练图](docs/METRICS.md) · [如何比较实验](RULES.md)
+[目标与玩家视角](docs/GOAL.md) · [玩家输入设计](docs/BOARD.md) · [两种棋盘 Actor](docs/ACTOR.md) · [下一步想法](docs/IDEAS.md) · [怎么看训练图](docs/METRICS.md) · [如何比较实验](RULES.md)
 
 ## 一局对战怎样变成训练数据
 
-1. [引擎](sim/src/pack_v4.hpp)从双方各自的玩家视角生成画面。[Actor](python/crrlv2/models/recurrent_actor.py)读取延迟后的实体、棋盘和己方信息，用 GRU 保留记忆。先选等待、手牌或技能，选了手牌再选落点。
+1. [引擎](sim/src/pack_v4.hpp)从双方各自的玩家视角生成画面。[棋盘 Actor](python/crrlv2/models/board_player.py)读取延迟后的公开对象、覆盖范围和己方信息，用 LSTM 保留记忆。原有[基线](python/crrlv2/models/recurrent_actor.py)使用 GRU。先选等待、手牌或技能，选了手牌再选落点。
 2. [训练联赛](python/crrlv2/training/league.py)把一半对局分给当前策略自博弈，另一半用于挑战历史版本。两组环境交错推进。只有当前策略控制的一方提供 PPO 样本。
 3. [Critic](python/crrlv2/models/critic.py)在训练时看到双方的完整手牌和队列，为未结束的片段估值。[PPO](python/crrlv2/training/ppo.py)用终局胜负形成的优势更新策略，同时训练价值、己方循环和对手卡组、循环、圣水预测。策略独立发布，实战无需 Critic 或辅助头。
 
-参数看[基线配置](configs/baseline)，历史实验看当次运行的 `config.json`。全量卡组、Classic6 和速弩分别用 `configs/baseline`、`configs/baseline_classic6` 和 `configs/baseline_xbow`。首次使用建议从下方短测开始。
+参数看[基线配置](configs/baseline)，历史实验看当次运行的 `config.json`。全量卡组、Classic6 和速弩分别用 `configs/baseline`、`configs/baseline_classic6` 和 `configs/baseline_xbow`。棋盘 CNN 使用 [Classic6](configs/board_classic6/run.cfg) 或 [速弩](configs/board_xbow/run.cfg) 配置，单次预算 3 小时，沿用原有 Critic。首次使用建议从下方短测开始。
 
 ## 环境与资源
 
 - **系统与编译** Linux x86-64-v3，GCC 15+（构建 C++17 引擎），Bash，flock，GNU binutils。
 - **Python 环境** Conda `pytorch`，Python 3.10，PyTorch，NumPy，SciPy，Matplotlib，pytest，Playwright Chromium。
-- **显卡与预算** 单张 CUDA 显卡，当前使用 RTX 5090 和 5080。正式训练单次默认上限 9 小时，下面的 `configs/smoke` 每个分片只开 4 个环境，共 32 局，适合先跑通流程。
+- **显卡与预算** 单张 CUDA 显卡，当前使用 RTX 5090 和 5080。GRU 基线单次默认上限 9 小时，下面的 `configs/smoke` 每个分片只开 4 个环境，共 32 局，适合先跑通流程。
 - **静态数据** 全新检出仓库后，按 [CR-Kata-v2 v1.0.0 发布页](https://github.com/chen-006/CR-Kata-v2/releases/tag/v1.0.0) 和 [schema.py](python/crrlv2/env/schema.py) 中的摘要准备只读目录 `data/official_weights/`。模型读取 `static_tab_v4.npy`，机器人和网页还读取 `card_desc_v4.npy`，完整性测试另需 `actor_u008100.npz` 及其同名 JSON，上游 Actor 不参与训练、评测或试玩。
 
 从仓库根目录执行。`scripts/run.sh` 自动使用 Conda 的 `pytorch` 环境。构建脚本会核对源码与编译参数摘要，需要强制重建时传入 `--force`。
