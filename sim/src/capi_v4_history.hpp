@@ -2,6 +2,8 @@
 // This observer only sees public board callbacks. Submitted orders stay on
 // the owner side of EnvInstanceV2 until a visible deployment or cast occurs.
 
+#include "board_history.hpp"
+
 struct SourceV4 {
     int id = INVALID_ENTITY_ID;
     int vid = 0, side = 0, deploy = -1, ordinal = 0, wave = 0;
@@ -16,6 +18,7 @@ struct SkillV4 {
 };
 
 struct HistoryV4 {
+    BoardHistory view[2]{};
     int plays[2]{}, spent[2]{}, start_hp[2]{};
     int recent_xy[2][16][2]{}, cycle_xy[2][125][2]{};
     SkillV4 skills[2][MAX_DECK_SIZE]{};
@@ -155,7 +158,28 @@ struct PublicEventsV4 final : BoardObserver {
     PublicEventsV4(const CrSimV2Tables& ct, PublicLedger* ledgers, HistoryV4& h,
                    const BattleState& st, const BattleEngine& eng) noexcept
         : v3(ct, ledgers, st.tick, st.holder, st.characters, eng.entity_flags().casting_ability),
-          history(h), pause_bit(eng.entity_flags().ability_cooldown_paused) {}
+          history(h), pause_bit(eng.entity_flags().ability_cooldown_paused) {
+        for (auto& v : history.view) v.begin(st.tick + 1);
+    }
+
+    void flash(int s, int row, int x, int y) noexcept override {
+        for (auto& v : history.view)
+            v.trace({CRSIM_V2_ENT_AOE_OFFSET + row, s, x, y, BoardHistory::AREA | BoardHistory::FLASH, v.now});
+    }
+    void visible_death(const CharacterSlot& c) noexcept override {
+        for (auto& v : history.view) {
+            BoardHistory::Point p{CRSIM_V2_ENT_UNIT_OFFSET + c.unit_id, c.side & 1, c.x, c.y,
+                                  BoardHistory::DEATH | (c.air ? BoardHistory::AIR : 0u), -1};
+            const int i = BoardHistory::nearest(v.previous, v.size, p);
+            if (i < 0) continue;
+            // Mark the previous visible sample, never publish this callback.
+            // A same-tick spawn and death near a surviving identical troop
+            // must not create a trace. Distant matches are also unsafe.
+            auto& seen = v.previous[i];
+            const int64_t dx = seen.x - p.x, dy = seen.y - p.y;
+            if (dx*dx + dy*dy <= 1000*1000) seen.flags |= BoardHistory::DEATH;
+        }
+    }
 
     void deploy(int s, int idx, int row, bool mirror, int x, int y) noexcept override {
         auto& t = v3.ledgers[1 - s];
@@ -257,5 +281,6 @@ struct PublicEventsV4 final : BoardObserver {
         v3.finish(1);
         v3.finish(0);
         history.observe(v3.ct, st);
+        for (int s = 0; s < 2; ++s) history.view[s].observe(st, s);
     }
 };
