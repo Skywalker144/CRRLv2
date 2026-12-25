@@ -23,8 +23,9 @@ def _actor_digest(arrays):
 
 def _archive(actor, keys):
     arrays = {}
+    params = registry.parameter_map(actor)
     for name in sorted(keys):
-        x = actor.p[name].detach().cpu().numpy()
+        x = params[name].detach().cpu().numpy()
         if x.dtype != np.float32 or not np.isfinite(x).all():
             raise ValueError(f'Invalid parameter {name}')
         arrays[name] = x
@@ -49,8 +50,16 @@ def export_actor(path, actor, *, update):
     if actor.observation != registry.A1 or type(update) is not int or update < 0:
         raise ValueError('Expected strict D20 + reaction 5 and a nonnegative update')
     public = registry.public_parameter_keys(actor)
-    heads = {'aux/'+name for name in actor.enabled_aux}
-    if not heads <= AUX_KEYS or set(actor.p) != public | heads:
+    params = registry.training_parameter_keys(actor)
+    if registry.is_board(actor):
+        heads = {k for k in params if k.startswith('aux.')}
+        if {k.split('.')[1] for k in heads} != actor.enabled_aux:
+            raise ValueError('Unexpected board analysis heads')
+    else:
+        heads = {'aux/'+name for name in actor.enabled_aux}
+        if not heads <= AUX_KEYS:
+            raise ValueError('Unexpected analysis heads')
+    if params != public | heads:
         raise ValueError('Unexpected policy parameter layout')
     payload = _archive(actor, public)
     doc = dict(contract(actor.cfg.name), update=update, npz_sha256=sha256(payload).hexdigest())
