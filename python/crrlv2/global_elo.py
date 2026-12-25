@@ -18,7 +18,7 @@ from .training import checkpoint as cp
 
 def _protocol(cfg):
     if cfg.observation != A1:
-        raise ValueError('Elo ladders require Strict Human-S0, D20 and 5 reaction ticks')
+        raise ValueError('Elo ladders require Player View, 20 command ticks and 5 reaction ticks')
     return dict(format='paired-bt-v2-strict-joint', rules=dict(pool=cfg.pool, deck=cfg.deck,
                 exclude7=cfg.exclude7, exclude8=cfg.exclude8), temperature=cfg.eval_temperature,
                 sampling_temperatures=list(autoelo.temperatures(cfg.eval_temperature)),

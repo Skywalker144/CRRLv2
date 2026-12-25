@@ -34,7 +34,7 @@ def _entries(policies):
         meta = path.with_suffix('.json')
         doc = json.loads(meta.read_bytes())
         if observation_from_manifest(doc) != A1:
-            raise ValueError(f'Expected A1 D20 + reaction 5 + strict Human-S0 at {path}')
+            raise ValueError(f'Expected Player View with 20 command ticks and 5 reaction ticks at {path}')
         if cp.digest(path) != doc['npz_sha256']:
             raise ValueError(f'Policy digest mismatch at {path}')
         entries[name] = dict(arm=name, update=doc['update'], elapsed=0., frames=None, gpu=None,
