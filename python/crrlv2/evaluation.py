@@ -13,8 +13,8 @@ from .env.schema import OPENING_TICKS, match_protocol
 from .env.reaction import legal_intents, stale_rejections
 from .publication import policy
 from .models import registry
-from .models.recurrent_state import gather_rows, reset_rows, scatter_rows, record_action
-from .models.apex_deploy import _splitmix64, init_seat_rng, sample_logits, temperatures
+from .models.recurrent_state import gather_rows, reset_rows, scatter_rows
+from .models.apex_deploy import TILE_STREAM, _splitmix64, init_seat_rng, sample_logits, temperatures
 from .solvers import bradley_terry_elo, solve_projected_replicator_dynamics, solve_symmetric_nash
 
 
@@ -36,12 +36,20 @@ def summarize(records, n):
                 prd=solve_projected_replicator_dynamics(rates).as_dict())
 
 
-def _step(env, batch, frame, wire, active):
+def packet_protocol(profiles):
+    """Different public inputs get separate evaluation caches and Elo ladders."""
+    kinds = {registry.is_board(name) for name in profiles}
+    if len(kinds) > 1:
+        raise ValueError('Board and V4 policies need separate public observation protocols')
+    return {'actor_input': 'board-public-v1'} if True in kinds else {}
+
+
+def _step(env, batch, frame, wire, active, *, board=False):
     n = len(active)
     eligible = legal_intents(frame.packed, *wire.reshape(-1, 2).T).reshape(2, n).T
     if ((wire[:, active, 0] != 0) & ~eligible[active].T).any():
         raise RuntimeError('Intent outside the consumed delayed mask')
-    env.step_v4(*(wire[s,:,k] for s in range(2) for k in range(2)), out=batch)
+    env.step_v4(*(wire[s,:,k] for s in range(2) for k in range(2)), out=batch, board=board)
     stale = stale_rejections(eligible, batch.accepted, batch.fault)
     rejected = (batch.accepted == 0) & ~stale
     if batch.fault[active].any() or rejected[active].any():
@@ -94,7 +102,7 @@ class SeatMemory:
 
     def commit(self, model, u, rows, state, actions):
         name = model.cfg.name
-        next_state = record_action(state,u,actions)
+        next_state = registry.record_action(state,u,actions)
         self.states[name] = scatter_rows(self.states[name],rows,next_state)
 
 
@@ -112,7 +120,8 @@ def play(env, records, actors, temps):
     states = [init_seat_rng(r['seed'], seat) for seat in (0, 1) for r in records]
     env.reset()
     delay = OpeningReaction()
-    batch = env.pack_v4()
+    board = bool(packet_protocol(a.model.cfg.name for a in actors))
+    batch = env.pack_v4(board=board)
     if batch.fault.any():
         raise RuntimeError('Initial observation fault')
     for pair in range(0, n, 2):
@@ -135,14 +144,14 @@ def play(env, records, actors, temps):
                     states[row],_ = _splitmix64(states[row])
                     continue
                 slots[row], tiles[row], states[row] = sample_logits(
-                    frame.packed[row], actions[j], cells[j], temps[owners[row]], states[row])
+                    frame.packed[row], actions[j], cells[j], temps[owners[row]], states[row], board=board)
                 if slots[row]:
                     records[row%n]['plays'][row//n] += 1
             intent = torch.as_tensor(np.stack((slots[rows],tiles[rows]),-1),device=actor.device)
             memory.commit(model,u,ix,state,intent)
         active = ~done
         wire = np.stack((slots, tiles), -1).reshape(2, n, 2)
-        stale = _step(env, batch, frame, wire, active)
+        stale = _step(env, batch, frame, wire, active, board=board)
         for i, s in np.argwhere(active[:, None] & stale):
             records[i]['plays'][s] -= 1
             records[i]['stale_rejected'] = records[i].get('stale_rejected', 0) + 1
@@ -184,6 +193,7 @@ def evaluate(entrants, *, pairs, seed, pool, deck, exclude7, exclude8, device):
     records = []
     from .publication import observation_from_manifest
     protocol = match_protocol(observation_from_manifest(a.manifest) for a in actors)
+    protocol.update(packet_protocol(p['architecture'] for p in policies))
     for i, j in combinations(range(len(actors)), 2):
         for k, decks in enumerate(openings):
             # Keep both decks, shuffle words and RNG tied to physical seats.
@@ -270,7 +280,7 @@ def tempered_logits(act, temp):
     return torch.cat((act[:,:1], shifted.masked_fill(opt < -1e8, -1e9)),1)
 
 
-def sample_gpu(act, tiles, keys, temps):
+def sample_gpu(act, tiles, keys, temps, *, board=False):
     """keys stores (uint64 opening seed, physical seat, local decision) per row."""
     seed, seat, step = keys.unbind(1)
     state = splitmix64(seed ^ (seat * -3335678366873096957)) - step*7046029254386353131
@@ -286,7 +296,12 @@ def sample_gpu(act, tiles, keys, temps):
     else:
         slot = draw(tempered_logits(act, temps[1]), u)
     cell = tiles[torch.arange(len(act),device=act.device), (slot-1).clamp(0,3)]
-    tile = cell.argmax(1) if greedy else draw(cell/temps[2], uniform(state ^ 0x632BE59BD9B4E019))
+    if greedy and board:
+        maxima = cell == cell.amax(1, keepdim=True)
+        rank = (uniform(state ^ TILE_STREAM) * maxima.sum(1)).long()
+        tile = (maxima.cumsum(1) <= rank[:, None]).sum(1)
+    else:
+        tile = cell.argmax(1) if greedy else draw(cell/temps[2], uniform(state ^ TILE_STREAM))
     tile = torch.where((slot>0) & (slot<=4),tile,0)
     finite = act.isfinite().all(1) & cell.isfinite().all(1)
     return torch.stack((slot.masked_fill(~finite,-1),tile),1).int()
@@ -305,7 +320,10 @@ def load_model(entry, precision, device='cuda'):
     from dataclasses import asdict
     if digest(meta) != entry['manifest'] or asdict(model.observation)!=entry['observation']:
         raise ValueError('Policy or observation contract changed during load')
-    model._rollout_weights = registry.expand_frozen_weights(model)
+    if entry.get('architecture', doc['profile']) != doc['profile']:
+        raise ValueError('Entry and policy architecture differ')
+    if not registry.is_board(model):
+        model._rollout_weights = registry.expand_frozen_weights(model)
     return model
 
 
@@ -317,9 +335,9 @@ class _RecurrentExecutor:
     """
     @staticmethod
     def _parts(model):
-        for key, raw in model.p.items():
+        for key, raw in registry.parameter_map(model).items():
             yield key, False, raw
-            expanded = model._rollout_weights[key]
+            expanded = getattr(model, '_rollout_weights', {}).get(key, raw)
             if expanded is not raw:
                 yield key, True, expanded
 
@@ -365,11 +383,11 @@ class _RecurrentExecutor:
 
     def forward(self):
         out, state = registry.step(self.model,self.u,self.prev)
-        sampled = sample_gpu(out.act,out.tile,self.keys,self.temps)
+        sampled = sample_gpu(out.act,out.tile,self.keys,self.temps,board=registry.is_board(self.model))
         actions = torch.where(self.can_act[:,None],sampled,0)
         # Keep the negative error sentinel for the host, never use it as an
         # embedding or packet index. WAIT rows still commit a real intent.
-        return actions, record_action(state,self.u,actions.clamp_min(0))
+        return actions, registry.record_action(state,self.u,actions.clamp_min(0))
 
     def _capture(self, u, keys):
         self.u = u.new_zeros((RECURRENT_BLOCK,u.size(1)))
@@ -502,7 +520,8 @@ class InferencePool:
                     free = np.flatnonzero(can_act[rows[s]])
                     if len(free):
                         selected = torch.as_tensor(free,device=u.device)
-                        choice = sample_gpu(out.act[selected],out.tile[selected],key[s][selected],self.temps)
+                        choice = sample_gpu(out.act[selected],out.tile[selected],key[s][selected],self.temps,
+                                            board=registry.is_board(runner))
                         intent.index_copy_(0,selected,choice)
                     memory.commit(runner,u[s],ix,state,intent.clamp_min(0))
             start = end
@@ -518,7 +537,7 @@ class InferencePool:
         return wire
 
 
-def _bank(env, jobs, complete):
+def _bank(env, jobs, complete, board=False):
     """Each row owns one current and one staged game. Terminal metadata is old,
     while the returned packet and state hash already belong to the staged game.
     """
@@ -558,7 +577,7 @@ def _bank(env, jobs, complete):
     for i,job in enumerate(current):
         begin(i,job)
     staged = [stage(i) for i in range(n)]
-    batch = env.pack_v4()
+    batch = env.pack_v4(board=board)
     if batch.fault.any():
         raise RuntimeError('Initial observation fault')
     left = len(jobs)
@@ -568,7 +587,7 @@ def _bank(env, jobs, complete):
         plays += wire[:,:,0] != 0
         keys[:,2] += 1
         live = owners[:n] >= 0
-        stale = _step(env, batch, frame, wire, live)
+        stale = _step(env, batch, frame, wire, live, board=board)
         plays -= stale.T
         stale_counts += stale.T
         slots = wire[:,:,0]
@@ -642,12 +661,14 @@ def _anchor_matches(cfg, path, expected, update):
         sha = digest(p)
         if sha != doc['npz_sha256'] or entries and sha != expected:
             raise ValueError('Evaluation policy changed during training')
-        entries.append(dict(path=str(p), manifest=digest(meta), sha256=sha,
+        entries.append(dict(path=str(p), manifest=digest(meta), sha256=sha, architecture=doc['profile'],
                             observation=asdict(view)))
         views.append(view)
         policies.append(dict(name=f'{cfg.eval_temperature}@{p.name}', npz_sha256=sha,
                              architecture=doc['profile'], layout_sha256=doc.get('layout_sha256')))
     protocol = match_protocol(views)
+    protocol.update(packet_protocol([cfg.profile, *(p['architecture'] for p in policies)]))
+    board = 'actor_input' in protocol
     filters = {key: cfg.pool not in ('fixed','classic6') if getattr(cfg,key) is None
                else getattr(cfg,key) for key in ('exclude7','exclude8')}
     rng = np.random.default_rng(cfg.eval_seed)
@@ -672,19 +693,29 @@ def _anchor_matches(cfg, path, expected, update):
             n = len(block)
             with vector(n, workers=min(16,n), seed=cfg.eval_seed,
                         command_delay_ticks=views[0].command_delay_ticks) as env:
-                bank = _bank(env, block, complete)
+                bank = _bank(env, block, complete, board)
                 lane = heuristic_bot.DelayedLane(2*n) if bot else None
+                lane_delay = OpeningReaction() if bot and board else None
+                public = None
                 state = next(bank)
                 while state is not None:
                     frame,owners,keys,memory = state
                     if bot:
+                        bot_words = frame.packed
+                        if lane_delay is not None:
+                            # The heuristic reads V4 entities. Query the same
+                            # pre-submit state and give it the same 5-tick delay.
+                            public = env.pack_v4(out=public)
+                            if public.fault.any():
+                                raise RuntimeError('Heuristic observation fault')
+                            bot_words = lane_delay.push(public.packed).packed
                         rows = np.flatnonzero(owners == 1)
                         # Reset the bot on the blank decision, before the first real observation.
                         fresh = rows[keys[rows, 2] == 0]
                         if fresh.size:
                             lane.reset(fresh)
                         def respond(wire):
-                            wire[rows] = lane.step(frame.packed[rows],rows)
+                            wire[rows] = lane.step(bot_words[rows],rows)
                         wire = pool.act(frame,np.where(owners==1,-1,owners),keys,memory,cpu_seats=respond)
                     else:
                         wire = pool.act(*state)
@@ -710,10 +741,10 @@ def _anchor_matches(cfg, path, expected, update):
     return row
 
 
-def _series(env, queue, complete):
+def _series(env, queue, complete, board):
     # Only this bank drains at a cohort boundary. Its peer can keep stepping.
     for chunk in queue:
-        yield from _bank(env,chunk,complete)
+        yield from _bank(env,chunk,complete,board)
 
 
 @torch.inference_mode()
@@ -727,6 +758,11 @@ def play_pooled(entries, jobs, settings, complete, stopping=None):
     protocol = match_protocol(views)
     if not jobs:
         return
+    def architecture(entry):
+        if 'architecture' in entry:
+            return entry['architecture']
+        return json.loads(Path(entry['path']).with_suffix('.json').read_bytes())['profile']
+    board = bool(packet_protocol(architecture(e) for e in entries))
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         pool = InferencePool(entries,{'recurrent_cuda_graphs':True, **settings})
@@ -755,7 +791,7 @@ def play_pooled(entries, jobs, settings, complete, stopping=None):
                 for i,(q,n) in enumerate(zip(queues,sizes)):
                     env = stack.enter_context(vector(n,workers=min(n,(workers+i)//nb),
                         seed=settings['seed'],command_delay_ticks=protocol['command_delay_ticks']))
-                    bank = _series(env,q,complete)
+                    bank = _series(env,q,complete,board)
                     pending.append((bank,None))
                 if nb == 1:
                     state = next(bank)
