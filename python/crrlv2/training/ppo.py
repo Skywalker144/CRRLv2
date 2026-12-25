@@ -128,14 +128,19 @@ def entropy(lp, legal):
     return -(x.exp()*x).sum(-1)/legal.sum(-1).clamp_min(2).float().log()
 
 
-def chain_card_entropy(raw, opt, weights, free, count):
+def conditional_card_logp(raw, opt):
     """Same capped scores as the policy, but no gradient via WAIT/ability centering."""
     raw = torch.cat((raw[...,:1].detach(),raw[...,1:5],raw[...,5:].detach()),-1)
     mask = torch.cat((torch.ones_like(opt[...,:1]),opt),-1)
     act,_ = centered_soft_cap(raw,mask,ACTION_CAP,penalty=False)
-    cards = opt[...,:4]
-    h = entropy(_logp(act[...,1:5],cards),cards)
-    return mean(weights.sum(-1)*h*(cards.sum(-1)>=2),free,count)
+    return _logp(act[...,1:5], opt[...,:4])
+
+
+def uniform_card_kl(logp, cards):
+    """KL(U_legal || conditional cards) / log(k), zero for k < 2."""
+    k = cards.sum(-1).float().clamp_min(2)
+    cross = -logp.masked_fill(~cards, 0.).sum(-1) / k
+    return ((cross - k.log()) / k.log()).clamp_min(0.)
 
 
 @torch.no_grad()
@@ -149,7 +154,7 @@ def ev_sums(logits, targets, mask):
 
 def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0., clip_ratio=.2, ppo_log_ratio_limit=15.,
              full_elixir_leak_weight=0., full_elixir_threshold=9.5, elixir_play_probs=MANA_PLAY_PROBS,
-             ppo_z_weight=.001, wait_entropy_weight=0., card_entropy_weight=.006):
+             ppo_z_weight=.001, wait_entropy_weight=0., card_entropy_weight=0., card_uniform_kl_weight=.002):
     opt, tile = legal_masks(b['packed'])
     valid, free, play, card = masks(b, opt)
     lp = logps(out, opt, tile)
@@ -175,9 +180,18 @@ def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0., clip_ratio
         gate_lp = torch.stack((lp[0][..., 0], lp[0][..., 1:].logsumexp(-1)), -1)
         gate_h = -(gate_lp.exp()*gate_lp).sum(-1)/math.log(2.)
         loss = loss-wait_entropy_weight*mean(gate_h, free, n[FREE])
-    if isinstance(card_entropy_weight,torch.Tensor) or card_entropy_weight:
-        terms['chain_card_entropy'] = chain_card_entropy(out.act_raw,opt,w,free,n[FREE])
-        loss = loss-card_entropy_weight*terms['chain_card_entropy']
+    use_entropy = isinstance(card_entropy_weight, torch.Tensor) or card_entropy_weight
+    use_kl = isinstance(card_uniform_kl_weight, torch.Tensor) or card_uniform_kl_weight
+    if use_entropy or use_kl:
+        cards = opt[..., :4]
+        conditional = conditional_card_logp(out.act_raw, opt)
+        mass = w.sum(-1) * (cards.sum(-1) >= 2)
+        if use_entropy:
+            terms['chain_card_entropy'] = mean(mass*entropy(conditional, cards), free, n[FREE])
+            loss = loss - card_entropy_weight*terms['chain_card_entropy']
+        if use_kl:
+            terms['weighted_card_uniform_kl'] = mean(mass*uniform_card_kl(conditional, cards), free, n[FREE])
+            loss = loss + card_uniform_kl_weight*terms['weighted_card_uniform_kl']
     if ema is not None:
         terms['magnet'] = emagnet_fwd(ema, lp, free, n[FREE])
         loss = loss+alpha*terms['magnet']
