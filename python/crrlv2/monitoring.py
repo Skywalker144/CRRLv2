@@ -12,8 +12,12 @@ from .env.engine import OpeningReaction, vector
 from .env.schema import OPENING_TICKS
 from .eval_suite import check_seeds
 from .evaluation import _step
+from .models import registry
+from .models.apex_deploy import temperatures
 from .models.distribution import expectation
 from .models.recurrent_state import action_echo
+from .models.symmetry import even_hands
+from .policy import distribution, legal_masks
 from .training.auxiliary import BeliefDelay, belief_labels, BELIEFS
 
 
@@ -35,6 +39,23 @@ def _bins(values, valid, cuts, labels):
     return {name: valid & (indices == i) for i,name in enumerate(labels)}
 
 
+def _centerline(raw, obs, temperature):
+    """Compare P(x=9 | even building, symmetric history) before/after evaluation sharpening."""
+    u = obs.flatten(0, 1)
+    z = distribution(raw.flatten_time(), u, penalty=False).tile
+    playable, _ = legal_masks(u)
+    legal = even_hands(u) & playable[:, :4] & raw.symmetric.reshape(-1, 1)
+    if temperature == 0:
+        ties = z == z.amax(-1, keepdim=True)
+        p = ties / ties.sum(-1, keepdim=True)
+    else:
+        p = (z / temperature).softmax(-1)
+    def middle(x):
+        return x[..., 9::18].sum(-1).view(*obs.shape[:2], 4)
+    return dict(even_slots=legal.view(*obs.shape[:2], 4),
+                centerline=middle(z.softmax(-1)), centerline_eval=middle(p))
+
+
 def analyze(a):
     """Inputs have axes [physical seat, decision, ...]. A seat has a single episode."""
     valid = a['valid'].astype(bool)
@@ -45,6 +66,12 @@ def analyze(a):
     # refer to submission time, including when it crosses a stage boundary.
     value_stages = _bins(seconds+.25,valid,[60,120],['early','middle','late'])
     result = dict(valid_decisions=int(valid.sum()), belief_decisions=int(belief.sum()))
+    if 'even_slots' in a:
+        slots = a['even_slots'] & valid[..., None]
+        before = a['centerline'][slots]
+        after = a['centerline_eval'][slots]
+        result['symmetric_even_buildings'] = dict(slots=int(slots.sum()), train=_mean(before),
+                                                   evaluation=_mean(after), delta=_mean(after-before))
     if 'self_cycle_pred' in a:
         target = a['self_cycle']
         known = valid & (target >= 0)
@@ -127,6 +154,8 @@ def fixed_probe(cfg, actor, critic):
     rng = np.random.default_rng(seed)
     device = next(actor.parameters()).device
     delay = OpeningReaction()
+    board_delay = OpeningReaction() if registry.is_board(actor) else None
+    board = None
     labels = BeliefDelay(n//2)
     lane = heuristic_bot.DelayedLane(2*n)
     state = actor.initial_state(2*n,device)
@@ -144,6 +173,14 @@ def fixed_probe(cfg, actor, critic):
         public = env.pack_v4()
         for step in range(1600):
             frame = delay.push(public.packed)
+            # Both seats remain controlled by the V4 bot. The board policy
+            # observes the very same public time through a separate delay.
+            actor_words = frame.packed
+            if board_delay is not None:
+                board = env.pack_v4(board=True, out=board)
+                if board.fault[active].any():
+                    raise RuntimeError('Fixed probe board observation fault')
+                actor_words = board_delay.push(board.packed).packed
             private = env.pack_v4(include_privileged=True)
             if public.fault[active].any() or private.fault[active].any():
                 raise RuntimeError('Fixed probe observation fault')
@@ -154,9 +191,9 @@ def fixed_probe(cfg, actor, critic):
             # Policy inputs consist only of public packets and our own intent history.
             wire = lane.step(frame.packed,rows).reshape(2,n,2)
             wire[:,~active] = 0
-            signature.update(frame.packed.tobytes())
+            signature.update(actor_words.tobytes())
             signature.update(wire.tobytes())
-            chunks.append((frame.packed,wire.reshape(-1,2),pair.copy(),truth,active.copy()))
+            chunks.append((actor_words,wire.reshape(-1,2),pair.copy(),truth,active.copy()))
             _step(env,public,frame,wire,active)
             stop = active & public.meta['done'].astype(bool)
             winners[stop] = public.meta['winner'][stop]
@@ -180,6 +217,8 @@ def fixed_probe(cfg, actor, critic):
             z = values.win_loss.reshape(n,-1)
             data = dict(valid=valid,tick=obs[...,177],rate=(obs[...,384] & -65536).view(torch.float32)*3,
                         critic_value=torch.cat([v,-v]),outcome=torch.cat([z,-z]).sigmoid(),**targets)
+            if board_delay is not None:
+                data.update(_centerline(raw, obs, temperatures(cfg.eval_temperature)[2]))
             if raw.value_logits is not None:
                 data['value'] = expectation(raw.value_logits.float()).clamp(-1,1)
             if raw.opp_deck_logits is not None:
