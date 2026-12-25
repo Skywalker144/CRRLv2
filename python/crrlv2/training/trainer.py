@@ -102,6 +102,15 @@ def _policy_weights(actor):
     return {k: v.detach().cpu().numpy() for k, v in parameter_map(actor).items() if k in public}
 
 
+def shared_actor_weights(actor, public):
+    """Share the exact public tree except the arm's own initial WAIT bias."""
+    if public.keys() != public_parameter_keys(actor):
+        raise ValueError('Invalid shared policy layout')
+    own = host_params(actor)
+    bias = 'readout.wait.bias' if 'readout.wait.bias' in own else '4_heads/wait_bias'
+    return {**own, **public, bias: own[bias]}
+
+
 def _evaluate(folder, cfg, actor, update, opponent_sha, ladder_id=None):
     from ..evaluation import frozen_match
     file = folder/'eval_metrics.jsonl'
@@ -217,7 +226,7 @@ def _train(cfg, folder, updates, resume, weights, max_hours, stopping,
         opponent = Path(cfg.eval_opponent)
         hashes['eval_npz'] = cp.digest(opponent)
         hashes['eval_manifest'] = cp.digest(opponent.with_suffix('.json'))
-        check_opponent(opponent, cfg.observation)
+        check_opponent(opponent, cfg.observation, cfg.profile)
     if shared_init:
         shared, index = cp.load(shared_init, config=dict(profile=profile_name(cfg.profile),
                                 seed=cfg.seed), hashes=fingerprints(), mapped=True, verify_only=resume)
@@ -265,11 +274,7 @@ def _train(cfg, folder, updates, resume, weights, max_hours, stopping,
         del imported
     if shared_init and not resume:
         # Shared random policy and Critic. Each arm keeps its own optional heads and wait bias.
-        start = dict(shared['actor'])
-        if start.keys() != public_parameter_keys(actor):
-            raise ValueError('Invalid shared policy layout')
-        start['4_heads/wait_bias'] = np.full_like(start['4_heads/wait_bias'], cfg.wait_bias_init)
-        load_params(actor, {**host_params(actor), **start})
+        load_params(actor, shared_actor_weights(actor, shared['actor']))
         load_params(critic, shared['critic'])
         del shared
     actor.cuda()
