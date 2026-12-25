@@ -6,17 +6,20 @@ GRU_PROFILE = 'rs_10m_gru'
 GRU_WIDTH = 384
 GRU_WIDTHS = {GRU_PROFILE: GRU_WIDTH, 'rs_3m_gru': 160}
 ECHO_WIDTH = 7  # slot, tile, public id, cost, form, even, submitted (WAIT included)
-PROFILES = tuple(GRU_WIDTHS)
+BOARD_PROFILES = ('board_cnn', 'board_hybrid')
+PROFILES = tuple(GRU_WIDTHS) + BOARD_PROFILES
 
 
 def state_schema(profile):
+    if profile in BOARD_PROFILES:
+        return dict(h=[256], c=[256], occupancy=[32,18,8], ready=[], echo=[ECHO_WIDTH], orientation=[])
     grid = [32,18,G_CHANNELS]
     return dict(h_inv=[GRU_WIDTHS[profile]], g_prev=grid, g_ema_fast=grid, g_ema_slow=grid,
                 g_init=[], echo=[ECHO_WIDTH], orientation=[])
 
 
 def zero_state(profile, rows, device):
-    types = dict(g_init=torch.bool, echo=torch.int32, orientation=torch.int32)
+    types = dict(ready=torch.bool, g_init=torch.bool, echo=torch.int32, orientation=torch.int32)
     return {key:torch.zeros((rows,*shape), device=device, dtype=types.get(key,torch.float32))
             for key,shape in state_schema(profile).items()}
 
@@ -58,6 +61,9 @@ def mirror_state(state):
     if state is None:
         return None
     result = dict(state, orientation=-state['orientation'], echo=mirror_echo(state['echo']))
+    if 'occupancy' in state:
+        # LSTM and densities are already in the locked canonical view.
+        return result
     for key in ('g_prev','g_ema_fast','g_ema_slow'):
         result[key] = mirror_grid(state[key])
     return result
