@@ -497,6 +497,8 @@ struct BoardObserver {
     virtual void lost(int side, int id, int index, int chain_heir) noexcept = 0;
     virtual void harvest(int side, int unit_row) noexcept = 0;
     virtual void death(int side, int unit_row, bool own) noexcept = 0;
+    virtual void flash(int, int, int, int) noexcept {}
+    virtual void visible_death(const CharacterSlot&) noexcept {}
 protected:
     ~BoardObserver() = default;
 };
