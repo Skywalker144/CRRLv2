@@ -72,6 +72,46 @@ def compare_rollouts(x, y):
 
 
 @torch.no_grad()
+def test_live_resume_mixed_ages_and_terminal_boundary(models):
+    from crrlv2.training.league import League
+    from crrlv2.training.learner import host_params
+
+    cfg = RolloutConfig(4, 8, workers=2, bptt_steps=4, prepack=True)
+    league = League(cfg.seed, 4, deck_pool='classic6')
+    league.register(host_params(models[0]))
+    with Collector(*models, cfg, league=league) as col:
+        # One leg starts now. The other ends on the penultimate or final
+        # decision, leaving ages 0, 1 and 4 plus unfinished PFSP pairs.
+        for bank in col.banks:
+            advance(bank, (6055 - OPENING_TICKS)//5 - bank.index)
+            fresh = np.arange(league.n) % 2 == 0
+            for i in np.flatnonzero(fresh):
+                league._install(bank.env, int(i), bank.active[i])
+            bank.env.reset(env_mask=fresh)
+            for i in np.flatnonzero(fresh):
+                league._install(bank.env, int(i), bank.staged[i])
+            bank.decision.ravel()[fresh] = 0
+            bank.current = bank.env.pack_v4(**bank.options())
+        col.collect()
+        assert [set(b.decision.ravel()) for b in col.banks] == [{1, 4}, {0, 4}]
+        assert league.metrics()['max_fifo_len'] > 0
+        state, schedule = col.state_dict(), league.state_dict()
+        reference = col.collect()
+
+    def reopen():
+        other = League(cfg.seed, 4, deck_pool='classic6')
+        other.load_state_dict(schedule)
+        return Collector(*models, cfg, league=other, clocks=state['clocks'], banks=state['banks'])
+
+    with reopen() as restored:
+        compare_rollouts(reference, restored.collect())
+        assert restored.league.metrics() == league.metrics()
+    state['banks'][1]['hashes'][0] ^= np.uint64(1)
+    with pytest.raises(ValueError, match='battle state mismatch'):
+        reopen()
+
+
+@torch.no_grad()
 def test_multiple_opponents_and_reset(models):
     a, critic = models
     opponents = {3: a, 17: registry.build('rs_3m_gru', seed=777).cuda().eval()}
