@@ -4597,6 +4597,9 @@ struct BattleStepContext {
     void run_death(int16_t dying_slot, int32_t killer_id, int32_t cause_id, int32_t killing_side_hint = -2) noexcept {
         CharacterSlot& dying = st->characters[dying_slot];
         const UnitRow& u = eng.tables_->units[static_cast<size_t>(dying.unit_id)];
+        if (events && dying.has_hit_points && dying.hp.hit_points <= 0 &&
+            dying.state != GridEntityState::WAITING_TO_DEPLOY)
+            events->visible_death(dying);
         if (eng.cov != nullptr && dying.is_tower) {
             if (u.king) ++eng.cov->king_tower_destroyed;
             else ++eng.cov->princess_tower_destroyed;
@@ -7098,6 +7101,14 @@ struct BattleStepContext {
         AreaEffectState& ae = st->areas[as].state;
         ae.init(*eng.tables_, area_row_id, side, x, y, rebased, parent_id, follow_id);
         ae.cast_id = cast_id;
+        // The visible flash may outlive the area record, e.g. 1 ms Zap.
+        // Do not disclose arbitrary internal or placeholder area creation.
+        if (events && ar.life_duration_ms <= TICK_MS) {
+            const auto name = eng.tables_->str(ar.name);
+            if (name == "Zap" || name == "ElectroWizardZap" || name == "ElectroWizardHeroZap" ||
+                name == "Zap_EV1" || name == "Zap_EV1_SpawnAOE_medium")
+                events->flash(side & 1, area_row_id, x, y);
+        }
         holder_add(KIND_AREA_EFFECT, as);
         return as;
     }
