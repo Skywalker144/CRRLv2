@@ -33,11 +33,13 @@ def load_heads(path, actor):
             or tasks != sorted(set(tasks))):
         raise ValueError('Analysis heads do not match published Actor')
     model = registry.build(meta['profile'],mode=actor.model.mode,enabled_aux=tasks).eval().requires_grad_(False)
-    load_tensors(model, payload, {'aux/'+t for t in tasks})
+    public = registry.public_parameter_keys(model)
+    load_tensors(model, payload, set(registry.parameter_map(model)) - public)
     model.to(actor.device)
     with torch.no_grad():
-        for key in registry.public_parameter_keys(model):
-            model.p[key].copy_(actor.model.p[key])
+        dst, src = registry.parameter_map(model), registry.parameter_map(actor.model)
+        for key in public:
+            dst[key].copy_(src[key])
     actor.model = model
     return model.enabled_aux
 
@@ -59,7 +61,7 @@ def predictions(out, enabled, names):
     return result
 
 
-def placements(packet, act, tiles, temps):
+def placements(packet, act, tiles, temps, *, board=False):
     """P(card play) and P(location | card play) in board units, player at bottom."""
     legal, mask = extract_legal_masks(packet)
     if not legal[:4].any():
@@ -84,7 +86,12 @@ def placements(packet, act, tiles, temps):
             continue
         layer = layers[(int(packet[176]) >> (8+i)) & 1]
         if temps == GREEDY:
-            layer[np.where(mask[i], tiles[i], -np.inf).argmax()] += weight
+            z = np.where(mask[i], tiles[i], -np.inf)
+            if board:
+                tied = mask[i] & (z == z.max())
+                layer[tied] += weight / tied.sum()
+            else:
+                layer[z.argmax()] += weight
         else:
             z = torch.from_numpy(tiles[i]).float().masked_fill(~torch.from_numpy(mask[i]), -torch.inf)
             layer += weight*(z/temps[2]).softmax(0).numpy()
