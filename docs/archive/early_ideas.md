@@ -1,6 +1,6 @@
 # 早期研究想法归档
 
-当前优先级和待验证的问题见[研究备忘](NEXT_GOALS.md)。下文保留当时的假设和实现背景，供回查。
+当前优先级和待验证的问题见[研究备忘](../IDEAS.md)。下文保留当时的假设和实现背景，供回查。
 
 ## 1. 部分可观测长期记忆与信念表示
 - **跨帧循环记忆核（Z2 镜像等变 LSTM / GRU / SSM）**：
@@ -33,5 +33,5 @@
 - 可参考 `FirstLight-Zero` 与旧 `CRRL` 的经验，尝试直接将连续实体双线性投影至 **32×18 原生全分辨率棋盘** 并叠加 **Z2 对称空洞残差块（如 dilation 1/2/4）**，再做卡牌 FiLM 与落点打分；同时对比参数量（6M/10M vs 18M）与墙钟吞吐性价比。
 
 ## 5. 彻底去人工动作先验（Tier-0 探索）
-- 现有 [ppo.py](../python/crrlv2/training/ppo.py#L150-L160) 仍包含 `mana_prior_7way`、`full_mana_leak_kl` 与 `WAIT_BIAS_INIT = 2.75`，且在前 6,000 万帧内 `beta_prior = 0.04` 保持满强度；
+- 现有 [ppo.py](../../python/crrlv2/training/ppo.py) 仍包含 `mana_prior_7way`、`full_mana_leak_kl` 与 `WAIT_BIAS_INIT = 2.75`，且在前 6,000 万帧内 `beta_prior = 0.04` 保持满强度；
 - 可开设独立的去先验对照臂（移除上述人工先验，改用中性策略熵正则），检验记忆/世界模型在真正零动作先验下能否避免早期塌缩并收敛到更高上限。
