@@ -9,7 +9,7 @@ import torch
 
 from . import ppo, ppg, sequences
 from ..models.registry import parameter_map, load_parameters
-from .auxiliary import AUX_TASKS
+from .auxiliary import AUX_TASKS, AUX_WEIGHT_KEYS
 from .schedules import training_schedule
 from ..models.primitives import precision, BF16
 
@@ -238,9 +238,9 @@ class Learner:
         self.weights = {}
         for phase, options in (('ppo',self.loss_options),('ppg',self.ppg_options)):
             weights = {}
+            prefix = 'ppg_' if phase == 'ppg' else ''
             for key in sorted(AUX_TASKS):
-                prefix = phase+'_' if phase=='ppg' or key=='value' else ''
-                w = options.pop(prefix+key+'_weight',0.)
+                w = options.pop(prefix + AUX_WEIGHT_KEYS[key], 0.)
                 if w and (phase=='ppo' or ppg_every):
                     weights[key] = w
             if not getattr(actor,'enabled_aux',AUX_TASKS).issuperset(weights):
@@ -551,7 +551,8 @@ class Learner:
         before = self.rollbacks.copy()
         metrics = dict(actor_steps=0, ppg_steps=0, critic_steps=0, ppg_attempted=False,
                        ppg_kl_heads=[0., 0.], **sch)
-        metrics['card_entropy_weight'] = self.loss_options.get('card_entropy_weight',.006)
+        metrics['card_entropy_weight'] = self.loss_options.get('card_entropy_weight',0.)
+        metrics['card_uniform_kl_weight'] = self.loss_options.get('card_uniform_kl_weight',.002)
         metrics['wait_entropy_weight'] = self.loss_options.get('wait_entropy_weight',0.)
         metrics['tile_entropy_weight'] = metrics.pop('beta_tile')
         metrics['elixir_prior_kl_weight'] = metrics.pop('beta_prior')
