@@ -25,7 +25,7 @@ def _protocol(cfg):
                 observation=asdict(A1), **A1.versions, precision='bf16_compensated',
                 sampler=autoelo.SAMPLER, recurrent=autoelo.RECURRENT_EXECUTOR,
                 block=autoelo.BLOCK, abi={k:v for k,v in fingerprints().items() if k not in ('torch','algorithm')},
-                stratified_decks=True, classic6_mirrors=True)
+                stratified_decks=True, classic6_mirrors=True, **autoelo.packet_protocol([cfg.profile]))
 
 
 def _measure(folder, cfg, protocol, entries, edges, seed, pairs):
@@ -83,6 +83,7 @@ def calibrate(cfg, policies, work_dir, seed, pairs, dry_run=False):
     protocol = _protocol(cfg)
     names = [f'anchor{i}' for i in range(len(policies))]
     entries = _entries([f'{name}={path}' for name,path in zip(names,policies)])
+    autoelo.packet_protocol([cfg.profile, *(e['architecture'] for e in entries.values())])
     if len({e['sha256'] for e in entries.values()}) != len(entries) or len(entries) < cfg.elo_neighbors:
         raise ValueError('Supply distinct snapshots in order of increasing expected strength')
     edges = list(zip(names,names[1:]))
