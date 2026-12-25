@@ -1,4 +1,4 @@
-"""Reactive lane opponent for delayed Strict-S0 packets. All coordinates are seat-relative."""
+"""Reactive lane opponent for delayed Player View packets. All coordinates are seat-relative."""
 from functools import lru_cache
 from hashlib import sha256
 
@@ -56,7 +56,7 @@ class DelayedLane:
     def step(self, packed, rows):
         w = packed.view(np.uint32)
         if not (w[:, 178] & (1 << 20)).all():
-            raise ValueError('Heuristic requires native Strict Human-S0')
+            raise ValueError('Heuristic requires native Player View')
         # Slot order changes with position. Exclude invisible/untargetable units
         # from both snapshots, even when a coordinate remains in the wire format.
         valid = (w[:, 46:88] & 65536) != 0
