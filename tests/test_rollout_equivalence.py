@@ -19,7 +19,7 @@ def cfg():
     old = torch.are_deterministic_algorithms_enabled()
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
-    yield load_profile(ROOT/"configs/human_s0_smoke").rollout()
+    yield load_profile(ROOT/"configs/smoke").rollout()
     torch.use_deterministic_algorithms(old)
     torch.set_num_threads(threads)
 

@@ -158,7 +158,7 @@ def test_eval_override_contract(folder):
     settings = autoelo.load_evaluation(path)
     assert autoelo.EvalSpec.resolve(settings, arms) == autoelo.EvalSpec('fixed','hog-cycle',False,True)
     b['reaction_delay_ticks'] = 0
-    with pytest.raises(ValueError, match='Strict Human-S0'):
+    with pytest.raises(ValueError, match='Player View'):
         autoelo.EvalSpec.resolve(settings, arms)
     for seed in (97300,98301):
         with pytest.raises(ValueError, match='holdout'):
@@ -168,7 +168,7 @@ def test_eval_override_contract(folder):
 @pytest.mark.cuda
 def test_a1_cross_pool_and_suite(folder):
     profile = folder/'run.cfg'
-    profile.write_text(f'@include "{ROOT}/configs/human_s0_smoke/run.cfg"\n'
+    profile.write_text(f'@include "{ROOT}/configs/smoke/run.cfg"\n'
                        '[learner]\nwait_bias_init=0\nelixir_prior_kl_weight=0\nfull_elixir_leak_weight=0\nwait_entropy_weight=.01\ncard_entropy_weight=.01\n')
     exp = folder/'exp.cfg'
     exp.write_text('[experiment]\nupdates=1\nshared_init=true\n[arms]\nclassic=run.cfg\n')
