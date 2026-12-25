@@ -60,5 +60,8 @@ def distribution(raw, packed, *, penalty=True):
     even = ((packed[...,176,None] >> torch.arange(8,12,device=packed.device)) & 1).bool()
     tile, zt = centered_soft_cap(raw.tile_logits, tiles, TILE_CAP, even=even,
                                  zloss_thresh=6.5, penalty=penalty)
+    if getattr(raw, 'symmetric', None) is not None:
+        from .board_policy import average_reflections
+        tile = average_reflections(tile, tiles, even, raw.symmetric)
     return Policy(act, tile, raw.action_logits, za, zt, raw.value_logits, raw.opp_deck_logits,
                   raw.opp_cycle_logits, raw.opp_elixir_logits, raw.self_cycle_logits)
