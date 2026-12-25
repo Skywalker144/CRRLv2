@@ -131,8 +131,19 @@ class TerminalReplay:
 
     def state_dict(self):
         order = (np.arange(self._count) + self._head - self._count) % max(self.capacity, 1)
+        # Keep in-flight packets separate from the drawable FIFO. Flatten them
+        # into a single numeric block rather than thousands of checkpoint leaves.
+        games, packets, decisions = [], [], []
+        for slot, game in self._pending.items():
+            games.append((slot, game.episode_id, game.next_decision, game.is_self_play,
+                          game.blocked, len(game.saved)))
+            for sample in game.saved:
+                packets.append(sample['u'])
+                decisions.append(sample['decision_index'])
+        pending = dict(games=games, decisions=np.asarray(decisions, np.int64),
+                       packets=np.stack(packets) if packets else None)
         return dict(capacity=self.capacity, stride=self.stride, seed=self._seed,
-                    data={k: a[order] for k, a in self._data.items()})
+                    data={k: a[order] for k, a in self._data.items()}, pending=pending)
 
     def load_state_dict(self, state):
         if (state["capacity"], state.get("stride")) != (self.capacity, self.stride):
@@ -143,7 +154,20 @@ class TerminalReplay:
             self._allocate()
             for k, rows in data.items():
                 self._data[k][:n] = rows
+        pending = state['pending']
+        decisions, packets = pending['decisions'], pending['packets']
+        if len(decisions) != (0 if packets is None else len(packets)):
+            raise ValueError("Incomplete in-flight replay packets")
         self._pending.clear()
+        i = 0
+        for slot, episode, next_decision, sp, blocked, count in pending['games']:
+            if slot in self._pending or count < 0 or i + count > len(decisions) or (blocked and count):
+                raise ValueError("Invalid in-flight replay game")
+            saved = [dict(decision_index=decisions[j], u=packets[j].copy()) for j in range(i, i+count)]
+            self._pending[slot] = _Episode(episode, next_decision, sp, blocked, saved)
+            i += count
+        if i != len(decisions):
+            raise ValueError("Unassigned in-flight replay packets")
         self._count, self._head, self._seed = n, n % self.capacity, int(state["seed"])
 
 
