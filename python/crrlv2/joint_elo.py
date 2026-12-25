@@ -239,6 +239,7 @@ def measure_joint(cfg, folder, candidate, update, rows, expected_id):
             prior_digest = doc.pop('digest')
         else:
             zero = _entries([f"origin={_policy(directory,0)}",f"candidate={candidate}"])['origin']
+            autoelo.packet_protocol([cfg.profile, zero['architecture']])
             if zero['update']!=0:
                 raise ValueError('Invalid initial Elo snapshot')
             origin = ref['origin'] if ref else zero['sha256']
@@ -271,6 +272,7 @@ def measure_joint(cfg, folder, candidate, update, rows, expected_id):
             current = dict(update=u,sha256=cp.digest(path),manifest=cp.digest(path.with_suffix('.json')))
             metadata = json.loads(path.with_suffix('.json').read_bytes())
             observation_from_manifest(metadata)
+            autoelo.packet_protocol([cfg.profile, metadata['profile']])
             if (metadata['update']!=u or metadata['npz_sha256']!=current['sha256']
                     or u in history and history[u]['actor_sha256']!=current['sha256']):
                 raise ValueError('Bot and Elo snapshots differ')
