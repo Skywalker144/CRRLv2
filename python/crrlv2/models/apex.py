@@ -21,6 +21,7 @@ class ActorOutput:
     opp_deck_logits: torch.Tensor | None = None
     opp_cycle_logits: torch.Tensor | None = None
     opp_elixir_logits: torch.Tensor | None = None
+    self_cycle_logits: torch.Tensor | None = None
 
     def flatten_time(self):
         return ActorOutput(**{k:x.flatten(0,1) for k,x in vars(self).items() if x is not None})

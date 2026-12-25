@@ -18,6 +18,7 @@ class Policy:
     opp_deck_logits: torch.Tensor | None
     opp_cycle_logits: torch.Tensor | None
     opp_elixir_logits: torch.Tensor | None
+    self_cycle_logits: torch.Tensor | None
 
 
 def legal_masks(u):
@@ -60,4 +61,4 @@ def distribution(raw, packed, *, penalty=True):
     tile, zt = centered_soft_cap(raw.tile_logits, tiles, TILE_CAP, even=even,
                                  zloss_thresh=6.5, penalty=penalty)
     return Policy(act, tile, raw.action_logits, za, zt, raw.value_logits, raw.opp_deck_logits,
-                  raw.opp_cycle_logits, raw.opp_elixir_logits)
+                  raw.opp_cycle_logits, raw.opp_elixir_logits, raw.self_cycle_logits)
