@@ -23,17 +23,17 @@ SECTIONS = {
                 'max_grad_norm adam_beta1 adam_beta2 adam_epsilon adam_weight_decay ppo_log_ratio_limit '
                 'tile_decay_end_frames wait_bias_init elixir_prior_kl_weight elixir_prior_kl_floor '
                 'elixir_play_prob_5 elixir_play_prob_7 elixir_play_prob_9 elixir_play_prob_9_65 elixir_play_prob_10 '
-                'full_elixir_leak_weight full_elixir_threshold wait_entropy_weight card_entropy_weight '
+                'full_elixir_leak_weight full_elixir_threshold wait_entropy_weight card_entropy_weight card_uniform_kl_weight '
                 'lr_peak lr_floor lr_hold_fraction critic_lr_mult tile_entropy_weight tile_entropy_mid_ratio '
                 'tile_entropy_end_ratio tile_knot_fraction clip_ratio ppo_joint_kl_limit '
                 'ppo_action_kl_limit ppo_tile_kl_limit ppg_action_kl_limit ppg_tile_kl_limit '
-                'ppo_value_weight ppo_z_weight critic_main_weight critic_win_loss_weight critic_win_loss_floor '
+                'actor_value_weight ppo_z_weight critic_main_weight critic_win_loss_weight critic_win_loss_floor '
                 'critic_win_loss_self_play_only gamma '
-                'ppg_action_kl_weight ppg_tile_kl_weight ppg_value_weight ppg_z_weight '
+                'ppg_action_kl_weight ppg_tile_kl_weight ppg_actor_value_weight ppg_z_weight '
                 'ppg_opp_deck_weight ppg_opp_cycle_weight ppg_opp_elixir_weight'),
     'league': ('self_play_frac pfsp_prior_pairs pfsp_score_decay pfsp_matchup_decay pfsp_reuse_pairs '
                'history_limit milestone_limit milestone_every_updates snapshot_every '
-               'max_pending_pairs_per_slot max_pair_age_updates'),
+               'max_pending_pairs_per_queue max_pair_age_updates'),
     'magnet': 'emagnet_weight emagnet_decay',
 }
 
