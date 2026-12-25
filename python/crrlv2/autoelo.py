@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from .evaluation import (BLOCK, RECURRENT_BLOCK, RECURRENT_EXECUTOR, SAMPLER,
-                         play_pooled, summary_counts)
+                         packet_protocol, play_pooled, summary_counts)
 from .env.decks import CLASSIC6, POOLS, fixed, sample_pair
 from .env.schema import Observation, match_protocol
 from .publication import observation_from_manifest
@@ -45,6 +45,7 @@ class EvalSpec:
         views = [Observation(**{k:c[k] for k in asdict(Observation()) if k in c}) for c in configs]
         if views:
             match_protocol(views)
+            packet_protocol(c['profile'] for c in configs if 'profile' in c)
         explicit = settings.get('eval_pool')
         if explicit and len(set(views)) > 1:
             raise ValueError('Cross-pool evaluation requires identical Observation contracts')
@@ -447,6 +448,7 @@ def _matches(folder,entries,edges,finals,cfg,rules,stopping,*,edge_pairs=None):
     ids = {name:i for i,name in enumerate(names)}
     views = [Observation(**e['observation']) for e in entries.values()]
     protocol = match_protocol(views)
+    protocol.update(packet_protocol(e['architecture'] for e in entries.values()))
     common = dict(diagnostics_version=2, abi=fingerprints(), engine=cp.digest(library()), **views[0].versions, **protocol, rules=rules,
                   seed=cfg['seed'], temperature=cfg['temperature'], precision=cfg['precision'],
                   sampler=SAMPLER, block=BLOCK, stratified_decks=cfg['stratified_decks'])
@@ -585,6 +587,7 @@ def run_autoelo(work_dir=None, config=None, dry_run=False, *, plan=None, stoppin
 
 def rate_policies(folder, entries, edges, finals, settings, rules, protocol, *,
                   stopping=None, plot=None):
+    protocol = {**protocol, **packet_protocol(e['architecture'] for e in entries.values())}
     with lease(folder):
         measured = _matches(folder,entries,edges,finals,settings,rules,stopping)
         if measured is None:
