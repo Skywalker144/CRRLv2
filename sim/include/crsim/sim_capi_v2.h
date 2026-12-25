@@ -506,7 +506,7 @@ CRSIM_V2_API uint64_t crsim_v2_vecenv_get_env_state_hash(
 // oracle_mode: 0=none, 1=H1 dense [rows,4,576,4] u32, 3=H2-Card [C,cap_cards,576,4] u32
 // flags: bit0=include_privileged, bit1=enable_oracle, bit2=single_seat_public, bit3=single_seat_red (bits 2/3 reserved for battle)
 //        bit4=per-seat Ghost Drop (layout 2 only), append drop[2*i+s] to first_side[N].
-//        bit5=Strict Human-S0 (public, no Oracle, no Drop, forces H0).
+//        bit5=Player View (public, no Oracle, no Drop, forces H0).
 #define CRSIM_V4_STRICT_HUMAN (1u << 5)
 typedef struct CrSimV4Out {
     uint32_t struct_size, schema_major, schema_minor, layout;

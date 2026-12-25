@@ -1630,7 +1630,7 @@ class CrSimVecEnvV2:
         if privileged and not self.include_privileged:
             raise ValueError("Privileged request on a public-only handle")
         if strict_human_obs and (privileged or oracle_mode or drop is not None):
-            raise ValueError("Strict Human-S0 requires public H0 without Oracle or Drop")
+            raise ValueError("Player View requires public H0 without Oracle or Drop")
         if out is None:
             out = V4Batch(self.num_envs, n_chip=n_chip, layout=layout, oracle_mode=oracle_mode)
         elif (out.n_env, out.n_chip, out.layout, out.oracle_mode) != (
