@@ -174,7 +174,7 @@ def test_cuda_base_resume_twins(folder,extra_heads):
     run(left)
     shutil.copytree(left,right)
     for folder in (left,right):
-        assert 'new-games' in run(folder,'--resume')
+        assert 'live-games' in run(folder,'--resume')
         row = json.loads((folder/'metrics.jsonl').read_text().splitlines()[-1])
         assert not row['collector']['faults'] and not row['collector']['nonfinite']
         learn = row['learn']
