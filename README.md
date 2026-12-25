@@ -41,8 +41,9 @@ bash scripts/run.sh plot "$RUN"
 
 - 三套正式配置共享 3M 配方，按卡组池分别定级。默认 [baseline](configs/baseline/run.cfg) 从 900 套标准训练卡组独立均匀抽取，覆盖 124 张基础卡。[baseline_classic6](configs/baseline_classic6/run.cfg) 使用六套经典卡组，[baseline_xbow](configs/baseline_xbow/run.cfg) 固定速弩镜像。
 - 每次调用默认最多 9 小时，`updates = 0` 解除轮数限制。每轮最多 98,304 个学习席决策。[smoke](configs/smoke/run.cfg)、`human_s0_smoke` 和 `exp_smoke` 仅用于小规模训练、协议门禁和多臂流程验收。
-- `--updates` 与 `--max-hours` 只限制本次追加预算，先到者生效。收到 SIGINT 或 SIGTERM 后尽量完成当前轮再保存。只向已登记的训练主进程发送信号。
-- `--resume` 校验生效配置、来源、引擎、算法和 PyTorch 身份，恢复参数、启用的优化器、随机流、时钟、联赛及已完赛回放。未结束的对局重开。跨机续训还要核对 `provenance/` 里的源码摘要。
+- `--updates` 与 `--max-hours` 只限制本次追加预算，先到者生效。`--resume --max-hours 0` 可取消这次续训的墙钟限制，轮数和总帧数上限仍有效。收到 SIGINT 或 SIGTERM 后尽量完成当前轮再保存。只向已登记的训练主进程发送信号。
+- `--resume` 校验生效配置、来源、引擎、算法和 PyTorch 身份。除模型、优化器与随机流外，还恢复双 Bank 中的未完对局、双方记忆、延迟观测与标签、换边配对和在途回放。每局重建后校验引擎状态，核对失败即停止。跨机续训还要核对 `provenance/` 里的源码摘要。
+- 旧版 `new-games` 断点没有保存未完对局，不能在新版中连续续训。既有发布权重可继续用于评测与试玩。存档内容见[基线说明](docs/BASELINE.md#断点与续训)。
 - `--weights <策略.npz>` 只为同布局的新实验导入公开参数，保留原等待偏置。辅助头、Critic 和优化器独立初始化。当前只接受新版断点和 `crrlv2_policy_v5`，旧实验按各自存档复查。
 
 | 输出 | 内容 |
