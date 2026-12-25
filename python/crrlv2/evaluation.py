@@ -429,7 +429,7 @@ class _RecurrentExecutor:
 
 
 def recurrent_signature(model, precision, temps):
-    return model.cfg.name,model.observation,precision,tuple(temps)
+    return model.cfg.name,model.observation,precision,tuple(temps),getattr(model.cfg, 'click_feedback', False)
 
 
 class InferencePool:

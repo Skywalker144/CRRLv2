@@ -17,7 +17,7 @@ def observation_from_manifest(doc):
     if (not isinstance(doc, dict) or doc.get('format') != ACTOR_FORMAT
             or doc.get('profile') not in registry.PROFILES):
         raise ValueError(f'Expected a {ACTOR_FORMAT} policy')
-    expected = contract(doc['profile'])
+    expected = contract(doc['profile'], **registry.layout_options(doc['profile'], doc.get('layout_sha256')))
     if (set(doc) != set(expected) | {'update','npz_sha256'}
             or any(doc[k] != v or type(doc[k]) is not type(v) for k,v in expected.items())
             or not isinstance(doc['npz_sha256'],str) or len(doc['npz_sha256']) != 64
@@ -69,7 +69,8 @@ class ResearchPolicy:
         if actual != doc['npz_sha256'] or expected_sha is not None and actual != expected_sha:
             raise ValueError('Actor archive SHA-256 mismatch')
         self.manifest = doc
-        self.model = registry.build(doc['profile'], mode=mode, enabled_aux=()).eval().requires_grad_(False)
+        options = registry.layout_options(doc['profile'], doc['layout_sha256'])
+        self.model = registry.build(doc['profile'], mode=mode, enabled_aux=(), **options).eval().requires_grad_(False)
         load_tensors(self.model, payload, registry.public_parameter_keys(self.model))
         self.device = torch.device(device)
         self.model.to(self.device)

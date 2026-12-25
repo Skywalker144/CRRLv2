@@ -34,9 +34,9 @@ def _archive(actor, keys):
     return buf.getvalue()
 
 
-def contract(profile):
+def contract(profile, *, click_feedback=None):
     return dict(format=ACTOR_FORMAT, profile=profile, architecture=profile,
-                contract=CONTRACT, layout_sha256=registry.layout_digest(profile),
+                contract=CONTRACT, layout_sha256=registry.layout_digest(profile, click_feedback=click_feedback),
                 state_schema=registry.state_schema(profile), **asdict(registry.A1), **registry.A1.versions)
 
 
@@ -62,7 +62,8 @@ def export_actor(path, actor, *, update):
     if params != public | heads:
         raise ValueError('Unexpected policy parameter layout')
     payload = _archive(actor, public)
-    doc = dict(contract(actor.cfg.name), update=update, npz_sha256=sha256(payload).hexdigest())
+    doc = dict(contract(actor.cfg.name, click_feedback=getattr(actor.cfg, 'click_feedback', None)),
+               update=update, npz_sha256=sha256(payload).hexdigest())
     # Analysis stays out of Elo, PFSP and inference-only archives. Publish the
     # manifest last so a reader can never silently pair heads with another run.
     target = path.parent.parent/'analysis_heads'/path.name

@@ -96,13 +96,26 @@ def public_parameter_keys(model):
     return frozenset(public_shapes(model))
 
 
-def layout_digest(model):
+def layout_digest(model, *, click_feedback=None):
     name = profile_name(model)
     spec = dict(profile=name, public=public_shapes(name), dtype='float32',
                 state=state_schema(name), semantics='strict-d20-r5-open80-joint-v2')
     if is_board(name):
         spec['semantics'] = 'player-board-1-d20-r5-open80-rope64-probability'
+        if click_feedback is None:
+            click_feedback = getattr(getattr(model, 'cfg', None), 'click_feedback', True)
+        if click_feedback:
+            spec['semantics'] += '-click1'
     return sha256(json.dumps(spec,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+
+def layout_options(profile, digest):
+    """A published board policy keeps the click semantics it was trained with."""
+    if digest == layout_digest(profile):
+        return {}
+    if is_board(profile) and digest == layout_digest(profile, click_feedback=False):
+        return dict(click_feedback=False)
+    raise ValueError('Incompatible policy layout')
 
 
 def expand_frozen_weights(model):

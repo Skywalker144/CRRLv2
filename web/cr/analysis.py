@@ -32,7 +32,8 @@ def load_heads(path, actor):
             or any(not isinstance(t,str) or 'aux/'+t not in AUX_KEYS for t in tasks)
             or tasks != sorted(set(tasks))):
         raise ValueError('Analysis heads do not match published Actor')
-    model = registry.build(meta['profile'],mode=actor.model.mode,enabled_aux=tasks).eval().requires_grad_(False)
+    options = registry.layout_options(meta['profile'], actor.manifest['layout_sha256'])
+    model = registry.build(meta['profile'],mode=actor.model.mode,enabled_aux=tasks,**options).eval().requires_grad_(False)
     public = registry.public_parameter_keys(model)
     load_tensors(model, payload, set(registry.parameter_map(model)) - public)
     model.to(actor.device)
@@ -64,6 +65,7 @@ def predictions(out, enabled, names):
 def placements(packet, act, tiles, temps, *, board=False):
     """P(card play) and P(location | card play) in board units, player at bottom."""
     legal, mask = extract_legal_masks(packet)
+    legal &= act[1:] > -1e8  # the player may have just clicked a still-lit slot
     if not legal[:4].any():
         return 0., []
     if temps == GREEDY:

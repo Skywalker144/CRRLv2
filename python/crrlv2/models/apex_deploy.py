@@ -137,6 +137,7 @@ def load_static_table(path: str | Path, expected_sha256: str | None = None) -> n
 def sample_logits(packet, act, tiles_logits, temps, rng_state, *, board=False):
     temps = temperatures(temps)
     legal, tiles = extract_legal_masks(packet)
+    legal &= act[1:] > -1e8  # same one-step policy exclusions as GPU sampling
     next_state, draw_seed = _splitmix64(int(rng_state) & _U64)
     if temps == GREEDY:
         # Retain the learned WAIT probability. Only conditional choices are greedy.
