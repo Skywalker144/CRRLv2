@@ -43,7 +43,7 @@ class ApexConfig:
             object.__setattr__(self, key, value)
 
 
-AUX_DIMS = dict(value=51, opp_deck=124, opp_cycle=124*5, opp_elixir=21)
+AUX_DIMS = dict(value=51, opp_deck=124, opp_cycle=124*5, opp_elixir=21, self_cycle=6)
 AUX_KEYS = frozenset('aux/'+key for key in AUX_DIMS)
 WAIT_BIAS_INIT = 0.
 

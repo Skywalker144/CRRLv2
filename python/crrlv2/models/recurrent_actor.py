@@ -96,7 +96,9 @@ class RecurrentActor(ActorBackbone):
                 scale = .5/math.sqrt(math.prod(shape[:-1]))
                 w = torch.from_numpy((rng.standard_normal(shape)*scale).astype(np.float32))
             weights[key] = nn.Parameter(w)
-        for key in sorted(self.enabled_aux):
+        # Append the new head after the original draws so its ablation
+        # preserves every shared parameter and the value initialization.
+        for key in sorted(self.enabled_aux, key=lambda k: (k == 'self_cycle', k)):
             shape = (self.cfg.d_plan, AUX_DIMS[key])
             w = rng.standard_normal(shape).astype(np.float32) * (.25/math.sqrt(shape[0]))
             weights['aux/'+key] = nn.Parameter(torch.from_numpy(w))
@@ -183,7 +185,7 @@ class RecurrentActor(ActorBackbone):
 
     def forward(self, obs, state, prev_actions, reset_mask, enabled_aux=()):
         if obs.ndim != 3 or obs.shape[-1] != 3712 or obs.dtype not in (torch.int32,torch.uint32):
-            raise ValueError('Expected [batch,time,3712] Strict Human-S0 observations')
+            raise ValueError('Expected [batch,time,3712] Player View observations')
         b,k = obs.shape[:2]
         if not k or prev_actions.shape != (b,k,7) or reset_mask.shape != (b,k):
             raise ValueError('Invalid recurrent input')

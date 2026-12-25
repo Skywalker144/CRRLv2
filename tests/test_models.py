@@ -39,7 +39,7 @@ def test_actor(inputs,profile):
     reset=torch.ones(b,1,dtype=torch.bool,device=u.device)
     raw,next_state=model(u[:,None],state,state['echo'][:,None],reset,AUX_DIMS)
     for key,shape in dict(action=(7,),tile=(4,576),value=(51,),opp_deck=(124,),
-                          opp_cycle=(124,5),opp_elixir=(21,)).items():
+                          opp_cycle=(124,5),opp_elixir=(21,),self_cycle=(6,)).items():
         x=getattr(raw,key+'_logits')
         assert x.shape==(b,1,*shape) and x.isfinite().all()
     assert next_state.keys()==state.keys()
@@ -60,6 +60,13 @@ def test_actor(inputs,profile):
         q,_=registry.step(pure,u)
         assert torch.equal(p.act,q.act) and torch.equal(p.tile,q.tile)
         assert all(v is None for k,v in vars(q).items() if k.endswith('_logits'))
+
+
+def test_self_cycle_ablation_preserves_initialization():
+    base = registry.build('rs_3m_gru', seed=642, enabled_aux=AUX_DIMS.keys() - {'self_cycle'})
+    extra = registry.build('rs_3m_gru', seed=642, enabled_aux=AUX_DIMS)
+    assert set(extra.p) - set(base.p) == {'aux/self_cycle'}
+    assert all(torch.equal(x, extra.p[k]) for k, x in base.p.items())
 
 
 def test_phase_exclusive_head_unchanged():
