@@ -88,6 +88,7 @@ class TrainConfig:
     ppo_tile_kl_limit: float = .090
     ppo_z_weight: float = .001
     actor_value_weight: float = .02
+    self_cycle_weight: float = .01
     opp_deck_weight: float = .02
     opp_cycle_weight: float = .03
     opp_elixir_weight: float = .02
@@ -104,6 +105,7 @@ class TrainConfig:
     ppg_tile_kl_weight: float = .5
     ppg_z_weight: float = .001
     ppg_actor_value_weight: float = 1.
+    ppg_self_cycle_weight: float = .01
     ppg_opp_deck_weight: float = .03
     ppg_opp_cycle_weight: float = .03
     ppg_opp_elixir_weight: float = .03
@@ -279,11 +281,11 @@ class TrainConfig:
                 'tile_entropy_end_ratio tile_knot_fraction'),
             ppo_options=self._options(
                 'elixir_play_probs clip_ratio ppo_log_ratio_limit full_elixir_leak_weight full_elixir_threshold '
-                'ppo_z_weight actor_value_weight opp_deck_weight opp_cycle_weight opp_elixir_weight '
+                'ppo_z_weight actor_value_weight self_cycle_weight opp_deck_weight opp_cycle_weight opp_elixir_weight '
                 'wait_entropy_weight card_entropy_weight card_uniform_kl_weight'),
             ppg_options=self._options(
                 'ppg_action_kl_weight ppg_tile_kl_weight ppg_actor_value_weight ppg_z_weight '
-                'ppg_opp_deck_weight ppg_opp_cycle_weight ppg_opp_elixir_weight'),
+                'ppg_self_cycle_weight ppg_opp_deck_weight ppg_opp_cycle_weight ppg_opp_elixir_weight'),
             critic_options=self._options('critic_main_weight critic_win_loss_weight critic_win_loss_floor'),
             ppo_limits=(self.ppo_joint_kl_limit, self.ppo_action_kl_limit, self.ppo_tile_kl_limit),
             ppg_limits=(self.ppg_action_kl_limit, self.ppg_tile_kl_limit),
