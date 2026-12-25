@@ -219,7 +219,7 @@ def _training_data(folder):
         group(learn.get('ppo') or {}, 'loss policy_loss value actor_value_explained_variance wait_entropy '
               'non_wait_action_entropy card_entropy legal_card_tile_entropy chosen_card_tile_entropy '
               'weighted_tile_entropy weighted_card_entropy weighted_card_uniform_kl emagnet_kl z_loss grad_norm clip_fraction gradient_clip_fraction '
-              'opp_deck opp_cycle opp_elixir deck_recall cycle_accuracy elixir_mae', 'ppo.')
+              'opp_deck opp_cycle opp_elixir self_cycle deck_recall cycle_accuracy self_cycle_accuracy elixir_mae', 'ppo.')
         group(learn.get('critic') or {}, 'loss main win_loss critic_value_explained_variance grad_norm '
               'gradient_clip_fraction online_main replay_main replay_win_loss '
               'replay_brier outcome_label_fraction', 'critic.')
@@ -240,7 +240,7 @@ def _training_data(folder):
                 _append(data, 'rollback.'+phase, u, rollbacks[phase])
         if learn.get('ppg_attempted', True):
             group(learn, 'ppg_steps')
-            group(learn.get('ppg') or {}, 'loss value opp_deck opp_elixir opp_cycle kd grad_norm', 'ppg.')
+            group(learn.get('ppg') or {}, 'loss value opp_deck opp_elixir opp_cycle self_cycle self_cycle_accuracy kd grad_norm', 'ppg.')
             for i, v in enumerate(learn.get('ppg_kl_heads') or []):
                 _append(data, f'kl.{i}', u, v)
         league = row.get('league') or {}
@@ -596,10 +596,10 @@ def _behavior(data, latest, status):
 
 
 def _belief(train, data, status):
-    fig,a = _canvas(3,3,'Opponent prediction   /   fixed bot trajectories unless marked',status,5.3,3.15)
+    fig,a = _canvas(3,3,'Card memory and elixir   /   fixed bot trajectories unless marked',status,5.3,3.15)
     pct = dict(fmt='.1%',smooth=False)
     _panel(a[0],'Training batches  ·  changing positions',train,
-           [('ppo.deck_recall','Deck @8'),('ppo.cycle_accuracy','Cycle accuracy')],
+           [('ppo.deck_recall','Deck @8'),('ppo.cycle_accuracy','Opp cycle'),('ppo.self_cycle_accuracy','Own order')],
            right=[('ppo.elixir_mae','Elixir MAE')],fmt='.1%')
     _panel(a[1],'Deck identification',data,
            [('deck_recall_at_8','Recall @8'),('deck_exact_match','All 8')],**pct)
@@ -610,7 +610,8 @@ def _belief(train, data, status):
             ('hand_exact_match','All 4'),('out_of_deck_rate','Outside deck')],**pct)
     _panel(a[4],'Queue and return to hand',data,
            [('next_card_accuracy','Next @1'),('return_to_hand_recall','Return @4'),
-            ('queue_position_accuracy','Queue slot'),('cycle_macro_f1','Macro F1')],**pct)
+            ('queue_position_accuracy','Opp slot'),('cycle_macro_f1','Macro F1'),
+            ('self_cycle_accuracy','Own order')],**pct)
     _panel(a[5],'Elixir error  ·  elixir units',data,[('elixir_mae','MAE'),('elixir_rmse','RMSE'),
            ('elixir_bias','Bias')],refs=[0],smooth=False)
     _panel(a[6],'Absolute elixir error',data,[('within_half_elixir','≤ 0.5'),('within_one_elixir','≤ 1'),
@@ -669,10 +670,10 @@ def _optimization(data, status, cfg):
            right=[(k,n) for k,n in exploration if data.get(k) and any(_xy(data,k)[1])],
            fmt='.2e',rfmt='.2e',smooth=False,styles=('-','-','-','--',':'))
     _panel(a[7],'Auxiliary loss before weighting',data,[('ppo.opp_deck','Deck'),('ppo.opp_cycle','Cycle'),
-           ('ppo.opp_elixir','Elixir'),('ppo.value','Value')])
+           ('ppo.opp_elixir','Elixir'),('ppo.value','Value'),('ppo.self_cycle','Own order')])
     if cfg.get('aux_grad_every'):
         _panel(a[8],'Gradient cosine vs policy',data,[(k+'.cosine',n) for k,n in
-               zip(('opp_deck','opp_cycle','opp_elixir','value'),('Deck','Cycle','Elixir','Value'))],
+               zip(('opp_deck','opp_cycle','opp_elixir','value','self_cycle'),('Deck','Cycle','Elixir','Value','Own order'))],
                refs=[0],smooth=False)
     else:
         _panel(a[8],'Rollbacks  ·  cumulative',data,[('rollback.ppo','PPO'),('rollback.ppg','PPG'),
