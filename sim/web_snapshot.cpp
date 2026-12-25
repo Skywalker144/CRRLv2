@@ -8,7 +8,7 @@ namespace {
 using namespace crsim;
 
 // Binary policy input, completely separate from the renderer and its history.
-int web_strict(const CrSimV2Battle& b, int s, char* dst, int cap) {
+int web_strict(const CrSimV2Battle& b, int s, char* dst, int cap, bool with_board) {
     alignas(64) uint32_t words[core_v4];
     if (size_t(cap) < sizeof words) return -3;
     auto& row = b.have_terminal ? *b.terminal : b.row;
@@ -17,6 +17,7 @@ int web_strict(const CrSimV2Battle& b, int s, char* dst, int cap) {
     SeatV4 v{*b.tables, *b.engine, row, *b.ghost_scratch[1], s, board.tw, board.masks,
              n, compute_deploy_topo_hash(board.masks,n), nullptr, nullptr, false, false, false, 0, 1, words};
     v.strict = true;
+    v.board = with_board;
     RowStatsV4 stats;
     write_seat_v4(v, *b.ghost_scratch[0], b.trace.get(), nullptr, stats, false, nullptr);
     if (stats.fault) return -5;
@@ -137,7 +138,7 @@ extern "C" CRSIM_V2_API int crsim_web_snapshot(const CrSimV2Battle* b, int seat,
     try {
         std::lock_guard<std::mutex> guard(b->api_mutex);
         if(!b->has_decks) return -2;
-        if(metadata==2) return web_strict(*b,seat,dst,cap);
+        if(metadata==2 || metadata==3) return web_strict(*b,seat,dst,cap,metadata==3);
         // Only the server's new-game initializer can request the legacy D25
         // contract. No timing change on a live battle or any read operation.
         if(metadata==25) {
