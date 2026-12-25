@@ -1,214 +1,6 @@
-# CRRLv2 方向 A 研究日志
+# 早期自主研究记录
 
-## 当前状态（2026-12-25）
-
-人类决定方向、预算和开训，手动提交和推送。长期目标见[研究目标](RESEARCH_CHARTER.md)，研究想法见[研究备忘](NEXT_GOALS.md)。实际作业以本机 `data/tmp/active_jobs.md` 和进程为准。
-
-### 换边排队、恒定日程与选牌探索
-
-三套基线共用[新配方](BASELINE.md#先验探索与时钟)。前 50 轮线性预热，此后 Actor 学习率 0.00015，Critic 0.0003。选牌用 KL(合法手牌均匀分布 ‖ 条件选牌策略)，按 log(合法手牌数) 归一化，权重 0.002。落点熵恒定 0.002。暂不启用手牌 EMA、批次覆盖率惩罚或落点均匀 KL。以下为工程验收，尚未验证法术命中率与棋力。
-
-**系数如何选。** 在 5090 上只读加载昨晚 Classic6 发布的 u0、u50、u150、u1210。每个版本采集 128 个并行局的前 128 拍，按同一组局面比较原 0.006 选牌熵与新 KL 对原始动作 logits 的梯度总范数。多牌合法的有效决策数依次为 1,201、2,486、13,055、20,126。匹配原梯度范数的 KL 系数依次约为 0.00589、0.00217、0.00251、0.00156。采用后三个量级作为起点。该比较没有测共享主干的梯度方向，也不能外推到全部卡组或整局。
-
-**配对调度。** 保留 balanced 抽签、快照复用和 50% 自博弈。换边从相邻两行绑定改为同一 Bank、分片、模式和方向共享队列，队列容量与最长配对轮龄各为 64。用相同完赛事件驱动 85c80a0 与新配对代码，按过期数除以过期加正常完成数统计。模拟 1,024 个环境、1,200 轮，局长独立均匀取 330 至 1,188 拍，种子 1225，结果按平局处理。两侧同分布时过期率从 24.52% 降到 0.045%，偶数行局长缩短 5% 时从 34.11% 降到 3.41%。这是排队压力测试，真实长训需另测过期率与冻结推理开销。
-
-**5090 验收。** 首批 129 项定向回归与 9 项绘图测试通过。原 40 轮预热的 Classic6 短测连续 22 轮与 16+6 轮逐位一致，恢复后完赛 20 局，插入 326 帧回放。预热改为 50 轮后重新检查 7 个配置入口，复核 86 项配置相关测试和 24 项梯度、回滚与协议测试。固定输入下 CUDA Graph 与 eager 的 PPO 梯度一致。
-
-最终预热边界测试使用 64 并行局、每局每轮 16 拍、每轮 1 个 PPO 宏批。连续 51 轮与 49+2 轮逐轮一致，完整断点摘要均为 `985b78b26b0c720a…`。Actor 在 u49、u50、u51 的学习率分别为 0.000147、0.00015、0.00015。每条分支完赛 50 局，零故障、零非有限值、零回滚。峰值分配显存 3.68–3.71 GiB，每秒约 1,864–1,902 个有效学习席决策，关闭周期评测。小批量结果仅用于工程核对。原始记录见 `data/tmp/pfsp_card_1225/`。
-
-### 下一轮辅助权重
-
-三套基线的 PPO 阶段统一采用 `actor_value_weight = 0.02`、`opp_deck_weight = 0.02`、`opp_cycle_weight = 0.03`、`opp_elixir_weight = 0.02`。可选 PPG 阶段的价值权重改名为 `ppg_actor_value_weight`，数值仍为 1，默认关闭 PPG。调整尚未做棋力对照。下文两份 9 小时实验用的是调整前的价值 0.05、圣水 0.03，分析其梯度时按原值加权。
-
-通过 7 个配置入口检查和 94 项定向测试。双臂烟测的预演仅有 `emagnet_weight` 不同。新训练配置使用新键，历史报告仍可读取旧键。用昨晚 Classic6 的 `config.json` 核对过原权重。
-
-### 续训修复与本轮数据范围
-
-本轮只分析 12 月 24 日晚启动的两份原始 9 小时训练。5090 的 `data/exp_3m_classic6_joint_9h_20261224` 截至 u1210，5080 的 `data/exp_3m_xbow_joint_9h_20261224` 截至 u772。两份断点、策略和对手池均已校验。两份续训副本已删除，后续分析不计入续训段。两套天梯分别解读。
-
-旧版 `new-games` 续训保留优化器和已完赛回放，但会让所有对局同时回到开局，丢失局中记忆、未完赛抽样和换边进度。新版 [断点与续训](BASELINE.md#断点与续训) 保存这些状态，按已提交动作重建战场并校验。旧断点无法补回这些信息，新版拒绝直接续训。原发布权重仍可评测和试玩。
-
-**5090 工程验证。** 采用相同训练种子，关闭周期评测和绘图，逐轮核对训练目标、动作、联赛、优化器步数及各保存点的完整断点与公开和辅助权重。两组连续与分段训练都逐位一致，均无引擎故障或非有限值。原始核对记录在 `data/tmp/live_resume_check_1225/verified.log`。
-
-| 对照 | 覆盖范围 | 最终断点摘要前缀 |
-|---|---|---|
-| Classic6，64 并行局，22 轮与 16+6 轮 | 每 4 轮冻结对手，回放容量缩至 256。恢复后完成 21 局、插入 343 帧，覆盖配对和回放池轮转 | `99176f4998033f1a` |
-| 速弩，1,024 并行局，2 轮与 1+1 轮 | 每轮保存。首轮初始化 1,536 席，恢复后首拍重置 0 席。两分支峰值保留显存至多 10.16 GiB，含存盘每秒 4,147 至 4,359 有效学习席决策 | `23efb0d510fc6cdf` |
-
-另有 56 项定向回归通过，覆盖混合局龄、状态哈希不符时拒绝恢复、协议门禁、CUDA Graph 与 eager 梯度、KL 与非有限值回滚、可选 PPG 及 EMAgnet。速弩验收时尚未完赛，u2 断点主体约 560 MiB。以上为同机短程验证，不能据此外推回放池满载时的大小或跨卡逐位一致性。
-
-### 12 月 24 日开训前的统一终局回放与三套训练配置
-
-[当前配方](BASELINE.md)采用方案 B。Critic 胜负 BCE 只能取完赛回放，默认只监督原局双方均为当前策略的样本。终局拍与其他拍按同一规则抽样。主价值保留两种对手来源，在线奖励、GAE、Actor 价值目标不变。每局独立随机相位，跨轮每隔 48 拍抽样，直到比赛结束。容量 12,288，前 4,096 帧线性升温到 5%，单轮内无放回。分母下限为完整 Critic 宏批有效局面数的 2.5%。旧蓄水池断点不续用。
-
-三套正式配置分别为 `baseline`（full900，900 套标准训练卡组合计 124 张基础卡）、`baseline_classic6` 和 `baseline_xbow`。共用网络与优化参数，按卡组池独立评测。
-
-根据下文旧版 Classic6 的双臂结果，新基线暂时启用 EMAgnet（权重 0.01，保留率 0.995），新流水线的独立消融留待后续。Actor 价值权重从 0.10 降至 0.05，对手卡组从 0.03 降至 0.02，循环与圣水各保持 0.03。每 25 轮抽样检查梯度。Critic 胜负权重仍为 0.3，PPG 关闭。尚未启动新长训。
-
-新默认值已通过六个配置入口检查、79 项定向测试和 5090 上的 EMA 更新与辅助梯度回归。`data/tmp/ema_defaults_1224/dry.json` 确认烟测两臂只有 `emagnet_weight` 不同（0 和 0.01）。
-
-**工程验收。** `data/tmp/replay_b_1224/` 内六个训练入口配置检查通过，多臂烟测已干跑。真实引擎双席轮换全部 900 套卡组，tick 80 的公开与特权包均无故障。首轮 122 项定向回归通过，Classic6 标准批量纯采集阶段每秒 23,604 个学习席决策，峰值保留 9.28 GiB。最终 `verify/run.log` 125 项通过，含回放跨轮与加时、满批无放回、历史对手筛选、带胜负标签的 CUDA Graph 与 eager 梯度一致性、回滚和双分支续训。两批用例有重叠。尚未实测新回放池装满后的端到端训练吞吐或学习效果。
-
-### 旧版 Classic6 的 EMAgnet 双臂联合 Elo
-
-**同一训练种子 642、同一 3M 初始权重。** 旧版训练配置差异只有 `magnet_mode` 和 `magnet_ema_decay`。EMAgnet 使用 KL(EMA ‖ 当前策略)，权重 0.01，保留率 0.995，每个有效 PPO epoch 后更新一次。对照组关闭该项。两臂均使用旧版 PPG 和非镜像 Classic6，沿用从 tick 0 开始的 Strict Human-S0、D20、5 tick 反应延迟、standard 温度和 `bf16_compensated`。本结果不与 tick 80 开始的新训练比较。
-
-| 条件 | EMAgnet / 基线 | 等效 5090 小时 | EMAgnet 胜 / 和 / 负 | 得分率及 95% 区间 | 联合 Elo 差及 95% 区间 |
-|---|---|---|---|---|---|
-| 近似等训练时间 | u1150 / u1250 | 9.076 / 9.070 | 218 / 0 / 142 | 60.56% [56.11%, 64.72%] | +74.1 [+44.0, +104.5] |
-| 等更新数 | u1150 / u1150 | 9.076 / 8.330 | 73 / 0 / 47 | 60.83% [53.33%, 68.33%] | +88.9 [+43.8, +137.0] |
-
-**等时间点。** 联合 Elo 分别为 1,041.6 和 967.5。180 对换边中 EMAgnet 双胜 54 对、各赢一局 110 对、双负 16 对。双方各执速弩 60 局分别赢 38、12 局，执天狗气球赢 35、14 局，执石头人暗夜女巫赢 35、36 局。分卡组结果只作行为诊断。中期没有持续领先，约 4.6 小时的配对点分差为 −0.7，约 7.9 小时为 +1.4，两处区间均跨 0。两臂分别记录 1 和 2 次 PPO 回滚，均无引擎故障和非有限值回滚。单次对照不足以推断稳定性或新算法收益。
-
-**时间口径。** 横轴含采集、目标构造、更新和存盘，不计评测、绘图或迁机。EMAgnet u1–802 取 5090 实测 6.254 小时，余下 348 轮和对照组全程从 5080 折算。按逐轮冻结对手推理调用次数代入预先标定的 5090 采集耗时模型。更新耗时分别乘 0.58137 和 0.57721，前者根据 EMAgnet 迁机前后的完整 PPG 周期，后者根据同配方 Classic6 前 8 轮双卡测速。目标构造与存盘沿用实测值。若改用 EMAgnet 前 802 轮重新估计采集系数，末点变为 9.056 和 8.993 小时。对照组实际训练至 u1258，曲线只画 50 的整数倍。
-
-**定级与复查。** 复用 4,704 局训练期对战和 288 局锚点校准，另补 960 局。5090 使用 46301 起的 30 对开局，补六组中间点及两组对共同 u0 的对战。5080 使用 47301 起的 180 对、48301 起的 60 对。核验清单摘要、每局卡组、换边开局哈希和胜负，54 个节点、111 条边、共 5,952 局一次性拟合 Bradley–Terry。每条边加等效一胜一负，共同 u0 设为 0 Elo。按开局对重采样 5,000 次，同种子流共享索引。区间仅描述对局波动，未涵盖训练种子和时间折算误差。
-
-结果在 `data/tmp/classic6_joint_1224/`，含 `joint_elo.png`、`timeline.csv`、`edges.json`、`joint.json`、`timeaxis.py`、`fit.py` 和 `chart.py`。5090 新增 480 局耗时 208.9 秒，5080 两场分别耗时 152.6 秒和 63.4 秒，均无缓存命中。原始补赛保存在两机 `data/emagnet_20261224/data/tmp/classic6_joint_1224/` 各自的子目录。
-
-### P0　开局快进、监控与动态联合 Elo
-
-[新基线](BASELINE.md)从物理 tick 80 交给模型。引擎在重置内部用原规则走完前 80 tick。与从 0 开始走 16 拍 WAIT 的对照显示，双席公开包、特权包及状态哈希一致。**网络少经历 16 拍，记忆初态、随机动作计数和样本构成会改变。** 该结果不证明新旧策略等价。三条入口均走 D20、250 ms 反应延迟，网页显示从 tick 90 开始，最早可提交为 tick 95。新引擎标识 `crsim-d20-reaction5-open80-v2`，开局不同的权重、断点和评测历史分开管理。
-
-[配置](../configs/baseline/system.cfg)对外使用 `rollout_steps_per_env = 64`，PPO 和 Critic 每遍分别切 8 和 16 批。等待熵、选牌熵配置改名，权重和退火不变。网络、整局胜负监督与局面自适应熵本轮未改，想法记入[开放问题](OPEN_PROBLEMS.md)。[监控说明](TRAINING_METRICS.md)按强度、行为、对手预测、价值、优化、性能六张图整理。
-
-**5090 工程验收。** `data/tmp/p0_1224/classic/train` 用 3M Classic6 标准批量跑 4 轮，改为每 2 轮评测，关闭自动绘图后单独重画。训练归档源码摘要为 `3e8a86b62cbb6f3710b998d0687349fa248c9c007a4b01bc40e2fa13335807bf`。共 393,216 个有效学习席决策，19.74 秒/轮、4,981 帧/秒，训练日志峰值保留 10.91 GiB。完成 PPO 32 步和 Critic 64 步，零引擎故障、非有限值和回滚。无长期强度结论。
-
-| 测量 | 机器人 24 对 | 动态 Elo 48 对 | 固定探针 8 局 | 三项合计 |
-|---|---:|---:|---:|---:|
-| u2 对 u0 | 3.33 s | 12.85 s | 2.36 s | 18.55 s |
-| u4 对 u2、u0 | 2.90 s | 16.34 s | 2.38 s | 21.62 s |
-
-- u2 首次估分 +42.76。加入 u4 对 u2 的 36 对和对 u0 的 12 对后，u2 被重新估为 +44.47。u0 固定为 0。这里只验证旧点确实会被重估。折回默认 50 轮间隔，三项耗时相当于这次 50 轮训练时间的约 1.9%–2.2%，未计绘图和三对手阶段。
-- 两轮固定轨迹摘要均为 `7d3da1b763120645951b04ce9fc40fccaf7f1018d1f8661d4626b9ad74bdd318`，有效决策 12,136 个，回手事件 528 次。固定机器人控制两席，模型只旁观。短跑结束后又调整了按时段统计的边界，价值用提交时刻，圣水用观测时刻。只开启循环头也可计算已知套牌召回。部分分母和采集吞吐日志补全了名称。
-- u4 对机器人时，模型的 1,809 个非等待意图中有 589 个过期，458 个与上一拍同槽。该比例描述冷启动阶段的同槽相关性。它不证明所有被拒都由连续点击引起。
-- 较早的 `data/tmp/p0_1224/joint` 用 3 轮小配置验证了三对手分配。保存后终端打印重复传入 update，产生了错误日志。已修正，以上标准规模两次正式流程均正常完成。
-
-**回归记录。** `data/tmp/p0_1224/suite/run.log` 首轮全量 305 项，301 项通过。三项测试仍按 9 个统计分母分配空间，一项校验旧版报错文案。已补双合法手牌输入并加强区间重叠校验。后增 3 项，当前共收集 308 项。`verify/run.log` 在 5090 上定向复验 33 项全部通过，含上述 4 项和 3 项新增用例，没有再次跑全套。固定轨迹重复推理结果一致，参数与 CUDA 随机状态不变。普通与 PPG + EMAgnet 两组双分支续训，断点、策略与分析头都逐位一致。全量记录中的 CUDA Graph 与 eager 固定输入输出及梯度逐位一致，快速 Embedding 梯度相对 L2 误差最大 8.72×10⁻¹⁰。双视角网页、回溯、KL 与非有限值回滚均通过。
-
-### 此前从 tick 0 采集的联合 PPO 基线
-
-以下为快进前的短程验收，图表与天梯均按当时口径解释。
-
-当前基线见[训练与评测](BASELINE.md)和[指标说明](TRAINING_METRICS.md)。协议保持 Strict Human-S0、D20、5 tick 反应延迟。沿用 3M GRU 和无状态 Critic，策略只用终局胜负，三项动作先验均为零，四个 Actor 辅助头直接与 PPO 联合训练。当时 PPG、EMAgnet 和辅助梯度诊断默认关闭。Classic6 双方独立抽牌组，允许镜像。本次合并多项变更，无法单独归因。
-
-验收目录为 `data/tmp/rebuild_1224/`，速弩、Classic6 与可选阶段烟测的源码摘要均为 `18d6634ed57a08477bee4afb8b0fd1f18b3aed03beee780676723b4991b9d790`。完整回归 `suite2/run.log` 记录 270 项通过，用时 545 秒。固定输入下 CUDA Graph 与 eager 的策略、价值和三组梯度逐位一致。额外开启快速 Embedding 后梯度相对 L2 误差最大 1.09×10⁻⁹。注入 KL 越界和非有限梯度均正确回滚。默认模式及 PPG + EMAgnet 两组双分支续训的断点、策略和分析头均逐位相同。续训从新局开始，未完成对局不会跨进程延续。
-
-| 运行 | 有效学习席决策 | 平均秒/轮 | 有效席/秒 | 峰值保留 GiB | PPO / Critic 步 |
-|---|---:|---:|---:|---:|---:|
-| 速弩 `xb_final/train`，u1–8 | 786,432 | 19.50 | 5,041 | 10.58 | 64 / 128 |
-| Classic6 `classic40/train`，u1–8 | 786,432 | 19.51 | 5,039 | 10.58 | 64 / 128 |
-| 同一次 Classic6，u1–40 | 3,932,160 | 19.46 | 5,051 | 10.64 | 320 / 640 |
-
-两组训练单独测吞吐，关闭周期评测。Classic6 仅把断点间隔改为 8 轮。均无引擎故障、非有限值或回滚。Classic6 的 Joint、Action、Tile K3 峰值分别为 0.01279、0.01244、0.01651，均低于 0.025、0.025、0.090。初始复算 K3 为 0。PPG 关闭时没有额外优化器、锚点或训练图，累计 PPG 耗时为 0。独立小批 `ppg_final/train` 开启 PPG、EMAgnet 和梯度诊断，2 轮完成 16 个 PPO 步、24 个 PPG 步、48 个 Critic 步，无回滚。
-
-#### Classic6 的冷启动信号
-
-| 训练分布上的指标 | u1–5 | u36–40 |
-|---|---:|---:|
-| 对手卡组 BCE / 8 | 10.448 | 3.303 |
-| 卡组召回率 @8 | 9.0% | 42.7% |
-| 套内循环交叉熵 | 1.637 | 1.181 |
-| 有效槽位五分类准确率 | 18.9% | 51.3% |
-| 对手圣水交叉熵 | 3.024 | 2.321 |
-| 对手圣水 MAE（费） | 2.676 | 1.038 |
-| 有选择时的非等待比例 | 53.2% | 24.3% |
-
-前后窗口各取 5 轮均值。循环任务中始终猜在手就可能接近 50%，同时卡组召回仍低。网页速弩局中 u40 仍猜到套外的熔岩猎犬，不能据此认定已经学会记牌。圣水误差也会受对手当前的出牌和费用分布影响。行动率与等待熵下降，后续应继续看各费段行为和独立对局。
-
-共 2,969 个终局，回放池 5,938 帧。u31 开始每轮混入 3,277 / 65,536 个 Critic 位置。胜负 BCE 按有效标签数加权，u11–15 到 u36–40 在线终局为 0.159 → 0.110，回放为 0.432 → 0.270。最初 5 轮只有 39 个回放标签。训练中的 `win_loss` 受分母下限和回放比例影响，前后窗口可从 0.002 增至 0.266，即使每个已知标签上的 BCE 在下降。两个分类指标见 H6。
-
-#### 新协议的独立开发天梯与网页
-
-- 使用 `17301` 起的 48 对换边校准每条边。速弩使用 u0、u8，天梯 ID 前缀 `bbf3136c7664`。Classic6 使用 u0、u16、u32，天梯 ID 前缀 `eedb0597ccaa`。仅用于冷启动流程验证，不能与历史天梯或不同卡组池比较。已在本机检查两份带天梯配置 `data/elo/xbow-joint-dev-v1.cfg` 和 `data/elo/classic6-joint-dev-v1.cfg`。通用基线保留启发式评测，默认不绑定这些短程锚点。
-- 对 Classic6 u40 单独调用同一训练评测流程，记录在 `eval_final/eval_metrics.jsonl`。对 `reactive-lane-v2` 为 7 胜 41 负，耗时 6.72 秒。Elo 用 `27301` 起的 24 对开局，分别对 u0 为 32 胜 16 负、对 u16 为 36 胜 12 负，耗时 27.38 秒。合计约 34.11 秒。估分 1158，配对重采样 95% 区间 [1100, 1224]，点估计已在锚点范围之外。未直接与 u32 交手，不能判定强于 u32。
-- `webfinal/run.log` 验证了 `--port 0`、真实 u40 发布权重、分析头、首帧 tick 90、从 tick 230 回到 130、旧分支指令拒绝和回放导出。回溯后对应观测 tick 125，手牌、圣水、折扣价值与热力图逐项一致。截图为 `web-u40.png`。
-
-## 旧训练流程的实验记录
-
-以下内容保留当时的配置和口径。旧模型、断点和评测池不再接入新基线。
-
-### Plan A 速弩互打已完成，已选 3M 基线
-
-- 两臂使用同一版训练源码 `11b0e56699c627d5ae06f71d1db6d908b2eed207eb48087440957564939757db`。固定速弩镜像局，Strict Human-S0、D20 及 250 ms 反应延迟，BPTT 32，微批均为 256，手牌与圣水监督对齐 obs，选牌熵 0.006，均衡 PFSP。两臂都有动作先验、训练期特权监督和特权 Critic。
-- 5090 的 10M 已完成 300 轮，用时 2.45 h，0 fault，28 次 PPO 回滚。对 reactive-lane-v2 为 43 胜 5 负。96 开局探针中，384 维 GRU 隐状态预测对手圣水 MAE 0.926 费，时间基线 1.964 费。已知八选四手牌 AP 0.897、F1 0.820。每 16 拍清零 macro 记忆，正常方对清零方 59.9% 比 40.1%，共 192 局。证据见 `data/tmp/scale_xbow_10m_u300_probes/probes.md`。
-- 5080 的 3M 使用 160 维 GRU，已完成 375 轮、36,864,000 个有效席帧。累计训练 4.24 h，0 次引擎故障，17 次 PPO 回滚，PPG 和 Critic 均无回滚。对 reactive-lane-v2 在 u300 为 33 胜 15 负（68.75%），u375 为 29 胜 19 负（60.42%）。已在 5080 核对 u125、u250、u300 和 u375 的发布文件摘要。
-- 3M 的发布权重和实验记录已镜像到 5090，46 个文件的摘要与 5080 一致。续训断点仍在 5080。两臂共 29 份发布权重均与各自清单一致。
-- 5090 的 8 轮测速约为 10M 每轮 26.755 秒、3M 每轮 21.595 秒。按此估算，10M u300 对应 3M u371.7，取最近的 u375，给 3M 约多 0.9% 的预算。测速时两臂均关掉了手牌和圣水监督，正式训练的两臂都开启了这两项。速度比 1.2389 仅用于近似匹配。可查 `data/tmp/bench_scale_5090/final/{m10_256,m3_256}/` 和两次训练的 `provenance/effective_config.json`、`metrics.jsonl`。
-- 旧控费先验在 15M 帧后约 49 轮下降十倍。按训练中实际被接受的出牌次数统计，从 u126–150 到 u276–300，Tesla、Fireball、Log 合计占比在 10M 从 12.26% 降至 4.03%，在 3M 从 9.60% 降至 3.96%。因果关系仍待单变量对照。
-
-#### 速弩直接互打
-
-5090 在 `8646536` 上用已发布权重进行换边对战。沿用 Strict Human-S0、250 ms 反应延迟、D20、固定速弩、标准温度和 `bf16_compensated`。前两组使用相同的 256 个开局（8301–8556），第三组取前 64 个。按左方计算得分，和局各得半分。95% 区间按开局成对重采样 20,000 次（随机种子 8301），只反映开局抽样波动。每个尺寸仅有一次训练。
-
-| 比较目的 | 左方 | 右方 | 左方胜 / 和 / 负 | 左方得分率 | 95% 区间 |
-|---|---|---|---:|---:|---:|
-| 等帧（各 29,491,200） | 3M u300 | 10M u300 | 261 / 1 / 250 | 51.07% | 47.07%–55.18% |
-| 近似等 5090 墙钟 | 3M u375 | 10M u300 | 317 / 0 / 195 | 61.91% | 57.81%–66.02% |
-| 3M 后期是否退化 | 3M u375 | 3M u200 | 104 / 0 / 24 | 81.25% | 74.22%–87.50% |
-
-- **等帧数未分出高下，近似等预算时 3M 占优。** 面对同一个 10M u300，3M 从 u300 到 u375 提高了 10.84 个百分点。按相同开局对得分差做配对重采样，95% 区间为 +5.37 至 +16.21 个百分点。
-- 3M 对 `reactive-lane-v2` 从 u200 的 39 胜 9 负降至 u375 的 29 胜 19 负，但 u375 直接对战 u200 时赢了 104 局。脚本掉分无法证明实战退化。第三组依据脚本峰值事后选点，只用于诊断。
-- 人类已选定 3M 作为下一轮基线。上述结果限于旧日程和固定速弩。新余弦日程、跨卡组实力和更长训练的尺寸排序仍待验证。中期两组互打各补了 48 对，见下表。3M 两次记忆探针未做。
-- 原始对局和摘要位于 5090 的 `data/tmp/plan_a_xbow_8301/{equal_frames,equal_time,regression}/autoelo/`。原文件依次以 10M u300、10M u300、3M u200 为首方，上表统一换为另一方。已核对换边、开局哈希、权重摘要和逐局结果。三组共 1,152 局，无缓存命中，模拟各用 117.85、109.93、27.87 秒，峰值预留显存分别为 0.87、0.87、0.39 GiB。
-
-#### 速弩历史联合 Elo（2026-12-24）
-
-原始 1,152 局、速弩锚点相邻对战 480 局及新增 864 局共同组成 14 份策略、17 条边、2,496 局的连通图。对每条边各加 2 局五五开平滑，用稀疏 Bradley–Terry 模型联合拟合，以 3M u200 为 1000。训练时间按各自的 `metrics.jsonl` 累加 `wall_s`，3M 的 5080 用时除以同模型短测硬件比 1.756。该折算保留后期吞吐变化，仍存在硬件比随负载变化的误差。
-
-| 3M / 10M 轮次 | 5090 小时（3M / 10M） | 换边对数 | 3M 直接得分率 | 联合 Elo（3M / 10M） | 3M 分差及 95% 区间 |
-|---|---:|---:|---:|---:|---:|
-| 125 / 100 | 0.755 / 0.750 | 48 | 55.21% | 455 / 422 | +33 ［−21, +86］ |
-| 250 / 200 | 1.555 / 1.559 | 48 | 63.54% | 1007 / 890 | +118 ［+57, +181］ |
-| 375 / 300 | 2.415 / 2.430 | 256 | 61.91% | 1250 / 1163 | +87 ［+59, +116］ |
-| 300 / 300（等帧） | 1.897 / 2.430 | 256 | 51.07% | 1167 / 1163 | +4 ［−23, +30］ |
-
-区间来自 5,000 次按开局配对重采样。同一批开局在各条边上共用抽样索引，8301 起的前 64 对和其后 192 对分块抽取。新增评测用 37301 起的 48 对，锚点用 17301 起的 48 对。分差在取整前计算。区间不含训练种子和测速误差。早期和中期点的样本小，曲线的斜率仅作参考。离线联合拟合会重新估计旧版本分数，不能拿它和冻结锚点的在线分数直接相减。5090 复核脚本与结果在 `data/tmp/dec24_config_elo/{joint_matches.py,joint_plot.py,joint/}`。
-
-#### 采样耗时与在线评测
-
-以旧训练的前 50 轮和最后 100 轮为窗口。3M 在 5080 的每轮总秒数 37.80 → 43.58，采样 10.65 → 16.79，更新 27.08 → 26.68。10M 在 5090 的每轮总秒数 26.60 → 31.34，采样 7.08 → 12.53，更新 19.45 → 18.70。两臂均每 50 轮加入一个历史对手。采集器在每拍按活跃对手 ID 拆分推理，小批的形状不匹配已捕获的图时回退 eager。日志确定耗时增长集中在采集，尚未单独测量分批与引擎各自的贡献。
-
-新版[评测与先验](BASELINE.md)为速弩和 Classic6 分设冻结天梯。5090 与 5080 已核对两套目录摘要。5090 用 3M u75、u125 在速弩上复测两次完整评测回调，bot 分别 6.09、5.52 秒，新增 Elo 分别 17.36、17.46 秒（每次 96 局，无缓存命中），GPU 利用率采样均值 91.6%、88.5%。记录在 `data/tmp/dec24_config_elo/eloperf2/`。此处没有测量 5080 上 Classic6 的回调耗时。
-
-#### PFSP 采样优化验收（2026-12-24）
-
-[缓存设置与实现](BASELINE.md#pfsp-采样性能)保留 PFSP、换边、决策时钟和精度。按准确批大小缓存冻结前向，单张最多 64 行，总预算 256 行。冻结对手按席位原地回写状态，联赛动作回显合并计算。每轮在同一张卡上比较改动前后，使用相同的 Plan A 3M 权重和开局，记录 98,304 个学习席的 `collector.seconds`，包含采集、尾值和 Critic 估值。所有耗时均为秒。
-
-| 硬件与负载 | 旧版 | 新版 | 采样用时变化 |
-|---|---:|---:|---:|
-| 5090 速弩，正常 PFSP，前 4 轮均值 | 6.63 | 6.36 | −4.1% |
-| 5090 Classic6，正常 PFSP，前 3 轮均值 | 6.77 | 6.41 | −5.4% |
-| 5080 Classic6，正常 PFSP，前 7 轮均值 | 13.14 | 12.56 | −4.4% |
-| 5090 速弩，强制 1 份对手，第 2 轮 | 5.71 | 5.81 | +1.8% |
-| 5090 速弩，强制 8 份对手，第 2 轮 | 12.68 | 7.47 | −41.1% |
-| 5090 速弩，强制 16 份对手，第 2 轮 | 22.62 | 9.63 | −57.4% |
-| 5080 速弩，强制 16 份对手，第 2 轮 | 26.88 | 14.07 | −47.6% |
-
-前 3 行使用真实联赛抽样和换局，预装 8 或 16 份历史权重，采样期间模型固定。Classic6 用速弩已发布权重作性能测试。后 4 行固定对手分组，连续重复同一批大小，更有利于缓存。强制 16 份时，两份占各 64 席，其余 14 份共 128 席。正常 PFSP 只会用到当前同时在场的版本。5080 的 7 轮 Classic6 中图执行占 59.9%，最后一轮降至 23.7%。由此不能直接外推整晚训练提速。
-
-共 22 轮同卡配对对照，2,162,688 个学习席。动作、旧 logp、对手分配、对局编号、价值估计、接受与过期标记、终局、有效掩码和双 Bank 循环状态的摘要逐轮相同。另在两卡分别预装 1 至 22 行的图（合计 253 行），保持其常驻，运行一轮全尺寸 PPO、PPG 和 Critic 显存压力测试。测试中 64 行批次走普通执行，主要核对缓存和学习器同时驻留的显存。5090 和 5080 峰值预留分别为 11.96、12.35 GiB，均无引擎故障、回滚或非有限值。记录在 5090 的 `data/tmp/dec24_pfsp/`，5080 使用隔离的源码副本，不影响正式工作区。
-
-### 配置切换
-
-从 `53b8247` 之后的工作区开始使用[八文件基线](../configs/baseline/run.cfg)，按单项权重做消融。新控费 KL 在 15M 至 90M 帧单段余弦衰减，禁止将它套用到已经训练的 Plan A。原实验的配置和源码以各自的 `provenance/` 为准。旧训练断点不再兼容，已发布模型仍按原清单读取。
-
-按 10M 原日志逐轮代入有效帧数，学习率完全一致，落点熵系数最大绝对差小于 5×10⁻¹⁹。以下比较仅为系数计算，没有用新配方重新训练。
-
-| 轮次 | Plan A 实际 β | 同帧数下新 β |
-|---|---:|---:|
-| u153 | 0.040000 | 0.040000 |
-| u203 | 0.003997 | 0.039587 |
-| u300 | 0.002146 | 0.036474 |
-
-300 轮只覆盖约 29.5M 帧，新 β 在该时点仍保留初值的约 91%。短程对照能检验早期衰减速度的影响，无法回答去掉控费先验后能否保持实力。
-
-### 2026-12-23 配置验收
-
-- 5090 工作区源码摘要为 `97d179764f614fddf8c9950c4ef8527f02fbabcf6b46e1f9fb4174b12f59b2c3`。14 个训练入口及冒烟实验配置检查通过，多臂干跑为单卡、两臂各 2 轮、同一共享初始化组。
-- 738 项回归全部通过。全量运行 737 项通过，网页测试因自定义缓存路径下缺少 Chromium 失败。指定已安装的浏览器目录后复测网页模块，2 项通过。日志见本机 `data/tmp/dec23_cfg_final/{pytest,web}.log`。
-- 固定输入的 CUDA Graph 前向与梯度和普通路径一致。快速嵌入时三组梯度最大相对 L2 误差为 2.49×10⁻⁹。KL、非有限值回滚、双分支续训及旧版发布模型读取均通过。
-- 仅记录小批次验收数据。每轮 1,152 个有效席，含 PPG 和 EMAgnet，10M GRU 为 438.5 席/秒、峰值预留 2.32 GiB，3M GRU 为 449.8 席/秒、1.58 GiB。单对开局测试中，单脚本评测耗时 2.68 秒，双对手评测分别耗时 7.86 和 5.82 秒。小批次包含启动开销，不能替代正式吞吐基准或 Plan A 的同卡速度比。
+本文保留当时的假设、实验与反例。文中的计划、授权、PID 和命令仅供历史复查。近期实验见[实验索引](../RESEARCH.md)。
 
 下文按时间保留研究历史。早期自主研究流程、排期、配方和训练路径均已退役，旧实验目录已清理。引用的路径可能已失效。
 
@@ -649,7 +441,7 @@ Exp1 仅按外挂拆解为 Oracle (-121) / Ghost (-66) / Ledger (-37)，但深�
 ### 系统级隐患根治：PyTorch 2.12 CUDA Graph 32 流回绕 cuBLAS Workspace 悬空指针（2026-12-20 05:20）
 - **故障现象**：`exp_s1_a4_rs_full_10m` 在 5090 顺利推进至 u176（0 回滚/0 故障，u175 断点安全落盘）后，于 **u177**（续训后第 16 次 PPG 切回 PPO 重捕训练图之后）在 `self.graphs.evaluate()` → `self.inference.replay()` 触发 `CUDA error: an illegal memory access was encountered`（无硬件 Xid 错误）。
 - **深度根因（Codex `xhigh + fast`, Turn #13）**：PyTorch 2.12 销毁 `CUDAGraph` 时按 `capture_stream` 释放整条流上的 cuBLAS workspace；而 `torch.cuda.Stream()` 底层在 32 条原生流上轮询分配。第 16 轮 PPG 切换恰为第 32 次图捕获，流句柄回绕撞上了常驻 `self.inference` 推理图的捕获流，释放旧训练图时直接清掉了存活推理图引用的 cuBLAS workspace！若不根治，双机所有 300+ 轮 `cuda_graphs = true` 长训均会在第 16 个 PPG 边界必崩。
-- **彻底修复**：新增 [cuda_graph.py](file:///home/sky/RL/CRRLv2/python/crrlv2/cuda_graph.py) 原生 `cudaStream_t` 独占弱引用租借池，同步接入 [graphs.py](file:///home/sky/RL/CRRLv2/python/crrlv2/training/graphs.py) 与 [evaluation.py](file:///home/sky/RL/CRRLv2/python/crrlv2/evaluation.py)；新增 35 次跨流重捕回归单测，**119/119 项回归全绿**，`verify` `diff_bits = 0`，隔离克隆 `u175` 在正常与 `CUDA_LAUNCH_BLOCKING=1` 模式下均稳定通过 u177–u180 且逐位同哈希，峰值显存零增加（192/256 Legacy `11.82 GiB` / Hybrid `11.84 GiB`）。
+- **彻底修复**：新增 cuda_graph.py（`python/crrlv2/cuda_graph.py`） 原生 `cudaStream_t` 独占弱引用租借池，同步接入 graphs.py（`python/crrlv2/training/graphs.py`） 与 evaluation.py（`python/crrlv2/evaluation.py`）；新增 35 次跨流重捕回归单测，**119/119 项回归全绿**，`verify` `diff_bits = 0`，隔离克隆 `u175` 在正常与 `CUDA_LAUNCH_BLOCKING=1` 模式下均稳定通过 u177–u180 且逐位同哈希，峰值显存零增加（192/256 Legacy `11.82 GiB` / Hybrid `11.84 GiB`）。
 - **双机无缝热更新与续训**：优雅 `SIGTERM` 落盘暂停 `sky-5080` 的 `exp_s1_w3_hybrid_10m`（零损失停于 u48），双机同步补丁核验同源指纹 **`27ab7fecc232214c912fb42f087731a8952d534935f6cfec9e3c45bed33c2bf4`**，双机现已满载续训：`sky-5090`（`rs_full` u175→300 → `spr_self` → `anci_spr_self`），`sky-5080`（`hybrid` u48→300 → `rs_mem_spr` → `belief_v2` → `echo`）。
 
 
@@ -676,7 +468,7 @@ Exp1 仅按外挂拆解为 Oracle (-121) / Ghost (-66) / Ledger (-37)，但深�
 
 ## Stage-1（u300 同尺）5 臂联合 Arena 与机理探针大考裁决（2026-12-20 13:27）
 
-- **评测规格**（[REPORT.md](file:///home/sky/RL/CRRLv2/data/stage1_u300_arena/REPORT.md)，`seed=7301`，64 对/配对 = 2,560 局 + 全 5 项机理探针 12 开局/池，CUDA-Graph 加速仅耗时 **20m 15s**，全部严格 300 轮 / 29.49M 帧同尺）：
+- **评测规格**（REPORT.md（`data/stage1_u300_arena/REPORT.md`），`seed=7301`，64 对/配对 = 2,560 局 + 全 5 项机理探针 12 开局/池，CUDA-Graph 加速仅耗时 **20m 15s**，全部严格 300 轮 / 29.49M 帧同尺）：
 
 | 臂名 | 架构 | `ValDistill` | `aux_mode` | `PrivStateAux` | **Classic6 Elo (95% CI)** | **Core80 零样本 Elo (95% CI)** | **Core80 vs `A0_zero`** | `r_stale` (C6/C80) | Spell Top-1 / ρ (C6 \| C80) | Core80 线性 Recall@8 |
 |---|---|---|---|---|---:|---:|---:|---:|---:|---:|
@@ -702,11 +494,11 @@ Exp1 仅按外挂拆解为 Oracle (-121) / Ghost (-66) / Ledger (-37)，但深�
 
 
 ### Stage-1 最终 6 臂总榜（含 Wave 6 DeltaNet）与 u300→u350/u475 后期斜率终裁（2026-12-20 13:57）
-1. **后期斜率反转证实“慢热高天花板 vs 早期过拟合回撤”**（[stage1_slope_arena/REPORT.md](file:///home/sky/RL/CRRLv2/data/stage1_slope_arena/REPORT.md)，32 对/配对）：
+1. **后期斜率反转证实“慢热高天花板 vs 早期过拟合回撤”**（stage1_slope_arena/REPORT.md（`data/stage1_slope_arena/REPORT.md`），32 对/配对）：
    - 纯公开 `SPR-Self`（`spr_u300 → spr_u350`，仅增 50 轮）：Classic6 暴涨 **`+59.0 Elo`（`962.2 → 1021.2`）**，Core80 暴涨 **`+50.0 Elo`（`962.1 → 1012.1`，对 `A0_zero` 56.25%）**；
    - 原创 `ANCI + SPR-Self`（`anci_u300 → anci_u350`）：Classic6 夺得 **全场第一（`1024.2`，对 `A0_zero` 54.69%，`r_stale` 降至 `3.94%` / Core80 `3.66%`）**；
    - 反观 `Legacy RS Full`（`rs_full_u300 → rs_full_u475`）：Classic6 停滞（`1001.5 → 997.0`），Core80 零样本回撤 **`−36.5 Elo`（`1041.0 → 1004.5`）**，`r_stale` 反弹（`4.82% → 6.14%`），证实无 `R-NaD` / 无 `adaptive_decks` 的特权手牌监督在长程会发生 Classic6 过拟合与自博弈漂移。
-2. **Wave 6 原创探索 `W6_rs_mem_spr`（`rs_10m_mem`, Z2 多时间尺度 DeltaNet 联想矩阵记忆）6 臂总榜与探针双面裁决**（[stage1_u300_arena/REPORT.md](file:///home/sky/RL/CRRLv2/data/stage1_u300_arena/REPORT.md)，300 轮全程 **0 回滚/0 故障**，`arch_gap = 0.571` 全场最低）：
+2. **Wave 6 原创探索 `W6_rs_mem_spr`（`rs_10m_mem`, Z2 多时间尺度 DeltaNet 联想矩阵记忆）6 臂总榜与探针双面裁决**（stage1_u300_arena/REPORT.md（`data/stage1_u300_arena/REPORT.md`），300 轮全程 **0 回滚/0 故障**，`arch_gap = 0.571` 全场最低）：
    - **机理状态探针大获全胜**：在零特权辅助（`PrivStateAux=No`）下，`Matrix` 状态在未见 Core80 线性探针跑出 **全场最高 Recall@8 (`26.83%`)、最高 Hand AP (`23.73%`)、全场最佳 Elixir MAE (`1.897`，超越所有其他 5 臂！)**、**Core80 最低 `r_stale` (`4.44%`)**、最高法术/建筑 Spearman（`+0.326 / +0.365`）与正向 Matrix 清零对抗（Core80 `54.17%`）！
    - **但对弈 Elo 落败（Classic6 `915.1` / Core80 `932.5`）且机理精确锁定瓶颈**：`Matrix JS` 仅 **`1.22e-6 ~ 2.21e-6`**（零初始化读出投影在无 `ValDistill` 的稀疏 PPO 梯度下几乎未打开），同时拖慢了主干 GRU/Echo 收敛（`GRU Tile JS` 降至 `0.00546`）。**决策**：暂不带病合入 Stage-2 主力冲冠线，留待后续专门验证“非零 LayerScale 读出 + `ValDistill=Yes`”解锁其已验证的 26.8% / 1.897 记忆金矿！
 3. **漏斗剪枝**：基于 `W3_hybrid`（`belief_v2 + ValDistill=No`）崩盘 −138 Elo 的实证，果断提前终止 `sky-5080` 上刚启动 15 分钟的 `exp_s1_w3_belief_v2_10m`（省下 3.5 小时 5080 算力），双机全部切入 **Stage-2（900 轮中程擂台，2×2 严控消融矩阵）**！
@@ -714,7 +506,7 @@ Exp1 仅按外挂拆解为 Oracle (-121) / Ghost (-66) / Ledger (-37)，但深�
 ---
 
 ## Stage-2（900 轮中程擂台，2×2 严控冠军竞速矩阵）设计与启动（2026-12-20 14:00）
-- **共享 Stage-2 配方**（[recipe_rnad_v1.cfg](file:///home/sky/RL/CRRLv2/configs/stage2/recipe_rnad_v1.cfg)）：`warmup_updates=40`，`schedule_frames=120M`，`prior_decay=15M→90M`，`tile_decay=15M→90M`，`leak_weight=0.03`，`adaptive_decks=true` + `sharp_frac=0.35`（8M 起启，专治 `hog-cycle/xbow` 坍缩），**`[magnet] mode=rnad, alpha=0.01, refresh_updates=50`**（专治 `rs_full_u475` 漂移回撤），`replay_mix_frac=0.12`，`critic_epochs=2`，`checkpoint_every=50`。
+- **共享 Stage-2 配方**（recipe_rnad_v1.cfg（`configs/stage2/recipe_rnad_v1.cfg`））：`warmup_updates=40`，`schedule_frames=120M`，`prior_decay=15M→90M`，`tile_decay=15M→90M`，`leak_weight=0.03`，`adaptive_decks=true` + `sharp_frac=0.35`（8M 起启，专治 `hog-cycle/xbow` 坍缩），**`[magnet] mode=rnad, alpha=0.01, refresh_updates=50`**（专治 `rs_full_u475` 漂移回撤），`replay_mix_frac=0.12`，`critic_epochs=2`，`checkpoint_every=50`。
 - **双机 2×2 严控四臂矩阵（全部 Classic6, seed 642, 900 轮, `--publish-history` 自动保留 u300/u600/u900 曲线）**：
   1. **`S2-1`（`sky-5090` 首跑）**：`exp_s2_anci_spr_vd_rnad_10m` — `anci_10m_full` + `SPR-Self` + **`ValDistill=Yes`** + `R-NaD`（纯度：`Prior=Yes[衰减] / PrivStateAux=No / OppAct=No / PrivCritic=Yes / ValDistill=Yes`）；
   2. **`S2-2`（`sky-5080` 首跑）**：`exp_s2_rs_spr_vd_rnad_10m` — `rs_10m_full` + 完全相同配方（严格单变量检验 900 轮尺度下 `ANCI` vs `RS Full` 与 Stage-2 配方相对 `A4_rs_full` 的净增益）；
@@ -727,7 +519,7 @@ Exp1 仅按外挂拆解为 Oracle (-121) / Ghost (-66) / Ledger (-37)，但深�
 
 ## Stage-2（900 轮中程擂台）总决赛裁决、多里程碑斜率与 Stage-3 冲冠蓝图（2026-12-21 14:00）
 
-### 1. 6 臂总决赛 Arena 与全套机理探针（[stage2_u900_arena/REPORT.md](file:///home/sky/RL/CRRLv2/data/stage2_u900_arena/REPORT.md)，64 对/配对 = 3,840 局 + 12 开局/池探针）
+### 1. 6 臂总决赛 Arena 与全套机理探针（stage2_u900_arena/REPORT.md（`data/stage2_u900_arena/REPORT.md`），64 对/配对 = 3,840 局 + 12 开局/池探针）
 双机累计零故障跑满 `S2-1`（900u, 11.50h, 5090）、`S2-2`（900u, 16.55h, 5080, **全程 0 回滚**）、`S2-3`（纯零先验 `Prior=No`, 900u, 11.55h, 5090），全部较官方 A1 零点基线实现 **+158 ~ +301 Elo 历史性跃升**：
 
 | 臂名 | 架构与配方 | 纯度 (`Prior/PrivAux/ValDistill`) | **Classic6 Elo (vs `A0_zero` WR)** | **Core80 零样本 Elo (vs `A0_zero` WR)** | `r_stale` (C6/C80) | Core80 记忆对抗 / Recall@8 / 圣水 MAE | 法术 Top-1 / ρ (C80) |
@@ -739,14 +531,14 @@ Exp1 仅按外挂拆解为 Oracle (-121) / Ghost (-66) / Ledger (-37)，但深�
 
 - **重大纯零先验成果（`S2-3`）**：零动作先验 + 零特权状态辅助 + 零满水惩罚下，完全从终局 ±1 奖励自发学会攒费打 7+ 费核心（`7p` 出牌 u50 `13` → u449 `168` → u900 `133`），暴打官方 `A0_zero` **+158.2 Elo（Classic6 65.6% / Core80 69.5%）**，甚至在 Classic6 正面逼平 `S2-1`（64–64）！
 
-### 2. 10 点多里程碑成长曲线（[stage2_growth_arena/REPORT.md](file:///home/sky/RL/CRRLv2/data/stage2_growth_arena/REPORT.md)，`u300 → u600 → u900`，24 对/配对）
+### 2. 10 点多里程碑成长曲线（stage2_growth_arena/REPORT.md（`data/stage2_growth_arena/REPORT.md`），`u300 → u600 → u900`，24 对/配对）
 - **后段加速暴涨（远未触顶！）**：
   - `S2-2`（`RS Full`）：Classic6 `893.7 → 956.2 (+62.5) → 1222.2 (+266.0!!)`；Core80 `939.8 → 983.1 (+43.3) → 1183.0 (+199.9!!)`；
   - `S2-1`（`ANCI`）：Classic6 `912.8 → 992.9 (+80.1) → 1201.5 (+208.6!!)`；Core80 **`933.7 → 933.7 (+0.0，恰逢 u501–u650 回滚风暴停滞！) → 1148.6 (+214.9!!，风暴平息后增速反超 S2-2！)`**；
 - **`SPR-Self` vs `Legacy`（同 `ValDistill=Yes + R-NaD` 严格单变量对照 @ u300）**：纯公开 `S2-2@u300`（`PrivStateAux=No`）在未见 **Core80 上以 `+32.2 Elo` 显著领先有特权辅助的 `S2-4@u300`（`939.8` vs `907.6`）**，Classic6 持平（`893.7` vs `904.9`），证实零特权公开世界模型泛化更强（待 `S2-4` 今晚完成 u900 复核终局）。
 
 ### 3. Neon × Codex（`xhigh + fast`, Turn #14）深度归因与五项关键纠偏
-Codex 对全部 2,700 轮日志、缓存对局与 u900 断点进行了只读审计（[stage3_audit_reply.md](file:///home/sky/RL/CRRLv2/data/tmp/stage3_audit_reply.md)），纠正并精准定位了五个决定 Stage-3 架构的事实：
+Codex 对全部 2,700 轮日志、缓存对局与 u900 断点进行了只读审计（stage3_audit_reply.md（`data/tmp/stage3_audit_reply.md`）），纠正并精准定位了五个决定 Stage-3 架构的事实：
 1. **`S2-1` 全部 39 次 PPO 回滚均为条件落点 KL 越界（`k3[2] > 0.090`，峰值 `0.311` vs `S2-2` `0.062`）**，30/39 集中在 u501–u650（17/27 轮于 u541–u567 拒绝），与 `S2-1` Core80 在 `u300→u600` 的零增长完全吻合！根因为 `anci.py` 离散 Top-12 硬截断在 12/13 名互换时产生 $O(d_i)$ 跳变（`anci/tile` RMS 从 u100 到 u900 增长 15.5×）。
 2. **共同对手 49 胜差距的 90%（44/49 胜）集中在两套卡组**：`Hog`（−19 胜）与 `X-Bow`（−25 胜），其中 `X-Bow vs Lava` 仅 `4/20` vs `S2-2` `16/20`；而双池直接交手 `S2-1` 132–124（51.56%，95% CI `[47.3%, 55.9%]`）为统计均势。
 3. **`ANCI` 的 14× 法术 Oracle 优势主要来自训练后的提案主干表征本身**（Proposal 单独即达 `29.98% / 27.80%` Top-1，Full 略降 `−0.9~−1.4 pp` 但残差对抗 Core80 达 `58.33%`），说明 ANCI 训练重塑了几何表征，而显式残差学到了超越瞬时 Oracle 的策略性微调。
@@ -777,7 +569,7 @@ Codex 对全部 2,700 轮日志、缓存对局与 u900 断点进行了只读审�
 ## Stage-2 `S2-4@u900` 终极定案与 Stage-3 `S3-1@u500/600/650` 体检与机理深审（2026-12-22 00:25）
 
 ### 1. Stage-2 补全：`S2-4` (`Legacy`, `PrivStateAux=Yes`) vs `S2-2` (`SPR-Self`, `PrivStateAux=No`) 900u 终极裁决
-`sky-5080` 上 `S2-4`（`exp_s2_rs_legacy_vd_rnad_10m`，900u，16.43h，3 次回滚）于 2026-12-21 23:01 零故障完工。在 64 对双池 + 16 开局全探针实测（[stage2_s24_verdict/REPORT.md](file:///home/sky/RL/CRRLv2/data/stage2_s24_verdict/REPORT.md)）中，结果呈现清晰双面性：
+`sky-5080` 上 `S2-4`（`exp_s2_rs_legacy_vd_rnad_10m`，900u，16.43h，3 次回滚）于 2026-12-21 23:01 零故障完工。在 64 对双池 + 16 开局全探针实测（stage2_s24_verdict/REPORT.md（`data/stage2_s24_verdict/REPORT.md`））中，结果呈现清晰双面性：
 
 | 臂名（900u） | `PrivStateAux` | Classic6 BT Elo (vs `A0_zero` / H2H) | Core80 BT Elo (vs `A0_zero` / Δ Elo) | `r_stale` (C6/C80) | Spell Top-1 (C6/C80) | Hidden Recall@8 / Hand AP |
 |---|---|---|---|---|---|---|
@@ -794,7 +586,7 @@ Codex 对全部 2,700 轮日志、缓存对局与 u900 断点进行了只读审�
 2. **`anci_v2` 满分布卡牌池化的 3.4× 法术衰减不对称**：在相同公共轨迹上实测，法术平均合法格 `453.9`（非法术 `196.1`），导致未归一化的 $M_c = \sum_{i\in\mathrm{Top12}} P_{\mathrm{full}}(i) g_i$ 在法术侧仅 **`0.163`**（非法术 **`0.550`**），卡牌反事实残差 L2 范数被系统性压低 **3.94 倍（`0.594` vs `2.340`）**；
 3. **排除了两项次要担忧**：`Expired = 732`（u500）与 `Rollout_s = 14.3s` 介于 `S2-1`/`S2-2` 之间，属健康吞吐；`anci_v2` 权重范数平稳且截至 **u759** 仅 **11 次 PPO 回滚**（同期 `S2-1` 已 38+ 次）。
 
-### 3. Stage-3 `S3-1@u500/600/650` 无打断 5080 实测体检（[stage3_u600_checkup/REPORT.md](file:///home/sky/RL/CRRLv2/data/stage3_u600_checkup/REPORT.md)、[stage3_u600_temp1/REPORT.md](file:///home/sky/RL/CRRLv2/data/stage3_u600_temp1/REPORT.md)、[s3drv](file:///home/sky/RL/CRRLv2/data/stage3_u600_oracle_s3drv/probes.md)、[s2drv](file:///home/sky/RL/CRRLv2/data/stage3_u600_oracle_s2drv/probes.md)）
+### 3. Stage-3 `S3-1@u500/600/650` 无打断 5080 实测体检（stage3_u600_checkup/REPORT.md（`data/stage3_u600_checkup/REPORT.md`）、stage3_u600_temp1/REPORT.md（`data/stage3_u600_temp1/REPORT.md`）、s3drv（`data/stage3_u600_oracle_s3drv/probes.md`）、s2drv（`data/stage3_u600_oracle_s2drv/probes.md`））
 同步 Wave 7 至 `sky-5080`（双机 `source_sha256 = 093ea1e337308cb57380c819b04c0327baece474e3b7eda424d7960727d3410e`，`verify diff_bits=0`，29/29 Wave 7 GPU 测试全过）后，零打断 5090 完成全套 32 对双池 + 原温 `(1,1,1)` + 互换主驾 `--oracle-peer` 体检：
 
 | 臂名 | Classic6 (Std) | **Core80 Zero-Shot (Std)** | Classic6 `(1,1,1)` 原温 | Paired Spell Spearman (`S3drv / S2drv`) | Classic6 / Core80 Spell Top-1 |
@@ -833,10 +625,10 @@ Codex 对全部 2,700 轮日志、缓存对局与 u900 断点进行了只读审�
 ### 2. Round-1 Rolling BR Exploiter (`exp_s3_br_r1_10m`) 独立筛验：成功击穿 `S3-1@u750`
 - 在 `sky-5080` 从 `S3-1@u750` 热启 200u（`2.95h`, 峰值 `12.28 GiB`, `opt_entropy_beta = 0.0015`, 纯 `mode = none` Best-Response，目标 70% `u750` / 20% `{u500, u650}` / 10% self）：
   - 仅加通用 `opt_entropy_beta = 0.0015` 就在 200 轮内把坍缩的法术率从 **`1.13%` 救回 `5.06%`**（`h_opt` `0.195 → 0.336`）；
-  - **256 对 Classic6 筛验**（[stage3_br_r1_screen_c6/REPORT.md](file:///home/sky/RL/CRRLv2/data/stage3_br_r1_screen_c6/REPORT.md)）：**`BR_r1_u200` `291–221` 击败 `S3-1@u750`（`56.84%` WR, `+47.6 Elo`, 95% CI 完全不重叠）**；
-  - **64 对 Core80 零样本筛验**（[stage3_br_r1_screen_c80/REPORT.md](file:///home/sky/RL/CRRLv2/data/stage3_br_r1_screen_c80/REPORT.md)）：**`BR_r1_u200` `82–46` 碾压 `S3-1@u750`（`64.06%` WR, `+98.8 Elo`，全 8 类套牌通吃）**！
+  - **256 对 Classic6 筛验**（stage3_br_r1_screen_c6/REPORT.md（`data/stage3_br_r1_screen_c6/REPORT.md`））：**`BR_r1_u200` `291–221` 击败 `S3-1@u750`（`56.84%` WR, `+47.6 Elo`, 95% CI 完全不重叠）**；
+  - **64 对 Core80 零样本筛验**（stage3_br_r1_screen_c80/REPORT.md（`data/stage3_br_r1_screen_c80/REPORT.md`））：**`BR_r1_u200` `82–46` 碾压 `S3-1@u750`（`64.06%` WR, `+98.8 Elo`，全 8 类套牌通吃）**！
 
-### 3. `S3-1@u950` 里程碑实测与果断止损复盘（[stage3_u950_milestone/REPORT.md](file:///home/sky/RL/CRRLv2/data/stage3_u950_milestone/REPORT.md)，32 对双池）
+### 3. `S3-1@u950` 里程碑实测与果断止损复盘（stage3_u950_milestone/REPORT.md（`data/stage3_u950_milestone/REPORT.md`），32 对双池）
 | 臂名 | Classic6 BT Elo (vs `A0_zero`) | Core80 BT Elo (vs `A0_zero`) | 关键说明 |
 |---|---|---|---|
 | **`S2_1_u900`** (`anci`, `sched=120M`, `tile=90M`) | **1119.8** (82.81%) | **1060.0** (73.44%) | Stage-2 冠军 |
@@ -862,14 +654,14 @@ Codex 对全部 2,700 轮日志、缓存对局与 u900 断点进行了只读审�
 ## Wave 8 `anci_loop_10m@u900` 实证复盘与 Wave 9（Inkling 式主干循环 `rs_loop_10m` + 衰减选牌熵）5090 验收启动（2026-12-22 19:45）
 
 ### 1. Wave 8 `anci_loop_10m@u900` 64 对双池 Test-Time Compute Scaling 实测与因果干预解剖
-`exp_w8_anci_loop_5090_10m`（`anci_loop_10m`, 900u, 12.96h, 峰值 `15.55 GiB`）创下全项目最高稳定性纪录：**全周期仅 1 次 PPO 回滚（u116，此后 u117–u900 连续 784 轮 0 回滚）、0 故障、`mb0_k3 <= 3.5e-11`**，且 `xbow` 内部胜率首破 `53.9%`、`Mixed spells = 5.72%`。但在 64 对双池标准温（[wave8_loop_scaling_arena/REPORT.md](file:///home/sky/RL/CRRLv2/data/wave8_loop_scaling_arena/REPORT.md)）与 `(1,1,1)` 原温（[wave8_loop_temp1_arena/REPORT.md](file:///home/sky/RL/CRRLv2/data/wave8_loop_temp1_arena/REPORT.md)）及机理探针（[wave8_loop_probes_L4/probes.json](file:///home/sky/RL/CRRLv2/data/wave8_loop_probes_L4/probes.json)）中，暴露出明确的反证结论：
+`exp_w8_anci_loop_5090_10m`（`anci_loop_10m`, 900u, 12.96h, 峰值 `15.55 GiB`）创下全项目最高稳定性纪录：**全周期仅 1 次 PPO 回滚（u116，此后 u117–u900 连续 784 轮 0 回滚）、0 故障、`mb0_k3 <= 3.5e-11`**，且 `xbow` 内部胜率首破 `53.9%`、`Mixed spells = 5.72%`。但在 64 对双池标准温（wave8_loop_scaling_arena/REPORT.md（`data/wave8_loop_scaling_arena/REPORT.md`））与 `(1,1,1)` 原温（wave8_loop_temp1_arena/REPORT.md（`data/wave8_loop_temp1_arena/REPORT.md`））及机理探针（wave8_loop_probes_L4/probes.json（`data/wave8_loop_probes_L4/probes.json`））中，暴露出明确的反证结论：
 - **标准温 64 对双池**：`Loop_L1..L8` 落在 Classic6 `1006.7–1014.3` / Core80 `999.1–1002.2`（对 `A0_zero` +258 Elo、对 `S3-1@u950` +68 Elo，但仍落后 `S2_1_u900` `1089.6 / 1044.5` 与 `S2_2_u900` `1052.0 / 1077.7`），且 **`L=1, 2, 4, 6, 8` 互打基本打平**（直面 `L8 vs L1 = 62–66` 双池均为 `48.44%`，配对重拟合 `L8−L1` 95% CI 全部跨零）；原温 `(1,1,1)` 亦同（`S2_1_u900 = 1113.7 / 1081.8` vs `Loop = 1005–1019 / 1001–1015`）。
 - **Codex 逐路径因果屏蔽硬证据（同轨迹 172 自由决策）**：
   - 屏蔽 4 模态条件对手反制（退回先验）：策略 KL 仅 **`1.40e-11`**（整块移除仅 `1.02e-8`），证明 4 模态模块近乎休眠；
   - 屏蔽候选→实体跨注意：`S2-1@900` KL 达 **`6.94e-4`**（`V2N@700` `6.04e-5`），而 `Loop@900` 仅 **`3.90e-7`**（弱 1,780×！）；
   - 整块移除 ANCI 残差 KL 为 **`5.67e-3`**，但 `L2→L4` 增量 KL 仅 **`3.67e-7`**（相差 **10,480×**！），说明输出头直接从含成型 Planner 与格特征的初始 $q_0$ 抄近路，99.99% 残差在第 1 圈即完成；
   - 初始 Top-12 对法术 Oracle 最优格召回率仅 **`10.29%`**（`S2-1` 为 `58.73%`），且 `ValDistill` 完全绕过循环、`SPR-Self` 却强依赖变深度 `E^L`（norm `8.997`）。
-- **同期 5080 非循环对照臂 `V2N@u700` 抽测**（[wave8_v2n_u700_check/REPORT.md](file:///home/sky/RL/CRRLv2/data/wave8_v2n_u700_check/REPORT.md)）：虽测出极高即时 Oracle（Unit Top-1 `25.0%`、Bldg `62.9%`），但在 32 对双池仅 `844.4 / 869.8 Elo`（`17–47` 负于 `Loop@900`），实锤①不能以即时 Oracle 替代真实对局选型；② `lr_scale = 0.75` + 恒定 `opt_entropy_beta = 0.0015` 将收敛整体拖慢约 200–250 轮并使 u900 `h_opt` 滞留在 `0.425`（`S2-1` 为 `0.204`）。`V2N` 将在 5080 跑满 u900（预计 ~22:35）以完成严格闭环。
+- **同期 5080 非循环对照臂 `V2N@u700` 抽测**（wave8_v2n_u700_check/REPORT.md（`data/wave8_v2n_u700_check/REPORT.md`））：虽测出极高即时 Oracle（Unit Top-1 `25.0%`、Bldg `62.9%`），但在 32 对双池仅 `844.4 / 869.8 Elo`（`17–47` 负于 `Loop@900`），实锤①不能以即时 Oracle 替代真实对局选型；② `lr_scale = 0.75` + 恒定 `opt_entropy_beta = 0.0015` 将收敛整体拖慢约 200–250 轮并使 u900 `h_opt` 滞留在 `0.425`（`S2-1` 为 `0.204`）。`V2N` 将在 5080 跑满 u900（预计 ~22:35）以完成严格闭环。
 
 ### 2. Wave 9（Inkling 式主干循环 `rs_loop_10m` + 衰减选牌熵 `recipe_w9_v1`）设计与 5090 真机验收
 借鉴 Thinking Machines Lab **Inkling 2 Mini（Looped Transformer）** 的“Prelude → 主干循环 Core → Coda + 零初始化跨圈消息门控 + Prelude 锚定”思想，由 `codex-max`（`gpt-6.3-astra max fast`, Turn #3）实现并在 RTX 5090 一次通过全套真机验收：
@@ -893,7 +685,7 @@ Codex 对全部 2,700 轮日志、缓存对局与 u900 断点进行了只读审�
 ## Wave 8 收官裁决（`V2N@u900`）与 Wave 9 `sky-5080` 真机验收 + `W9-B@u200` 跨圈消息早期实测（2026-12-22 23:20）
 
 ### 1. Wave 8 收官 64 对双池决战（`V2N@u900` vs `Loop@u900_L4` vs `S2_1` vs `S2_2`）
-`exp_w8_anci_v2n_900_10m`（`anci_v2n_10m`, RTX 5080, 900u, `18.39h`, 峰值 `13.56 GiB`, **仅 5 次 PPO 回滚 / 0 故障**）在 u700→u900 后段大幅反攻（`arch_gap 0.640 → 0.463`、`xbow 0.515 → 0.596`、`hog-cycle 0.275 → 0.443`、`h_opt 0.584 → 0.325`、`Mixed spells = 5.10%`）。在 `sky-5080`（`source_sha256 = 71f45806130e...` 与 `sky-5090` 严格一致）完成的 64 对双池标准温 Arena + 16 局探针（[wave8_v2n_u900_final/REPORT.md](file:///home/sky/RL/CRRLv2/data/wave8_v2n_u900_final/REPORT.md)）中：
+`exp_w8_anci_v2n_900_10m`（`anci_v2n_10m`, RTX 5080, 900u, `18.39h`, 峰值 `13.56 GiB`, **仅 5 次 PPO 回滚 / 0 故障**）在 u700→u900 后段大幅反攻（`arch_gap 0.640 → 0.463`、`xbow 0.515 → 0.596`、`hog-cycle 0.275 → 0.443`、`h_opt 0.584 → 0.325`、`Mixed spells = 5.10%`）。在 `sky-5080`（`source_sha256 = 71f45806130e...` 与 `sky-5090` 严格一致）完成的 64 对双池标准温 Arena + 16 局探针（wave8_v2n_u900_final/REPORT.md（`data/wave8_v2n_u900_final/REPORT.md`））中：
 
 | Arm | Profile (Purity: Prior=Yes, PrivStateAux=No, PrivCritic=Yes, ValDistill=Yes, SPR-Self) | Classic6 BT Elo (95% CI) | Core80 BT Elo (95% CI) | Δ Elo | vs A0_zero (C6 / C80) | Spell Top-1 (C6/C80) | Unit Top-1 (C6/C80) |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -908,8 +700,8 @@ Codex 对全部 2,700 轮日志、缓存对局与 u900 断点进行了只读审�
   2. **但 Wave 8 两条臂共同落后 Stage-2 冠军线 `-70 Elo`（C6）/ `-55~-76 Elo`（C80）**：二者唯一共同配方差异正是 **`lr_scale = 0.75` + 恒定不衰减 `opt_entropy_beta = 0.0015`**，导致 u900 末段选牌熵（`0.325–0.425`）与落点熵（`0.672–0.71`）仍显著高于 `S2-1/S2-2`（`0.204–0.211` / `0.56–0.59`）。这直接印证了 Wave 9 率先改用**余弦衰减 `opt_entropy_beta (0.0015 → 0.00025)`** 并在 `W9-C` 预留 `lr_scale = 1.0` 对照的判断！
 
 ### 2. Wave 9 `sky-5080` 真机验收 & `W9-B@u200` 跨圈消息门控早期机理实测
-- **RTX 5080 真机验收全绿**（[run_5080_w9_handoff.log](file:///home/sky/RL/CRRLv2/data/tmp/run_5080_w9_handoff.log)）：`verify` `diff_bits = 0`，`tests/test_wave9_rs_loop.py` **40/40 passed（103.17s）**，双机 `source_sha256 = 71f45806130e69c462a31a1ae9b16fa64158f4730930e50f48d2928f79e05007` 逐字节一致。
-- **`W9-B`（5090 实时至 `u278/900`）与 `W9-B@u200` 跨圈消息探针**（[wave9_w9b_u200_probe/probes.md](file:///home/sky/RL/CRRLv2/data/wave9_w9b_u200_probe/probes.md)）：
+- **RTX 5080 真机验收全绿**（run_5080_w9_handoff.log（`data/tmp/run_5080_w9_handoff.log`））：`verify` `diff_bits = 0`，`tests/test_wave9_rs_loop.py` **40/40 passed（103.17s）**，双机 `source_sha256 = 71f45806130e69c462a31a1ae9b16fa64158f4730930e50f48d2928f79e05007` 逐字节一致。
+- **`W9-B`（5090 实时至 `u278/900`）与 `W9-B@u200` 跨圈消息探针**（wave9_w9b_u200_probe/probes.md（`data/wave9_w9b_u200_probe/probes.md`））：
   - **门控权重 `loop/gate_up` 单调平滑打开**：`u0: 0.0000 → u50: 0.2008 → u100: 0.3185 → u150: 0.3968 → u200: 0.4593 → u250: 0.5173`（`gate_down` 同步 `2.8440 → 3.0249`），至今 `u278` 保持 **0 回滚 / 0 故障**、峰值 `15.05 GiB`、`Mixed spells = 10.61%`、`evA = 0.920`。
   - **仅第 200 轮即已远超 Wave 8 第 900 轮的跨圈因果效应（事前预测②初步命中！）**：
     - `1→2` 深度跃迁：标准温条件落点 KL 达 **`9.28e-4`（C6）/ `8.24e-4`（C80）**（Wave 8 `Loop@u900` 仅 `~1e-6`，放大约 **200–800×**！），**已翻转 `5.67%`（C6）/ `5.23%`（C80）的落点 argmax**；
@@ -922,13 +714,13 @@ Codex 对全部 2,700 轮日志、缓存对局与 u900 断点进行了只读审�
 ## Wave 9 `W9-B@u900` 终评留档与研究重置（2026-12-23 10:05）
 
 - **`W9-B`（`rs_loop_10m`, 固定 `L=3`, 900u, RTX 5090, `12.254h`, 峰值 `15.39 GiB`, 0 回滚 / 0 故障）最终 64 对双池成绩**：
-  - **标准温 10 臂**（[wave9_w9b_u900_arena64/REPORT.md](file:///home/sky/RL/CRRLv2/data/wave9_w9b_u900_arena64/REPORT.md)）：
+  - **标准温 10 臂**（wave9_w9b_u900_arena64/REPORT.md（`data/wave9_w9b_u900_arena64/REPORT.md`））：
     - Classic6：`S2_1 = 1094.5`、`S2_2 = 1089.5`、`S2_4 = 1055.0`、`V2N = 1016.7`；**`W9B_L1..L6` 全部打平在 `996.9–1000.3`**（`L1 1000.3` / `L3 999.2` / `L4 997.5` / `L2,L6 996.9`；`L1→L3` 改变了 25% 对局结果但净胜 `−2` 局，`95% CI [-26.0, +26.1]`）；
     - Core80 零样本：`S2_4 = 1061.3`、`S2_2 = 1048.5`、`S2_1 = 1043.5`；**`W9B_L1 (1017.5) > L2 (1002.1) > L3/L4 (998.3) > L6 (992.8)`**，加深循环反令零样本单调退化 **`-24.7 Elo`**。
-  - **原温 `(1,1,1)` 8 臂**（[wave9_w9b_u900_temp1/REPORT.md](file:///home/sky/RL/CRRLv2/data/wave9_w9b_u900_temp1/REPORT.md)）：
+  - **原温 `(1,1,1)` 8 臂**（wave9_w9b_u900_temp1/REPORT.md（`data/wave9_w9b_u900_temp1/REPORT.md`））：
     - Classic6：`S2_1 = 1117.2`、`S2_2 = 1095.1`、`W9B_L1 = 1018.8 > L6 1005.2 > L4 1000.9 > L3 1000.2 > L2 995.2`；
     - Core80：`S2_1 = 1091.5`、`S2_2 = 1071.1`、`W9B_L1..L6 = 996.6–1009.8`（全深度打平）。
-  - **机制与配方审计结论**（[wave9_w9b_u900_probes/probes.md](file:///home/sky/RL/CRRLv2/data/wave9_w9b_u900_probes/probes.md)、[codex_w10_full_reply.md](file:///home/sky/RL/CRRLv2/data/tmp/codex_w10_full_reply.md)）：`W9-B` 跨圈门控虽真实打开（`gate_up 0.931`，`1→2` 条件落点 KL `0.013`），但无动作条件演化与单步改进监督，未能产生净战力收益；同时 Codex 证实无代码回归，Wave 8/9 普遍落后 `S2_1/S2_2` 70–95 Elo 主因系 `lr_scale=0.75`（等价仅训到 `S2-2@u575`）+ 非加权 `opt_entropy_beta=0.0015` + `direct` 课程与陈旧 PFSP 叠加。
+  - **机制与配方审计结论**（wave9_w9b_u900_probes/probes.md（`data/wave9_w9b_u900_probes/probes.md`）、codex_w10_full_reply.md（`data/tmp/codex_w10_full_reply.md`））：`W9-B` 跨圈门控虽真实打开（`gate_up 0.931`，`1→2` 条件落点 KL `0.013`），但无动作条件演化与单步改进监督，未能产生净战力收益；同时 Codex 证实无代码回归，Wave 8/9 普遍落后 `S2_1/S2_2` 70–95 Elo 主因系 `lr_scale=0.75`（等价仅训到 `S2-2@u575`）+ 非加权 `opt_entropy_beta=0.0015` + `direct` 课程与陈旧 PFSP 叠加。
 - **副机与方向重置**：`sky-5080` 上 `W9-D` 已优雅 `SIGTERM` 暂停于 `u566`（0 回滚，断点保留）；封存 SPR / ANCI / Looped / DeltaNet / R-NaD，转入“人类定大方向 + 奥卡姆剃刀极简基线（Base Arm 1 & Base Arm 2）”路线，待人类拍板后启动。
 
 ---
@@ -974,7 +766,7 @@ Codex 对全部 2,700 轮日志、缓存对局与 u900 断点进行了只读审�
 3. **Fix 3（`opponent_sampling = balanced`）**：50% 最新 SP + 50% 冻结按 4×12.5% 确定性配额（最新、次新、`(1-p)^2+p(1-p)=1-p` 历史、均匀历史）+ 32 对硬上限移除粘滞锁（13 快照 35% Sharp 实测最新 2 快照新对由 `0/512 → 256/512`、吞吐无退化）。
 4. **验收**：Codex 全仓 **687/687 passed** + RTX 5090 满尺寸 8u（Base1 `+0.04%` / Base2 `-0.81%`）+ 双分支续训逐位一致 + `verify diff_bits=0`；Gemini 独立复验 **37/37 passed**；同步 `sky-5080` 校验 `source_sha256` 逐字节一致。
 
-### 4. `Base2@u300` 新双口径 96 开局 Core80 探针实测（[probes.md](file:///home/sky/RL/CRRLv2/data/tmp/base2_u300_probes/probes.md)）
+### 4. `Base2@u300` 新双口径 96 开局 Core80 探针实测（probes.md（`data/tmp/base2_u300_probes/probes.md`））
 - **记牌能力（Core80 零样本，64 训 / 32 验 = 48,308 验证行）**：
   - `visible_only` 严格已见后离开棋盘的记忆召回 **`hidden.recall_remembered = 59.82%`**（79,335 样本）远超 `planner = 27.94%`；
   - `obs_truth`：`hidden.recall_seen = 61.11%`、`recall_at_8 = 50.76% [46.1%, 55.0%]`、`hand_ap = 0.3689 [0.3255, 0.4081]`、`hand_f1 = 0.3350`（均显著高于 `planner`：`30.50% / 28.72% / 0.2648 / 0.2249`）。
@@ -994,7 +786,7 @@ Codex 对全部 2,700 轮日志、缓存对局与 u900 断点进行了只读审�
 
 ## `rs_3m_gru` 落地、双机速度校准与方案 A（速弩 1v1 `10M vs 3M`）启动（2026-12-23 19:18）
 
-- **战略定调**：经人类与 Gemini/Codex 盲审一致确认，暂时搁置 CR-Kata 外挂对照，双机全投入 Strict Human-S0，先在速弩 1v1 上按**等帧数 + 等 5090 墙钟**双口径实测 `rs_10m_gru (11.14M)` vs `rs_3m_gru (3.02M)` Scaling Law，并新建 [docs/NEXT_GOALS.md](docs/NEXT_GOALS.md) 记录后续研究构想（含反事实双方停手物理辅助任务、正弦周期熵、`FirstLight-Zero` 借鉴项等）。
+- **战略定调**：经人类与 Gemini/Codex 盲审一致确认，暂时搁置 CR-Kata 外挂对照，双机全投入 Strict Human-S0，先在速弩 1v1 上按**等帧数 + 等 5090 墙钟**双口径实测 `rs_10m_gru (11.14M)` vs `rs_3m_gru (3.02M)` Scaling Law，并新建 [docs/NEXT_GOALS.md](../IDEAS.md) 记录后续研究构想（含反事实双方停手物理辅助任务、正弦周期熵、`FirstLight-Zero` 借鉴项等）。
 - **代码交付与验收（`c826a74`，`source_sha256 = 11b0e566...`）**：
   - 新增 `rs_3m_gru`（`d=192, ent_L=2, plan_L=2, grid32=64, gru=160, c_tile=16`，部署 `3,023,549` / 含辅助头 `3,089,469`），15/15 既有 profile 布局与输出 0 漂移；
   - `probes.py` 新增 `--pool fixed --deck <deck>` 支持固定卡组 8 选 4 手牌循环探针与 `macro` 清零对决；`health.py` / `trainer.py` 新增轻量 `actions.play_by_card` 分卡出牌与出牌圣水统计；
@@ -1005,5 +797,5 @@ Codex 对全部 2,700 轮日志、缓存对局与 u900 断点进行了只读审�
   - `sky-5080`：`rs_3m_gru = 37.921s/轮 (2,592.3 sps, 10.75 GiB, mb0_k3 <= 6.1e-14)` → 5090/5080 硬件速度比 `1.756×`；
   - **等墙钟精确对齐**：`10M@u100/u200/u300` 对应 `3M@u123.9/u247.8/u371.7`，精准落入 `3M` 每 25u 发布的 `u125/u250/u375`（误差 `< 0.9%`），同时 `u300 vs u300` 覆盖严格等帧数对比。
 - **双机启动配置（三维度纯度：`人工动作先验=Yes / 特权记牌算费监督=Yes(obs时钟) / 特权Critic=Yes`）**：
-  - `sky-5090`：[configs/exp_scale_xbow_10m/run.cfg](configs/exp_scale_xbow_10m/run.cfg) → `data/exp_scale_xbow_10m`（`300u`, `eval_every=50`, 预计 ~2.25h）；
-  - `sky-5080`：[configs/exp_scale_xbow_3m/run.cfg](configs/exp_scale_xbow_3m/run.cfg) → `data/exp_scale_xbow_3m`（`375u`, `eval_every=25`, 预计 ~4.0h）。
+  - `sky-5090`：`configs/exp_scale_xbow_10m/run.cfg` → `data/exp_scale_xbow_10m`（`300u`, `eval_every=50`, 预计 ~2.25h）；
+  - `sky-5080`：`configs/exp_scale_xbow_3m/run.cfg` → `data/exp_scale_xbow_3m`（`375u`, `eval_every=25`, 预计 ~4.0h）。
