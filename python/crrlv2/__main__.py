@@ -92,7 +92,7 @@ def main():
                         exclude7=cfg.exclude7, exclude8=cfg.exclude8)
             if cfg.eval_every and cfg.eval_opponent:
                 from .publication import check_opponent
-                check_opponent(cfg.eval_opponent, cfg.observation)
+                check_opponent(cfg.eval_opponent, cfg.observation, cfg.profile)
             if cfg.eval_every and cfg.elo_ladder:
                 from .global_elo import load_ladder, joint_fingerprint
                 if cfg.elo_ladder == 'joint':
