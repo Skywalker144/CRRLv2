@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, deque
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 from hashlib import sha256
 from threading import RLock
 from typing import NamedTuple
@@ -15,6 +15,8 @@ from ..env._spec import DeckSpecV2
 from ..env.decks import CLASSIC6, fixed, STANDARD, classic_core_80, load_decks, draw_mixed
 
 N_CHIPS = 4
+# Two modes (self-play / history), each with a queue per physical leg.
+QUEUES_PER_CHIP = 4
 HISTORY_LIMIT = 40
 MILESTONE_LIMIT = 8
 MILESTONE_EVERY = 600
@@ -64,7 +66,7 @@ class League:
 
     def __init__(self, seed: int, envs_per_chip: int = 128, *,
                  deck_pool: str = "core80", history_every: int = 50,
-                 max_pending_pairs_per_slot: int = 8, max_pair_age_updates: int = 64,
+                 max_pending_pairs_per_queue: int = 64, max_pair_age_updates: int = 64,
                  self_play_frac=.5, pfsp_prior_pairs=8., pfsp_score_decay=.99, pfsp_matchup_decay=.995,
                  pfsp_reuse_pairs=32, history_limit=HISTORY_LIMIT, milestone_limit=MILESTONE_LIMIT,
                  milestone_every_updates=MILESTONE_EVERY,
@@ -77,9 +79,9 @@ class League:
                 and min(milestone_every_updates, pfsp_reuse_pairs, pfsp_prior_pairs) > 0
                 and 0 <= pfsp_score_decay <= 1 and 0 <= pfsp_matchup_decay <= 1):
             raise ValueError("Invalid PFSP settings")
-        if min(max_pending_pairs_per_slot, max_pair_age_updates) < 1:
+        if min(max_pending_pairs_per_queue, max_pair_age_updates) < 1:
             raise ValueError("Invalid pending pair limits")
-        self.max_pending_pairs_per_slot = max_pending_pairs_per_slot
+        self.max_pending_pairs_per_queue = max_pending_pairs_per_queue
         self.max_pair_age_updates = max_pair_age_updates
         self.envs_per_chip = int(envs_per_chip)
         self.n = N_CHIPS * self.envs_per_chip
@@ -134,7 +136,7 @@ class League:
     def _clear_transient(self):
         self.active: list[list[MatchSpec]] = [[], []]
         self.next: list[list[MatchSpec]] = [[], []]
-        self.fifo = [[deque() for _ in range(self.n)] for _ in range(2)]
+        self.fifo = [[deque() for _ in range(N_CHIPS * QUEUES_PER_CHIP)] for _ in range(2)]
         self._pairs: dict[int, _PendingPair] = {}
         self._in_use = [[Counter() for _ in range(N_CHIPS)] for _ in range(2)]
 
@@ -244,13 +246,16 @@ class League:
         return self.decks[i], self.decks[j]
 
     def matchmaker(self, bank: int, row: int) -> MatchSpec:
-        if self.fifo[bank][row]:
-            return self.fifo[bank][row].popleft()
-        opposite = self.fifo[bank][row ^ 1]
-        if len(opposite) >= self.max_pending_pairs_per_slot:
-            self._discard_queued(bank, row ^ 1)
         chip, j = divmod(row, self.envs_per_chip)
         sp = j < self.self_play
+        # first_sides fixes the history learner's seat by row parity. Pool
+        # eligible rows, keeping pins local and the two ownership modes separate.
+        queue = chip * QUEUES_PER_CHIP + (0 if sp else 2) + (j & 1)
+        ready = self.fifo[bank][queue]
+        if ready:
+            return ready.popleft()
+        if len(self.fifo[bank][queue ^ 1]) >= self.max_pending_pairs_per_queue:
+            self._discard_queued(bank, queue ^ 1, 'overflow')
         oid = -1 if sp else self._balanced_draw()
         a, b = self._sample_decks()
         pair_id = self.next_pair_id
@@ -273,8 +278,8 @@ class League:
                 pair_id, 2 * pair_id + leg, leg, seed, sp, p, swap, blue, red, oid,
                 decision_index=0, arch_a=int(a.archetype_id), arch_b=int(b.archetype_id),
             )
-            self.fifo[bank][(row & ~1) + leg].append(s)
-        return self.fifo[bank][row].popleft()
+            self.fifo[bank][(queue & ~1) + leg].append(s)
+        return ready.popleft()
 
     @staticmethod
     def _install(env, i: int, s: MatchSpec):
@@ -295,26 +300,30 @@ class League:
                 self._install(env, i, s)
             return first
 
-    def _release(self, bank, row, s):
+    def _release(self, bank, chip, s):
         if not s.sp:
-            live = self._in_use[bank][row // self.envs_per_chip]
+            live = self._in_use[bank][chip]
             live[s.oid] -= 1
             if live[s.oid] == 0:
                 del live[s.oid]
 
-    def _invalidate(self, pair_id):
-        if self._pairs.pop(pair_id, None) is not None:
+    def _invalidate(self, pair_id, reason):
+        pair = self._pairs.pop(pair_id, None)
+        if pair is not None:
+            mode = 'sp' if pair.version is None else 'pfsp'
             self._counts["expired_pairs"] += 1
+            self._counts[f'expired_{mode}_pairs'] += 1
+            self._counts[f'expired_{reason}_pairs'] += 1
 
-    def _discard_queued(self, bank, row):
+    def _discard_queued(self, bank, queue, reason):
         # A queued leg has not yet been installed. Active and staged legs
         # keep their own pins until _close, even if the score is discarded.
-        s = self.fifo[bank][row].popleft()
-        self._invalidate(s.pair_id)
-        self._release(bank, row, s)
+        s = self.fifo[bank][queue].popleft()
+        self._invalidate(s.pair_id, reason)
+        self._release(bank, queue // QUEUES_PER_CHIP, s)
 
     def _close(self, bank: int, row: int, s: MatchSpec, result: int):
-        self._release(bank, row, s)
+        self._release(bank, row // self.envs_per_chip, s)
         p = self._pairs.get(s.pair_id)
         if p is None:
             return
@@ -368,11 +377,11 @@ class League:
             cutoff = self.update - self.max_pair_age_updates
             for key, pair in list(self._pairs.items()):
                 if pair.created <= cutoff:
-                    self._invalidate(key)
+                    self._invalidate(key, 'age')
             for bank, queues in enumerate(self.fifo):
-                for row, queue in enumerate(queues):
+                for index, queue in enumerate(queues):
                     while queue and queue[0].pair_id not in self._pairs:
-                        self._discard_queued(bank, row)
+                        self._discard_queued(bank, index, 'age')
             if actor is not None and update % self.history_every == 0:
                 self.register(actor, update)
 
@@ -399,6 +408,10 @@ class League:
                 pending_pairs=len(self._pairs),
                 oldest_pair_age=max((self.update-p.created for p in self._pairs.values()), default=0),
                 expired_pairs=self._counts["expired_pairs"],
+                expired_sp_pairs=self._counts["expired_sp_pairs"],
+                expired_pfsp_pairs=self._counts["expired_pfsp_pairs"],
+                expired_age_pairs=self._counts["expired_age_pairs"],
+                expired_overflow_pairs=self._counts["expired_overflow_pairs"],
                 pool_size=len(self.pool),
                 milestone_count=ms_cnt,
                 clean_pairs=int(self._counts["clean_pairs"]),
@@ -418,13 +431,29 @@ class League:
 
     def state_dict(self) -> dict:
         with self.lock:
+            # An installed leg owns a snapshot pin even after its pair expires.
+            # Store actual draws, never rerun matchmaking to rebuild the banks.
+            decks = {}
+
+            def encode(s):
+                blue = decks.setdefault(s.blue, len(decks))
+                red = decks.setdefault(s.red, len(decks))
+                return tuple(s._replace(blue=blue, red=red))
+
+            live = dict(active=[[encode(s) for s in bank] for bank in self.active],
+                        next=[[encode(s) for s in bank] for bank in self.next],
+                        fifo=[[[encode(s) for s in q] for q in bank] for bank in self.fifo],
+                        pairs={k: astuple(v) for k, v in self._pairs.items()},
+                        pins=[[dict(c) for c in bank] for bank in self._in_use])
+            live['decks'] = [astuple(d) for d in decks]
             return dict(
-                schema=3, deck_pool=self.deck_pool, seed=self.seed,
+                schema=5, live=live, deck_pool=self.deck_pool, seed=self.seed,
                 envs_per_chip=self.envs_per_chip, history_every=self.history_every,
                 update=self.update, frames=self.frames, next_pair_id=self.next_pair_id,
                 next_oid=self.next_oid, rng=deepcopy(self.rng.bit_generator.state),
                 balanced=dict(rng=deepcopy(self.opp_rng.bit_generator.state), cursor=self._quota,
-                              cache=dict(self._history_cache), last=deepcopy(self._sampling_metrics())),
+                              cache=dict(self._history_cache), last=deepcopy(self._last_traffic),
+                              traffic=deepcopy(self._traffic)),
                 pool=list(self.pool),
                 snapshots={k: dict(v, actor=dict(v["actor"])) for k, v in self.snapshots.items()},
                 stats={k: v.copy() for k, v in self._stat.items()},
@@ -432,7 +461,7 @@ class League:
             )
 
     def load_state_dict(self, state: dict):
-        if (state.get("schema") != 3 or state["deck_pool"] != self.deck_pool or state["seed"] != self.seed
+        if (state.get("schema") != 5 or state["deck_pool"] != self.deck_pool or state["seed"] != self.seed
                 or state["envs_per_chip"] != self.envs_per_chip or state["history_every"] != self.history_every):
             raise ValueError("Incompatible league checkpoint")
         with self.lock:
@@ -452,5 +481,21 @@ class League:
             self.opp_rng.bit_generator.state = saved['rng']
             self._quota = saved['cursor']
             self._history_cache = dict(saved['cache'])
-            self._traffic.clear()
+            self._traffic = {k: Counter(v) if isinstance(v, dict) else v for k, v in saved['traffic'].items()}
             self._last_traffic = deepcopy(saved['last'])
+            live = state['live']
+            if len(live['fifo']) != 2 or any(len(bank) != N_CHIPS * QUEUES_PER_CHIP for bank in live['fifo']):
+                raise ValueError("Corrupt league queue layout")
+            decks = [DeckSpecV2(*d) for d in live['decks']]
+
+            def decode(values):
+                s = MatchSpec(*values)
+                return s._replace(blue=decks[s.blue], red=decks[s.red])
+
+            self.active = [[decode(s) for s in bank] for bank in live['active']]
+            self.next = [[decode(s) for s in bank] for bank in live['next']]
+            self.fifo = [[deque(map(decode, q)) for q in bank] for bank in live['fifo']]
+            self._pairs = {k: _PendingPair(*v) for k, v in live['pairs'].items()}
+            self._in_use = [[Counter(c) for c in bank] for bank in live['pins']]
+            if not self._pins() <= self.snapshots.keys():
+                raise ValueError("Missing live PFSP snapshot")
