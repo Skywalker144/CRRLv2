@@ -200,7 +200,8 @@ def test_score_denominator_and_draw():
 
 def test_schedule_and_exact_forward_kl():
     def sch(f):
-        return training_schedule(40,f,120_000_000,elixir_prior_kl_weight=.04)
+        return training_schedule(40,f,120_000_000,elixir_prior_kl_weight=.04,
+                                 tile_entropy_weight=.008,tile_entropy_mid_ratio=.25,tile_entropy_end_ratio=.0625)
     assert [sch(i)['beta_prior'] for i in (15_000_000,52_500_000,90_000_000)]==pytest.approx([.04,.02,0.])
     assert [sch(i)['beta_tile'] for i in (15_000_000,30_625_000,90_000_000)]==pytest.approx([.008,.002,.0005])
     a = torch.tensor([[.9,.1]],device='cuda')
