@@ -37,6 +37,8 @@ def _recorded_config(config):
     """Read archived arm metadata without changing run identity or training inputs."""
     fields = dict(config)
     fields.setdefault('card_uniform_kl_weight', 0.)
+    fields.setdefault('self_cycle_weight', 0.)
+    fields.setdefault('ppg_self_cycle_weight', 0.)
     for old, new in (('ppo_value_weight', 'actor_value_weight'), ('ppg_value_weight', 'ppg_actor_value_weight'),
                      ('max_pending_pairs_per_slot', 'max_pending_pairs_per_queue')):
         if old in fields:
