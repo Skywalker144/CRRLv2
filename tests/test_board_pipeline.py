@@ -14,6 +14,19 @@ from crrlv2.training.learner import AdamW, host_params
 from crrlv2.training.trainer import _policy_weights, shared_actor_weights
 
 
+def test_network_names_and_paired_comparison():
+    from crrlv2.experiment import experiment_plan
+    assert registry.layout_digest('legacy_tf') == registry.layout_digest('rs_3m_gru')
+    assert registry.build('legacy_tf').cfg.name == 'rs_3m_gru'
+    for gpu, seed, micro in (('5090', 642, 256), ('5080', 643, 128)):
+        plan = experiment_plan(ROOT / f'configs/board_compare/{gpu}.cfg')
+        assert plan['max_hours'] * 2 < 9 and len(plan['slots']) == 1
+        a, b = [load_profile(arm['profile']) for arm in plan['arms']]
+        assert a.profile == 'board_tf' and not a.idm_weight
+        assert a.seed == seed and a.actor_microbatch_size == micro and a.pool == 'classic6'
+        assert (replace(a, profile='board_cnn') if gpu == '5090' else replace(a, idm_weight=.01)) == b
+
+
 @pytest.fixture(scope='module', autouse=True)
 def small_cpu_batches():
     threads = torch.get_num_threads()
@@ -59,7 +72,7 @@ def test_board_rollout_alignment(mode, micro):
     assert torch.equal(torch.cat(all_ids).sort().values, ids.flatten())
 
 
-@pytest.mark.parametrize('name', ['board_cnn', 'board_hybrid'])
+@pytest.mark.parametrize('name', ['board_cnn', 'board_hybrid', 'board_tf'])
 def test_board_heads_outside_publication_and_league(name, tmp_path):
     tasks = load_profile(ROOT / 'configs/board_classic6').enabled_aux
     model = registry.build(name, seed=np.random.SeedSequence(28), enabled_aux=tasks)
