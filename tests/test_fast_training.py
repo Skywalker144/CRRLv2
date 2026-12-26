@@ -107,8 +107,11 @@ def test_ppg_off_and_ema_epoch(sample,monkeypatch):
     # Reuse real on-policy batches and inspect a single, complete epoch.
     from crrlv2.training import sequences
     forced = np.arange(0,8,2)
-    x = dict(x,packed=x['packed'].clone())
+    # The collector also stores the effective action bits after click feedback.
+    # Keep the synthetic WAIT-only macro consistent in both representations.
+    x = dict(x,packed=x['packed'].clone(),action_flags=x['action_flags'].clone())
     x['packed'][:,forced,:,176] = 0
+    x['action_flags'][:,forced] = 0
     monkeypatch.setattr(sequences,'groups',lambda *_: [forced,q,q])
     result = learner.update(x,{})
     assert result['ppo_rollback_fraction']==0 and result['ppo_planned_steps']==3
