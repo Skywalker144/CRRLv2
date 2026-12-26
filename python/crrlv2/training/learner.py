@@ -7,7 +7,7 @@ from contextlib import nullcontext
 import numpy as np
 import torch
 
-from . import ppo, ppg, sequences
+from . import ppo, ppg, sequences, idm
 from ..models.registry import parameter_map, load_parameters
 from .auxiliary import AUX_TASKS, AUX_WEIGHT_KEYS
 from .schedules import training_schedule
@@ -155,6 +155,7 @@ def _records(rows):
                      ('h_chosen', ppo.CHOSEN_MULTI), ('online_main',2), ('replay_main',3),
                      ('replay_win_loss',1), ('cycle_accuracy',ppo.CYCLE),
                      ('self_cycle_accuracy',ppo.SELF_CYCLE),
+                     ('idm',ppo.IDM), ('idm_accuracy',ppo.IDM), ('idm_logp_gain',ppo.IDM),
                      ('deck_recall',ppo.BELIEF), ('elixir_mae',ppo.BELIEF)):
         if k in means:
             total = sum(r['counts'][index] for r in rows)
@@ -175,7 +176,7 @@ def _records(rows):
         counts = np.sum([s['counts'] for s in rows],axis=0).astype(int)
         actor_labels = ('free_decisions','card_plays','valid_decisions','multi_tile_cards',
                         'legal_cards','chosen_multi_tile','non_wait_with_choice',
-                        'valid_beliefs','valid_cycle_cards','multi_card_decisions','valid_self_cycles')
+                        'valid_beliefs','valid_cycle_cards','multi_card_decisions','valid_self_cycles','idm_pairs')
         critic_labels = ('valid_positions','known_outcomes','online_positions','replay_positions')
         labels = critic_labels if 'online_main' in means else actor_labels
         means['sample_counts'] = dict(zip(labels,counts.tolist()))
@@ -196,7 +197,8 @@ def _macro(data, q, phase):
     if phase == 'critic':
         keys = ('valid','win_loss_valid','is_replay')
     else:
-        keys = ('packed','actions','valid') + tuple(k for k in ('action_flags','belief_valid','opp_cycle','self_cycle') if k in data)
+        keys = ('packed','actions','valid') + tuple(k for k in (
+            'action_flags','belief_valid','opp_cycle','self_cycle','idm_horizon') if k in data)
     idx = q.index if isinstance(q,sequences.SeatShard) else torch.as_tensor(q, device=data['valid'].device)
     b = {}
     for key in keys:
@@ -229,13 +231,17 @@ class Learner:
                  emagnet_weight=0., emagnet_decay=.995, compile=False, cuda_graphs=False, fast_embedding=False,
                  optimizer_options=None, bptt_steps=32, schedule_options=None, ppo_options=None,
                  ppg_options=None, critic_options=None, ppo_limits=ppo.KL_LIMITS, ppg_limits=ppg.KL_LIMITS,
-                 critic_lr_mult=2., aux_grad_every=0, opp_elixir_sigma=.35, opp_deck_pos_weight=1.):
+                 critic_lr_mult=2., aux_grad_every=0, opp_elixir_sigma=.35, opp_deck_pos_weight=1.,
+                 idm_weight=0.):
         self.schedule_options = schedule_options or {}
         self.ppo_limits, self.ppg_limits = ppo_limits, ppg_limits
         self.critic_lr_mult = critic_lr_mult
         self.critic_options = critic_options or {}
         self.loss_options, self.ppg_options = dict(ppo_options or {}),dict(ppg_options or {})
         self.aux_grad_every = aux_grad_every
+        self.idm_weight = idm_weight
+        if bool(idm_weight) != ('idm' in getattr(actor, 'aux', {})):
+            raise ValueError('IDM head and weight must be enabled together')
         self.labels = dict(sigma=opp_elixir_sigma,pos_weight=opp_deck_pos_weight)
         self.weights = {}
         for phase, options in (('ppo',self.loss_options),('ppg',self.ppg_options)):
@@ -266,7 +272,10 @@ class Learner:
         self.epochs, self.ppg_every = critic_epochs, ppg_every
         self.micro = dict(ppo=actor_micro, ppg=actor_micro, critic=critic_micro)
         opts = optimizer_options or {}
-        self.actor_ppo_opt = AdamW(actor,enabled_aux=self.weights['ppo'],**opts)
+        ppo_heads = set(self.weights['ppo'])
+        if idm_weight:
+            ppo_heads.add('idm')
+        self.actor_ppo_opt = AdamW(actor,enabled_aux=ppo_heads,**opts)
         self.critic_opt = AdamW(critic,**opts)
         self.optimizers = dict(ppo=self.actor_ppo_opt,critic=self.critic_opt)
         self.actor_ppg_opt = None
@@ -357,6 +366,9 @@ class Learner:
                 if not self.schedule_options.get('elixir_prior_kl_weight',0.):
                     beta_prior = 0.
                 loss, terms = ppo.ppo_loss(out,b,n,beta_prior,beta_tile,ema=ema,alpha=self.alpha,**options)
+                if self.idm_weight:
+                    terms.update(idm.losses(self.actor, b, n[ppo.IDM]))
+                    loss = loss + self.idm_weight*terms['idm']
                 tensors.extend((b['old_logp'],b['adv']))
             else:
                 loss, terms = ppg.ppg_loss(out,b,n,anchor,**options)
@@ -431,6 +443,9 @@ class Learner:
         pg = ppo.mean(ppo.joint_surrogate(joint,b['adv'],self.loss_options.get('clip_ratio',.2),
                                         self.loss_options.get('ppo_log_ratio_limit',15.)),free,n[ppo.FREE])
         losses = ppo.auxiliary_losses(out,b,n,**self.labels)
+        if self.idm_weight:
+            losses.update(idm.losses(self.actor, b, n[ppo.IDM]))
+            active += ('idm',)
         shared = [p for k,p in parameter_map(self.actor).items() if not k.startswith(('aux/', 'aux.'))]
         def grad(loss):
             parts = torch.autograd.grad(loss,shared,retain_graph=True,allow_unused=True)
