@@ -10,7 +10,16 @@ def _hashes(env):
 
 
 def _host(state):
-    return {k: x.detach().cpu().numpy() for k, x in state.items()}
+    # NumPy has no native BF16. Preserve the exact bits of the history buffer.
+    result = {}
+    for k, x in state.items():
+        a = x.detach().cpu()
+        if a.dtype == torch.bfloat16:
+            if not torch.isfinite(a).all():
+                raise ValueError(f'Non-finite recurrent state: {k}')
+            a = a.view(torch.uint16)
+        result[k] = a.numpy()
+    return result
 
 
 def _restore_tensors(state, saved):
@@ -18,6 +27,10 @@ def _restore_tensors(state, saved):
         raise ValueError("Recurrent state layout changed")
     for key, x in state.items():
         src = torch.from_numpy(saved[key])
+        if x.dtype == torch.bfloat16 and src.dtype == torch.uint16:
+            src = src.view(torch.bfloat16)
+            if not torch.isfinite(src).all():
+                raise ValueError(f'Non-finite recurrent state: {key}')
         if src.shape != x.shape or src.dtype != x.dtype:
             raise ValueError(f"Invalid recurrent state: {key}")
         x.copy_(src)
