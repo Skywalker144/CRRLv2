@@ -17,7 +17,7 @@ from ..snapshot import capture_source, record_resume
 from ..models import DualLaneCritic
 from ..models.registry import build, profile_name, public_parameter_keys, parameter_map
 from ..publication import a1_snapshot, observation_from_manifest, publish, check_opponent
-from ..provenance import effective_config, fingerprints, identity, lease, reconcile, validate_identity
+from ..provenance import fingerprints, identity, lease, manifest_config, reconcile, validate_identity
 from . import checkpoint as cp
 from .collector import Collector
 from .health import Health, opening
@@ -133,8 +133,8 @@ def shared_actor_weights(actor, public):
     if public.keys() != public_parameter_keys(actor):
         raise ValueError('Invalid shared policy layout')
     own = host_params(actor)
-    bias = 'readout.wait.bias' if 'readout.wait.bias' in own else '4_heads/wait_bias'
-    return {**own, **public, bias: own[bias]}
+    keep = {k: own[k] for k in ('readout.wait_bias', 'readout.wait.bias', '4_heads/wait_bias') if k in own}
+    return {**own, **public, **keep}
 
 
 def _evaluate(folder, cfg, actor, update, opponent_sha, ladder_id=None):
@@ -264,7 +264,7 @@ def _train(cfg, folder, updates, resume, weights, max_hours, stopping,
         if not manifest.exists():
             # The initial checkpoint may have committed just before config.json.
             _, initial = cp.load(root, verify_only=True)
-            config = effective_config(cfg)
+            config = manifest_config(cfg)
             if (initial['config'] != config or initial['update'] != 0 or
                     initial['hashes'] != dict(hashes, run_id=initial['hashes']['run_id'])):
                 raise ValueError('Missing run manifest')
@@ -289,7 +289,7 @@ def _train(cfg, folder, updates, resume, weights, max_hours, stopping,
         capture_source(folder, config_dict=dict(config, updates=updates or 0, max_hours=max_hours or 0.))
     a_seed, c_seed = np.random.SeedSequence(cfg.seed).spawn(2)
     actor = build(cfg.profile, seed=a_seed, wait_bias_init=cfg.wait_bias_init,
-                  observation=cfg.observation, enabled_aux=cfg.enabled_aux)
+                  observation=cfg.observation, enabled_aux=cfg.enabled_aux, idm=bool(cfg.idm_weight))
     critic = DualLaneCritic(seed=c_seed)
     if weights:
         imported = a1_snapshot(weights, actor)
@@ -314,6 +314,7 @@ def _train(cfg, folder, updates, resume, weights, max_hours, stopping,
                     pfsp_reuse_pairs=cfg.pfsp_reuse_pairs, history_limit=cfg.history_limit,
                     milestone_limit=cfg.milestone_limit, milestone_every_updates=cfg.milestone_every_updates,
                     max_pending_pairs_per_queue=cfg.max_pending_pairs_per_queue,
+                    pair_by_slot=cfg.pair_by_slot,
                     max_pair_age_updates=cfg.max_pair_age_updates)
     col = dict(clocks=[0, 0])
     health = Health(folder)
