@@ -13,13 +13,14 @@ from torch.nn import functional as F
 
 from ..env._tables import (ENT_AOE_OFFSET, ENT_PROJ_OFFSET, ENT_UNIT_OFFSET,
                            _CRTBData, load_schema_v2)
-from ..env.schema import Observation, TABLES
+from ..env.schema import CONTRACT, Observation, TABLES, WEIGHTS
 from ..policy import clicked_hand, decision_flags, legal_masks
 from .apex import ActorOutput
+from .apex_deploy import load_static_table
 from .board_actor import BoardActor
 from .board_input import BoardFrames, Marks
 from .primitives import BF16, FP32
-from .recurrent_state import choose, mirror_echo, zero_state
+from .recurrent_state import VARIANTS, choose, mirror_echo, variant, zero_state
 from .symmetry import even_hands, mirror_tiles
 
 BOARD_VERSION = 0x424F4101
@@ -29,6 +30,7 @@ BOARD_VERSION = 0x424F4101
 class BoardConfig:
     name: str
     click_feedback: bool = True
+    version: int = 2
 
 
 @dataclass
@@ -40,8 +42,8 @@ class BoardOutput(ActorOutput):
         return BoardOutput(**{k: x.flatten(0, 1) for k, x in vars(self).items() if x is not None})
 
 
-@lru_cache(maxsize=1)
-def _static_features():
+@lru_cache(maxsize=2)
+def _static_features(*, tf_v2=False):
     """Only shared game rules. Keep each kind of constituent and its count."""
     schema = load_schema_v2()
     tables = _CRTBData(TABLES)
@@ -63,11 +65,15 @@ def _static_features():
             if c['aoe_id'] >= 0:
                 parts[ENT_AOE_OFFSET+c['aoe_id']] += 1
         entries.append(parts)
-    members = np.zeros((256, max(map(len, entries)), 16), np.float32)
+    width = 32 if tf_v2 else 15
+    members = np.zeros((256, max(map(len, entries)), 1 + width), np.float32)
     for vid, group in enumerate(entries):
         for j, (identity, count) in enumerate(sorted(group.items())):
             members[vid, j, 0] = np.log1p(count)/3
-            members[vid, j, 1:] = schema.X_static_ent[identity, :15]
+            members[vid, j, 1:] = schema.X_static_ent[identity, :width]
+    if tf_v2:
+        table = load_static_table(WEIGHTS/'static_tab_v4.npy', CONTRACT['static_tab_sha256'])
+        return torch.from_numpy(table[:256, :32].copy()), torch.from_numpy(members)
     static = schema.X_static_card[:, :32].copy()
     static[229] = schema.merge_maiden_low_static[:32]
     static[230] = schema.merge_maiden_high_static[:32]
@@ -170,31 +176,53 @@ def _density(unit, unit_pos, moving, moving_pos, areas, cover, offsets):
 class BoardPlayer(BoardActor):
     """Registered actor with a stateless packet decoder and explicit player memory."""
     def __init__(self, name, *, seed=0, mode=BF16, wait_bias_init=0., enabled_aux=(),
-                 click_feedback=True):
+                 click_feedback=True, version=2, idm=False):
         if isinstance(seed, np.random.SeedSequence):
             seed = seed.generate_state(1, dtype=np.uint64)[0]
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(int(seed))
-            super().__init__(name.removeprefix('board_'), enabled_aux)
-        self.cfg, self.mode = BoardConfig(name, click_feedback), mode
+            if name in VARIANTS:
+                if version != 2 or not click_feedback or wait_bias_init or idm:
+                    raise ValueError('Experimental actors use Board v2, click feedback and zero WAIT bias')
+                torch.nn.Module.__init__(self)
+                self.core = variant(name).Actor(enabled_aux=enabled_aux)
+                self.core_fields = tuple(variant(name).STATE)
+            else:
+                super().__init__(name.removeprefix('board_'), enabled_aux, version=version)
+                self.core = None
+            if idm:
+                from .board_idm import SpatialIDM
+                self.aux['idm'] = SpatialIDM()
+        self.cfg, self.mode = BoardConfig(name, click_feedback, version), mode
         self.enabled_aux = frozenset(enabled_aux)
         self.observation = Observation()
         with torch.no_grad():
-            self.readout.wait.bias.fill_(wait_bias_init)
-        static, members = _static_features()
+            if name == 'board_tf_v2':
+                self.readout.wait_bias.fill_(wait_bias_init)
+            elif self.core is None:
+                self.readout.wait.bias.fill_(wait_bias_init)
+        static, members = _static_features(tf_v2=name == 'board_tf_v2' or self.core is not None)
         self.register_buffer('card_static', static.clone(), persistent=False)
         self.register_buffer('card_members', members.clone(), persistent=False)
         y, x = torch.meshgrid(torch.arange(65), torch.arange(37), indexing='ij')
         self.register_buffer('grid_xy', torch.stack((x/18-1, y/32-1), -1), persistent=False)
         self.register_buffer('cell_offsets', torch.tensor([[0,0],[0,1],[1,0],[1,1]]), persistent=False)
         self.register_buffer('tower_order', torch.tensor([1,0,2,4,3,5]), persistent=False)
+        # Map the public queue record onto the hand schema in pack_v4.hpp.
+        # Index 26 selects an explicit zero for every hand-only attribute.
+        preview = [26] * 26
+        for dst, src in ((0,1), (5,4), (6,11), (7,5), (8,6), (9,7), (10,8),
+                         (12,9), (13,15), (18,10), (20,12), (21,13)):
+            preview[dst] = src
+        self.register_buffer('preview_columns', torch.tensor(preview), persistent=False)
 
     def initial_state(self, batch_size, device):
         return zero_state(self.cfg.name, batch_size, device)
 
     @property
     def deploy_count(self):
-        return sum(p.numel() for k,p in self.named_parameters() if not k.startswith('aux.'))
+        model = self if self.core is None else self.core
+        return sum(p.numel() for k,p in model.named_parameters() if not k.startswith('aux.'))
 
     def _semantics(self, u, echo, flip, last_click):
         dyn = u[:, 384:1152].contiguous().view(torch.bfloat16).view(-1, 24, 64).float()
@@ -217,7 +245,11 @@ class BoardPlayer(BoardActor):
         card[:, :4, 3:5] = 0   # count of legal tiles and explicit elixir shortfall
         card[:, :4, 17] = 0
         card[:, :4, 22] = 0
-        card[:, 4, 14] = 0
+        if self.cfg.version == 1:
+            card[:, 4, 14] = 0
+        else:
+            card[:, 4] = F.pad(card[:, 4], (0, 1)).index_select(1, self.preview_columns)
+            card[:, :4, 25] = 0  # engine duplicates the evolution count in column 10
         details = card.gather(1, gather[..., None].expand(-1, -1, 26))
         details = details.masked_fill(~match.any(2, keepdim=True), 0)
         form = torch.where((current == 124) & match[:, :, :4].any(-1),
@@ -243,7 +275,12 @@ class BoardPlayer(BoardActor):
         attrs[:, 12:, :13] = dyn[:, 11:15, :13]
         slot, tile, clicked, cost, shape, even, submitted = echo.unbind(1)
         played = (slot >= 1) & (slot <= 4)
-        attrs[:, 9, :6] = torch.stack((slot == 0, played, slot >= 5, cost*.01, shape*.25, even), 1)
+        cost_scale = .1 if self.cfg.version == 2 else .01
+        attrs[:, 9, :6] = torch.stack((slot == 0, played, slot >= 5, cost*cost_scale, shape*.25, even), 1)
+        if self.cfg.version == 2:
+            # Conditional budget if our last click succeeded. No receipt or hard mask.
+            remaining = (u[:, 186] - cost*10000).clamp_min(0)
+            attrs[:, 9, 6] = remaining * .00001 * (slot > 0)
         ids = torch.cat((deck, torch.zeros_like(deck[:, :1]), clicked[:, None],
                          (u[:, 9:15] & 65535)), 1).long()
         active = ids != 0
@@ -293,6 +330,8 @@ class BoardPlayer(BoardActor):
         legal = choose(flip, mirror_tiles(mask, even), mask)
         return BoardFrames(units=unit, effects=moving, traces=traces, maps=maps, occupancy=occupancy,
                            even=even, legal=legal, skills=options[:, 4:], direction=direction,
+                           spell=((u[:, 176, None] >> shifts[12:16]) & 1).bool()
+                           if self.cfg.name == 'board_tf_v2' or self.core is not None else None,
                            areas=areas, cover=cover, action_flags=flags,
                            **self._semantics(u, echo, flip, last_click))
 
@@ -315,7 +354,16 @@ class BoardPlayer(BoardActor):
         frames = self.decode(u, aligned.flatten(0, 1), direction.flatten())
         with torch.autocast(obs.device.type, enabled=obs.is_cuda and self.mode != FP32,
                             dtype=torch.bfloat16, cache_enabled=False):
-            out, nxt = super().forward(frames, state, reset_mask, enabled_aux)
+            if self.core is None:
+                out, nxt = super().forward(frames, state, reset_mask, enabled_aux)
+            else:
+                internal = {k: state[k] for k in self.core_fields}
+                out, nxt = self.core(frames, internal, reset_mask, enabled_aux)
+                if (nxt.keys() != internal.keys() or any(
+                        nxt[k].shape != x.shape or nxt[k].dtype != x.dtype or nxt[k].device != x.device
+                        for k, x in internal.items())):
+                    raise ValueError(f'Invalid recurrent state for {self.cfg.name}')
+                nxt = dict(nxt)
         tile = out.tile_logits.flatten(0, 1)
         out.tile_logits = choose(frames.direction < 0, mirror_tiles(tile, frames.even), tile).view_as(out.tile_logits)
         nxt.update(orientation=direction[:, -1].clone(), echo=echo[:, -1].clone())
