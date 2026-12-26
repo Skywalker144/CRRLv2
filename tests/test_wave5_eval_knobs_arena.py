@@ -335,8 +335,10 @@ def test_cuda_graph_switch_reset_padding(tmp_path,opening,profile,precision):
     paths = []
     for i,bias in enumerate((-12.,12.)):
         actor = registry.build(profile,seed=i+97)
-        key = 'readout.wait.bias' if registry.is_board(actor) else '4_heads/wait_bias'
-        registry.parameter_map(actor)[key].fill_(bias)
+        if profile not in registry.VARIANTS:
+            key = ('readout.wait_bias' if profile == 'board_tf_v2' else
+                   'readout.wait.bias' if registry.is_board(actor) else '4_heads/wait_bias')
+            registry.parameter_map(actor)[key].fill_(bias)
         paths.append(publish(tmp_path,actor,i))
     entries = list(eval_suite._entries(paths).values())
     options = dict(autoelo.DEFAULTS,precision=precision,pool_envs=32)
@@ -384,7 +386,12 @@ def test_cuda_graph_switch_reset_padding(tmp_path,opening,profile,precision):
         assert slot is not None and executor.graph is slot
         if t<=1:
             assert not a.any() and bank.states[profile]['echo'][:,-1].all()
-            if t:
+            if t and profile in registry.VARIANTS:
+                state = bank.states[profile]
+                fields = state.keys() - {'echo', 'orientation'}
+                if fields:
+                    assert torch.stack([state[k].reshape(64, -1).ne(0).any(1) for k in fields]).any(0).all()
+            elif t:
                 assert bank.states[profile]['ready' if registry.is_board(profile) else 'g_init'].all()
         if t==2:
             assert not a[::3].any()
