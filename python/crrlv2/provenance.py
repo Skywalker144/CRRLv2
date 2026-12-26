@@ -22,6 +22,14 @@ def effective_config(cfg):
     return asdict(cfg)
 
 
+def manifest_config(cfg):
+    """Preserve the run IDs of shared-queue runs predating the slot-pairing option."""
+    config = effective_config(cfg)
+    if not config.get('pair_by_slot'):
+        config.pop('pair_by_slot', None)
+    return config
+
+
 def fingerprints(cfg=None):
     with Engine() as tables:
         engine = tables.hashes_v4()
@@ -42,13 +50,13 @@ def fingerprints(cfg=None):
 
 def identity(cfg, hashes, weights):
     origin = dict(weights=digest(weights) if weights else None)
-    body = dict(config=effective_config(cfg), hashes=hashes, origin=origin)
+    body = dict(config=manifest_config(cfg), hashes=hashes, origin=origin)
     return dict(body, run_id=hashlib.sha256(canonical(body)).hexdigest())
 
 
 def validate_identity(path, cfg, hashes):
     doc = json.loads(path.read_bytes())
-    body = dict(config=effective_config(cfg), hashes=hashes, origin=doc['origin'])
+    body = dict(config=manifest_config(cfg), hashes=hashes, origin=doc['origin'])
     if (doc.get('run_id') != hashlib.sha256(canonical(body)).hexdigest()
             or any(doc[k] != v for k, v in body.items())):
         raise ValueError('Incompatible run identity or effective configuration')
