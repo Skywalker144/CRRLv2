@@ -60,7 +60,8 @@ def _export(root, output, update):
         raise ValueError('Checkpoint export requires A1')
     hashes = info['hashes']
     options = registry.layout_options(cfg.profile, hashes.get('policy_layout'))
-    actor = registry.build(cfg.profile,observation=cfg.observation,enabled_aux=cfg.enabled_aux,**options)
+    actor = registry.build(cfg.profile,observation=cfg.observation,enabled_aux=cfg.enabled_aux,
+                           idm=bool(cfg.idm_weight),**options)
     tree = state['learner']['actor']['p']
     params = registry.parameter_map(actor)
     if (state['learner']['update'] != info['update'] or set(tree) != set(params)
