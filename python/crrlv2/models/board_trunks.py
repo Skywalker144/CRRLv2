@@ -1,11 +1,10 @@
-"""Per-frame nested bottlenecks for the 32 x 18 board and 16 semantic tokens."""
+"""Per-frame nested bottlenecks for board cells or patches and 16 semantic tokens."""
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 
 _HEIGHT, _WIDTH = 32, 18
-_CELLS = _HEIGHT * _WIDTH
 _DIM = 192
 _GLOBAL = 8
 _CONV = 64
@@ -74,12 +73,12 @@ class _ConvStage(nn.Module):
 class _BoardRoPE(nn.Module):
     """Four adjacent pairs per axis. The remaining 16 channels carry content."""
 
-    def __init__(self):
+    def __init__(self, stride=1):
         super().__init__()
         # Across 31 rows the slowest pair rotates by 1.37 radians.
         freq = 64.0 ** (-torch.arange(4, dtype=torch.float32) / 4)
-        y, x = torch.meshgrid(torch.arange(_HEIGHT), torch.arange(_WIDTH), indexing="ij")
-        centers = torch.stack((x, y), -1).reshape(_CELLS, 2).float() + 0.5
+        y, x = torch.meshgrid(torch.arange(_HEIGHT//stride), torch.arange(_WIDTH//stride), indexing="ij")
+        centers = (torch.stack((x, y), -1).reshape(-1, 2).float() + 0.5) * stride
         angles = (centers[..., None] * freq).flatten(-2)
         self.register_buffer("freq", freq, persistent=False)
         self.register_buffer("grid_cos", angles.cos(), persistent=False)
@@ -97,7 +96,7 @@ class _BoardRoPE(nn.Module):
 
 
 def _rotate_qk(qk, cos, sin):
-    pos, content = qk.split(16, dim=-1)
+    pos, content = qk.split((16, qk.size(-1) - 16), dim=-1)
     a, b = pos.unflatten(-1, (8, 2)).unbind(-1)
     real = torch.addcmul(a * cos, b, sin, value=-1)
     imag = torch.addcmul(b * cos, a, sin)
@@ -106,14 +105,14 @@ def _rotate_qk(qk, cos, sin):
 
 
 class _TransformerUnit(nn.Module):
-    def __init__(self):
+    def __init__(self, width=_TF, ff=_FF):
         super().__init__()
-        self.attn_norm = _InnerNorm(_TF)
-        self.qkv = nn.Linear(_TF, 3 * _TF, bias=False)
-        self.out = nn.Linear(_TF, _TF, bias=False)
-        self.ff_norm = _InnerNorm(_TF)
-        self.gate_up = nn.Linear(_TF, 2 * _FF, bias=False)
-        self.down = nn.Linear(_FF, _TF, bias=False)
+        self.attn_norm = _InnerNorm(width)
+        self.qkv = nn.Linear(width, 3 * width, bias=False)
+        self.out = nn.Linear(width, width, bias=False)
+        self.ff_norm = _InnerNorm(width)
+        self.gate_up = nn.Linear(width, 2 * ff, bias=False)
+        self.down = nn.Linear(ff, width, bias=False)
 
     def _attention(self, x, valid, cos, sin):
         qkv = self.qkv(self.attn_norm(x)).unflatten(-1, (3, _HEADS, _HEAD_DIM))
@@ -125,19 +124,59 @@ class _TransformerUnit(nn.Module):
         )
         return self.out(h.transpose(1, 2).flatten(2))
 
-    def forward(self, x, valid, cos, sin):
-        x = torch.add(x, self._attention(x, valid, cos, sin), alpha=0.5)
+    def forward(self, x, valid, cos, sin, *extra):
+        x = torch.add(x, self._attention(x, valid, cos, sin, *extra), alpha=0.5)
         gate, up = self.gate_up(self.ff_norm(x)).chunk(2, -1)
         x = torch.add(x, self.down(F.silu(gate) * up), alpha=0.5)
         return x.masked_fill(~valid.unsqueeze(-1), 0)
 
 
-class _HybridStage(nn.Module):
+class _FullUnit(_TransformerUnit):
     def __init__(self):
+        super().__init__(width=192, ff=384)
+
+    def _attention(self, x, valid, cos, sin, mask, gain):
+        qkv = self.qkv(self.attn_norm(x)).unflatten(-1, (3, 4, 48))
+        qk, v = qkv.split((2, 1), dim=2)
+        # Non-spatial rows have zero sine AND cosine. Compensate the
+        # remaining 32 content channels on Q and K, leaving V untouched.
+        q, k = (_rotate_qk(qk, cos, sin) * gain).unbind(2)
+        h = F.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.squeeze(2).transpose(1, 2),
+            attn_mask=mask)
+        return self.out(h.transpose(1, 2).flatten(2))
+
+
+class FullBoardStage(nn.Module):
+    """Two full-width blocks. Only semantic queries exclude empty terrain."""
+    def __init__(self):
+        super().__init__()
+        self.rope = _BoardRoPE(stride=2)
+        self.units = nn.ModuleList([_FullUnit(), _FullUnit()])
+
+    def forward(self, board, tokens, valid, xy, located, active):
+        n, m = board.size(1), tokens.size(1)
+        x = torch.cat((board, tokens.masked_fill(~valid[..., None], 0)), 1)
+        positioned = valid & located
+        cos, sin = self.rope(xy, positioned, x.dtype)
+        gain = torch.where(F.pad(positioned, (n, 0), value=True), 1., (48/32)**.5)
+        gain = gain.to(x.dtype)[:, :, None, None, None]
+        # The public global row remains valid even on the WAIT-only reset frame.
+        keep = F.pad(valid, (n, 0), value=True)
+        semantic = torch.cat((active, valid), 1)
+        mask = torch.cat((keep[:, None].expand(-1, n, -1),
+                          semantic[:, None].expand(-1, m, -1)), 1)[:, None]
+        for unit in self.units:
+            x = unit(x, keep, cos, sin, mask, gain)
+        return x[:, :n], x[:, n:]
+
+
+class _HybridStage(nn.Module):
+    def __init__(self, stride=1):
         super().__init__()
         self.in_norm = nn.RMSNorm(_DIM, eps=_EPS)
         self.reduce = nn.Linear(_DIM, _TF, bias=False)
-        self.rope = _BoardRoPE()
+        self.rope = _BoardRoPE(stride)
         self.units = nn.ModuleList([_TransformerUnit(), _TransformerUnit()])
         self.out_norm = _InnerNorm(_TF)
         self.expand = nn.Linear(_TF, _DIM, bias=False)
@@ -146,15 +185,16 @@ class _HybridStage(nn.Module):
         full = torch.cat((board, tokens), 1)
         x = self.reduce(self.in_norm(full))
         cos, sin = self.rope(xy, valid & located, x.dtype)
-        keep = F.pad(valid, (_CELLS, 0), value=True)
+        cells = board.size(1)
+        keep = F.pad(valid, (cells, 0), value=True)
         for unit in self.units:
             x = unit(x, keep, cos, sin)
         full = torch.add(full, self.expand(self.out_norm(x)), alpha=0.5)
-        return full[:, :_CELLS], full[:, _CELLS:]
+        return full[:, :cells], full[:, cells:]
 
 
 class BoardStage(nn.Module):
-    """Update one row-major board [N,576,192] and its tokens [N,16,192].
+    """Update a row-major board [N,576 or 144,192] and its tokens [N,16,192].
 
     valid and located are [N,16] boolean masks. Hybrid attention uses xy in
     board units for located tokens. The CNN uses position-free FiLM pooling.
@@ -164,8 +204,8 @@ class BoardStage(nn.Module):
         super().__init__()
         if kind == "cnn":
             self.trunk = _ConvStage()
-        elif kind == "hybrid":
-            self.trunk = _HybridStage()
+        elif kind in ("hybrid", "tf"):
+            self.trunk = _HybridStage(stride=2 if kind == "tf" else 1)
         else:
             raise ValueError(f"Unknown board stage {kind!r}")
 
