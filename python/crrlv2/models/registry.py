@@ -6,7 +6,8 @@ import torch
 
 from ..env.schema import Observation
 from ._parameters import AUX_KEYS
-from .recurrent_state import (BOARD_PROFILES, PROFILES, ECHO_WIDTH as ACTION_HISTORY_WIDTH, gather_rows, reset_rows,
+from .recurrent_state import (BOARD_PROFILES, PROFILES, VARIANTS, variant,
+                              ECHO_WIDTH as ACTION_HISTORY_WIDTH, gather_rows, reset_rows,
                               record_action, state_schema as _schema, zero_state)
 from .recurrent_actor import RecurrentActor, research_shapes
 
@@ -15,6 +16,8 @@ A1 = Observation()
 
 def profile_name(profile):
     name = profile.cfg.name if hasattr(profile, 'cfg') else profile
+    if name == 'legacy_tf':
+        return 'rs_3m_gru'  # retain the original identity in archives and state schemas
     if name not in PROFILES:
         raise ValueError(f'Unknown policy {name}')
     return name
@@ -24,13 +27,16 @@ def is_board(profile):
     return profile_name(profile) in BOARD_PROFILES
 
 
-def build(profile, *, observation=None, **kwargs):
+def build(profile, *, observation=None, idm=False, **kwargs):
     if observation is not None and observation != A1:
         raise ValueError("Expected Player View with 20 command ticks and 5 reaction ticks")
+    profile = profile_name(profile)
+    if idm and profile != 'board_tf':
+        raise ValueError('IDM requires board_tf')
     if is_board(profile):
         from .board_player import BoardPlayer
-        return BoardPlayer(profile_name(profile), **kwargs)
-    return RecurrentActor(profile_name(profile), **kwargs)
+        return BoardPlayer(profile, idm=idm, **kwargs)
+    return RecurrentActor(profile, **kwargs)
 
 
 def state_schema(model):
@@ -60,6 +66,8 @@ def step(model, packed, state=None, *, enabled_aux=(), reset_before=None):
 
 def parameter_map(model):
     """Checkpoint names in the optimizer's iteration order, independent of the state layout."""
+    if getattr(getattr(model, 'cfg', None), 'name', None) in VARIANTS:
+        return dict(model.core.named_parameters())
     return {k.removeprefix("p."): v for k,v in model.named_parameters()}
 
 
@@ -79,33 +87,43 @@ def training_parameter_keys(model):
     return public_parameter_keys(model) if isinstance(model,str) else frozenset(parameter_map(model))
 
 
-@lru_cache(maxsize=2)
-def _board_shapes(name):
+@lru_cache(maxsize=None)
+def _board_shapes(name, version):
     from .board_actor import BoardActor
     with torch.random.fork_rng(devices=[]):
-        model = BoardActor(name.removeprefix('board_'))
+        model = (variant(name).Actor(enabled_aux=()) if name in VARIANTS else
+                 BoardActor(name.removeprefix('board_'), version=version))
     return {k:tuple(p.shape) for k,p in model.named_parameters()}
 
 
-def public_shapes(profile):
+def public_shapes(profile, *, version=None):
     name = profile_name(profile)
-    return dict(_board_shapes(name)) if is_board(name) else research_shapes(name)
+    if version is None:
+        version = getattr(getattr(profile, 'cfg', None), 'version', 2)
+    return dict(_board_shapes(name, version)) if is_board(name) else research_shapes(name)
 
 
 def public_parameter_keys(model):
     return frozenset(public_shapes(model))
 
 
-def layout_digest(model, *, click_feedback=None):
+def layout_digest(model, *, click_feedback=None, version=None):
     name = profile_name(model)
-    spec = dict(profile=name, public=public_shapes(name), dtype='float32',
+    if version is None:
+        version = getattr(getattr(model, 'cfg', None), 'version', 2)
+    spec = dict(profile=name, public=public_shapes(name, version=version), dtype='float32',
                 state=state_schema(name), semantics='strict-d20-r5-open80-joint-v2')
     if is_board(name):
-        spec['semantics'] = 'player-board-1-d20-r5-open80-rope64-probability'
+        spec['semantics'] = f'player-board-{version}-d20-r5-open80-rope64-probability'
         if click_feedback is None:
             click_feedback = getattr(getattr(model, 'cfg', None), 'click_feedback', True)
         if click_feedback:
             spec['semantics'] += '-click1'
+        if name in VARIANTS:
+            if version != 2 or not click_feedback:
+                raise ValueError('Experimental actors require Board v2 click feedback')
+            spec['semantics'] = 'player-board-2-d20-r5-probability-click1-variant-v1'
+            spec['state_types'] = {k: str(dtype) for k, (_, dtype) in variant(name).STATE.items()}
     return sha256(json.dumps(spec,sort_keys=True,separators=(',',':')).encode()).hexdigest()
 
 
@@ -113,8 +131,11 @@ def layout_options(profile, digest):
     """A published board policy keeps the click semantics it was trained with."""
     if digest == layout_digest(profile):
         return {}
-    if is_board(profile) and digest == layout_digest(profile, click_feedback=False):
-        return dict(click_feedback=False)
+    if is_board(profile) and profile_name(profile) not in VARIANTS:
+        for version in ((2,) if profile_name(profile) in ('board_tf', 'board_tf_v2') else (2, 1)):
+            for click in (False, True):
+                if digest == layout_digest(profile, version=version, click_feedback=click):
+                    return dict(version=version, click_feedback=click)
     raise ValueError('Incompatible policy layout')
 
 
