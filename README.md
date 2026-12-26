@@ -14,6 +14,8 @@
 
 参数看[基线配置](configs/baseline)，历史实验看当次运行的 `config.json`。全量卡组、Classic6 和速弩分别用 `configs/baseline`、`configs/baseline_classic6` 和 `configs/baseline_xbow`。棋盘 CNN 使用 [Classic6](configs/board_classic6/run.cfg) 或 [速弩](configs/board_xbow/run.cfg) 配置，单次预算 3 小时，沿用原有 Critic。首次使用建议从下方短测开始。
 
+[棋盘 Transformer](docs/ACTOR.md) 保留半格棋盘和 LSTM，可选 [Classic6](configs/board_tf_classic6/run.cfg) 或 [速弩](configs/board_tf_xbow/run.cfg)。混合架构另有 [Classic6 配置](configs/board_hybrid_classic6/run.cfg)。旧 3M 在配置中称为 `legacy_tf`，已发布模型沿用原标识。
+
 ## 环境与资源
 
 - **系统与编译** Linux x86-64-v3，GCC 15+（构建 C++17 引擎），Bash，flock，GNU binutils。
