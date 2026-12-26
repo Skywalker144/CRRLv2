@@ -89,6 +89,7 @@ class TrainConfig:
     ppo_z_weight: float = .001
     actor_value_weight: float = .02
     self_cycle_weight: float = .01
+    idm_weight: float = 0.
     opp_deck_weight: float = .02
     opp_cycle_weight: float = .03
     opp_elixir_weight: float = .02
@@ -133,6 +134,7 @@ class TrainConfig:
     milestone_every_updates: int = 600
     snapshot_every: int = 50
     max_pending_pairs_per_queue: int = 64
+    pair_by_slot: bool = False
     max_pair_age_updates: int = 64
 
     eval_every: int = 0
@@ -164,7 +166,7 @@ class TrainConfig:
                 raise ValueError(f'Invalid type for {f.name}')
             if f.name.endswith(('_weight', '_kl_limit')) and v < 0:
                 raise ValueError(f'{f.name} must be nonnegative')
-        profile_name(self.profile)
+        object.__setattr__(self, 'profile', profile_name(self.profile))
         if self.pool not in POOLS or self.deck not in CLASSIC6:
             raise ValueError('Unknown deck or pool')
         self.observation  # Validate the three immutable protocol fields.
@@ -176,6 +178,9 @@ class TrainConfig:
             raise ValueError('Invalid budget or training geometry')
         if self.cuda_graphs and self.compile:
             raise ValueError('CUDA graph training requires an eager actor')
+        if self.idm_weight and (self.profile != 'board_tf' or self.bptt_steps < 25
+                                or self.rollout_steps_per_env % self.bptt_steps or self.compile):
+            raise ValueError('IDM requires board_tf, eager or CUDA graphs and complete BPTT chunks of at least 25 steps')
         rollout = self.rollout()
         if rollout.ticks % self.critic_minibatches:
             raise ValueError('critic_minibatches must divide 2 * rollout_steps_per_env')
@@ -255,7 +260,7 @@ class TrainConfig:
                          if getattr(self, key) or (self.ppg_every and getattr(self, 'ppg_' + key)))
 
     def targets(self):
-        return self._options('enabled_aux fast_data replay_mix_frac replay_ramp_samples critic_win_loss_self_play_only '
+        return self._options('enabled_aux idm_weight fast_data replay_mix_frac replay_ramp_samples critic_win_loss_self_play_only '
                              'gae_lambda_policy gae_lambda_value gamma')
 
     def rollout(self):
@@ -272,7 +277,7 @@ class TrainConfig:
             macro_ticks=2 * self.rollout_steps_per_env // self.ppo_minibatches,
             actor_micro=self.actor_microbatch_size, critic_micro=self.critic_microbatch_size,
             **self._options('seed bptt_steps total_frames lr_scale critic_epochs critic_minibatches ppg_every '
-                            'critic_lr_mult emagnet_weight emagnet_decay aux_grad_every opp_elixir_sigma '
+                            'critic_lr_mult emagnet_weight emagnet_decay aux_grad_every opp_elixir_sigma idm_weight '
                             'opp_deck_pos_weight compile cuda_graphs fast_embedding'),
             schedule_options=self._options(
                 'warmup_updates lr_schedule_frames lr_peak lr_floor lr_hold_fraction '
