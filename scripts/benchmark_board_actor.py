@@ -132,6 +132,8 @@ def replay_check(kind, bf16):
     state = model.initial_state(2, 'cuda')
 
     def step(x, index):
+        if x is None:
+            return None
         if torch.is_tensor(x):
             return x[index]
         return type(x)(**{f.name: step(getattr(x, f.name), index) for f in fields(x)})
@@ -170,15 +172,17 @@ def main():
     parser.add_argument('--warmup', type=int, default=3)
     parser.add_argument('--repeats', type=int, default=9)
     parser.add_argument('--graph', action='store_true', help='capture the benchmarks in CUDA graphs')
-    parser.add_argument('--kinds', nargs='+', choices=['cnn', 'hybrid'], default=['cnn', 'hybrid'])
+    parser.add_argument('--kinds', nargs='+', choices=['cnn', 'hybrid', 'tf'], default=['cnn', 'hybrid', 'tf'])
     parser.add_argument("--replay", action="store_true", help="compare step and 128-frame policies")
+    parser.add_argument("--sequences", type=int, choices=(1, 2, 4, 8), default=2,
+                        help="number of 128-step sequences in the backward benchmark")
     parser.add_argument("--scale", action="store_true", help="disable math SDPA and sweep 2/4/8 sequences")
     args = parser.parse_args()
     report = dict(params={k: counts(k) for k in args.kinds}, torch=torch.__version__)
     if not args.counts:
         report.update(gpu=torch.cuda.get_device_name(), cuda=torch.version.cuda,
                       warmup=args.warmup, repeats=args.repeats, bench=[])
-        sizes = [(16, 1), (384, 1), (2, 128)]
+        sizes = [(16, 1), (384, 1), (args.sequences, 128)]
         if args.scale:
             torch.backends.cuda.enable_math_sdp(False)
             sizes = [(384, 1), (2, 128), (4, 128), (8, 128)]
