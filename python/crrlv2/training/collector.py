@@ -265,7 +265,10 @@ class Collector:
                     frozen = deepcopy(self.sources[oid]).to(self.device)
                 else:
                     # League snapshots contain only published parameters.
-                    frozen = registry.build(registry.profile_name(policy), mode=policy.mode, enabled_aux=())
+                    options = (dict(click_feedback=policy.cfg.click_feedback, version=policy.cfg.version)
+                               if registry.is_board(policy) else {})
+                    frozen = registry.build(registry.profile_name(policy), mode=policy.mode, enabled_aux=(),
+                                            **options)
                     weights = self.league.weights(oid)
                     registry.load_parameters(frozen, weights)
                     frozen = frozen.to(self.device).eval().requires_grad_(False)
