@@ -1,4 +1,8 @@
 """Immutable, physical-seat state. No module or cached weight owns episode data."""
+from functools import lru_cache
+from importlib import import_module
+from pathlib import Path
+
 import torch
 
 G_CHANNELS = 24
@@ -6,11 +10,31 @@ GRU_PROFILE = 'rs_10m_gru'
 GRU_WIDTH = 384
 GRU_WIDTHS = {GRU_PROFILE: GRU_WIDTH, 'rs_3m_gru': 160}
 ECHO_WIDTH = 7  # slot, tile, public id, cost, form, even, submitted (WAIT included)
-BOARD_PROFILES = ('board_cnn', 'board_hybrid')
+# An arm can be developed independently. Do not register absent packages or
+# import other competitors' code while constructing a particular model.
+VARIANTS = tuple(n for n in ('astra', 'gemini', 'claude', 'sky')
+                 if (Path(__file__).parent / n / '__init__.py').is_file())
+BOARD_PROFILES = ('board_cnn', 'board_hybrid', 'board_tf', 'board_tf_v2') + VARIANTS
 PROFILES = tuple(GRU_WIDTHS) + BOARD_PROFILES
 
 
+@lru_cache(maxsize=None)
+def variant(profile):
+    if profile not in VARIANTS:
+        raise ValueError(f'Unknown Board actor {profile}')
+    module = import_module(f'.{profile}', __package__)
+    for name, (shape, dtype) in module.STATE.items():
+        if (not isinstance(name, str) or name in ('orientation', 'echo')
+                or not all(type(d) is int and d > 0 for d in shape)
+                or dtype not in (torch.float32, torch.bfloat16, torch.int32, torch.bool)):
+            raise ValueError(f'Invalid state field {profile}.{name}')
+    return module
+
+
 def state_schema(profile):
+    if profile in VARIANTS:
+        shapes = {k: list(v[0]) for k, v in variant(profile).STATE.items()}
+        return dict(shapes, echo=[ECHO_WIDTH], orientation=[])
     if profile in BOARD_PROFILES:
         return dict(h=[256], c=[256], occupancy=[32,18,8], ready=[], echo=[ECHO_WIDTH], orientation=[])
     grid = [32,18,G_CHANNELS]
@@ -20,6 +44,8 @@ def state_schema(profile):
 
 def zero_state(profile, rows, device):
     types = dict(ready=torch.bool, g_init=torch.bool, echo=torch.int32, orientation=torch.int32)
+    if profile in VARIANTS:
+        types.update({k: dtype for k, (_, dtype) in variant(profile).STATE.items()})
     return {key:torch.zeros((rows,*shape), device=device, dtype=types.get(key,torch.float32))
             for key,shape in state_schema(profile).items()}
 
@@ -61,8 +87,8 @@ def mirror_state(state):
     if state is None:
         return None
     result = dict(state, orientation=-state['orientation'], echo=mirror_echo(state['echo']))
-    if 'occupancy' in state:
-        # LSTM and densities are already in the locked canonical view.
+    if 'g_prev' not in state:
+        # All Board actors keep their state in the locked canonical view.
         return result
     for key in ('g_prev','g_ema_fast','g_ema_slow'):
         result[key] = mirror_grid(state[key])
