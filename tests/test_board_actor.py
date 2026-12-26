@@ -22,7 +22,7 @@ def _small_cpu_jobs():
     torch.set_num_threads(previous)
 
 
-@pytest.fixture(params=('cnn', 'hybrid'))
+@pytest.fixture(params=('cnn', 'hybrid', 'tf'))
 def actor(request):
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(124)
@@ -206,3 +206,31 @@ def test_anchor_readout_before_slot_selection():
     changed = head.anchors(coarse.flatten(1, 2), fine)
     assert not torch.equal(changed[0, 1, 189], anchors[0, 1, 189])
     assert torch.equal(changed[0, 1, 191], anchors[0, 1, 191])
+
+
+def test_patch_coverage_motion_order_and_child_offsets():
+    from crrlv2.models.board_actor import _unpatch, PlacementHead
+    from crrlv2.models.board_input import _patches
+    from crrlv2.models.board_trunks import _BoardRoPE
+    points = torch.arange(65*37.).view(1, 65, 37, 1).requires_grad_()
+    delta = torch.arange(576.).view(1, 32, 18, 1).expand(-1, -1, -1, 8)
+    packed = _patches(points, delta)
+    assert packed.shape == (1, 144, 25+32)
+    for i in range(144):
+        y, x = divmod(i, 9)
+        assert torch.equal(packed[0, i, :25], points[0, 4*y:4*y+5, 4*x:4*x+5].flatten())
+    cells = packed[..., 25:].unflatten(-1, (4, 8))[..., :1].expand(-1, -1, -1, 32)
+    torch.testing.assert_close(_unpatch(cells.contiguous().flatten(2))[..., :8], delta)
+    packed.sum().backward()
+    assert points.grad.min() == 1 and points.grad.max() == 4
+    rope = _BoardRoPE(stride=2)
+    assert rope.grid_cos.shape == (144, 8)
+    torch.testing.assert_close(rope.grid_cos[-1, [0, 4]], torch.tensor([17., 31.]).cos())
+    head = PlacementHead(patches=True)
+    # A constant board cannot create a periodic four-colour pattern at initialization.
+    rows = torch.randn(1, 1, 192).expand(1, 144, -1)
+    fine = torch.ones(1, 65, 37, 48, requires_grad=True)
+    anchors = head.anchors(rows, fine)
+    torch.testing.assert_close(anchors[:, 0], anchors[:, 0, :1].expand_as(anchors[:, 0]))
+    anchors[0, 1, -1].sum().backward()
+    assert fine.grad.abs().sum(-1).nonzero().tolist() == [[0, 62, 34]]
