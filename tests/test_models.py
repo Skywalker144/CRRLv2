@@ -33,8 +33,13 @@ def test_actor(inputs,profile):
     u = inputs[2] if registry.is_board(profile) else inputs[0]
     model=registry.build(profile,enabled_aux=AUX_DIMS).cuda()
     params = registry.parameter_map(model)
-    wait = 'readout.wait.bias' if registry.is_board(profile) else '4_heads/wait_bias'
-    assert params[wait].item() == 0.
+    if profile in registry.VARIANTS:
+        with pytest.raises(ValueError, match='WAIT'):
+            registry.build(profile, wait_bias_init=1.)
+    else:
+        wait = ('readout.wait_bias' if profile == 'board_tf_v2' else
+                'readout.wait.bias' if registry.is_board(profile) else '4_heads/wait_bias')
+        assert params[wait].item() == 0.
     b=len(u)
     state=model.initial_state(b,u.device)
     assert isinstance(state,dict) and all(x.size(0)==b for x in state.values())
