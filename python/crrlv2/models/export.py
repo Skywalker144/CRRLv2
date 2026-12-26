@@ -34,9 +34,10 @@ def _archive(actor, keys):
     return buf.getvalue()
 
 
-def contract(profile, *, click_feedback=None):
+def contract(profile, *, click_feedback=None, version=None):
     return dict(format=ACTOR_FORMAT, profile=profile, architecture=profile,
-                contract=CONTRACT, layout_sha256=registry.layout_digest(profile, click_feedback=click_feedback),
+                contract=CONTRACT, layout_sha256=registry.layout_digest(profile, click_feedback=click_feedback,
+                                                                      version=version),
                 state_schema=registry.state_schema(profile), **asdict(registry.A1), **registry.A1.versions)
 
 
@@ -52,6 +53,8 @@ def export_actor(path, actor, *, update):
     public = registry.public_parameter_keys(actor)
     params = registry.training_parameter_keys(actor)
     if registry.is_board(actor):
+        # The two-frame inverse model belongs only to a training checkpoint.
+        params = {k for k in params if not k.startswith('aux.idm.')}
         heads = {k for k in params if k.startswith('aux.')}
         if {k.split('.')[1] for k in heads} != actor.enabled_aux:
             raise ValueError('Unexpected board analysis heads')
@@ -62,7 +65,8 @@ def export_actor(path, actor, *, update):
     if params != public | heads:
         raise ValueError('Unexpected policy parameter layout')
     payload = _archive(actor, public)
-    doc = dict(contract(actor.cfg.name, click_feedback=getattr(actor.cfg, 'click_feedback', None)),
+    doc = dict(contract(actor.cfg.name, click_feedback=getattr(actor.cfg, 'click_feedback', None),
+                        version=getattr(actor.cfg, 'version', None)),
                update=update, npz_sha256=sha256(payload).hexdigest())
     # Analysis stays out of Elo, PFSP and inference-only archives. Publish the
     # manifest last so a reader can never silently pair heads with another run.
