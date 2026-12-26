@@ -107,7 +107,7 @@ def _ensure_policies(folder, cfg, initial, doc, update, current):
     profile = profile_name(cfg.profile)
     seed = np.random.SeedSequence(cfg.seed).spawn(2)[0]
     actor = build(profile, seed=seed, wait_bias_init=cfg.wait_bias_init,
-                  observation=cfg.observation, enabled_aux=cfg.enabled_aux)
+                  observation=cfg.observation, enabled_aux=cfg.enabled_aux, idm=bool(cfg.idm_weight))
     if initial:
         state, info = cp.load(folder.parent.parent/'initialization'/profile, mapped=True,
                               config=dict(profile=profile, seed=cfg.seed), hashes=fingerprints())
