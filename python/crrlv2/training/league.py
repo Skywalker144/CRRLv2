@@ -67,6 +67,7 @@ class League:
     def __init__(self, seed: int, envs_per_chip: int = 128, *,
                  deck_pool: str = "core80", history_every: int = 50,
                  max_pending_pairs_per_queue: int = 64, max_pair_age_updates: int = 64,
+                 pair_by_slot: bool = False,
                  self_play_frac=.5, pfsp_prior_pairs=8., pfsp_score_decay=.99, pfsp_matchup_decay=.995,
                  pfsp_reuse_pairs=32, history_limit=HISTORY_LIMIT, milestone_limit=MILESTONE_LIMIT,
                  milestone_every_updates=MILESTONE_EVERY,
@@ -84,6 +85,8 @@ class League:
         self.max_pending_pairs_per_queue = max_pending_pairs_per_queue
         self.max_pair_age_updates = max_pair_age_updates
         self.envs_per_chip = int(envs_per_chip)
+        self.pair_by_slot = pair_by_slot
+        self.queues_per_chip = self.envs_per_chip if pair_by_slot else QUEUES_PER_CHIP
         self.n = N_CHIPS * self.envs_per_chip
         self.seed = int(seed)
         self.deck_pool = str(deck_pool)
@@ -136,7 +139,7 @@ class League:
     def _clear_transient(self):
         self.active: list[list[MatchSpec]] = [[], []]
         self.next: list[list[MatchSpec]] = [[], []]
-        self.fifo = [[deque() for _ in range(N_CHIPS * QUEUES_PER_CHIP)] for _ in range(2)]
+        self.fifo = [[deque() for _ in range(N_CHIPS * self.queues_per_chip)] for _ in range(2)]
         self._pairs: dict[int, _PendingPair] = {}
         self._in_use = [[Counter() for _ in range(N_CHIPS)] for _ in range(2)]
 
@@ -250,7 +253,8 @@ class League:
         sp = j < self.self_play
         # first_sides fixes the history learner's seat by row parity. Pool
         # eligible rows, keeping pins local and the two ownership modes separate.
-        queue = chip * QUEUES_PER_CHIP + (0 if sp else 2) + (j & 1)
+        # The Dec 24 recipe pairs each row only with the adjacent opposite seat.
+        queue = row if self.pair_by_slot else chip * QUEUES_PER_CHIP + (0 if sp else 2) + (j & 1)
         ready = self.fifo[bank][queue]
         if ready:
             return ready.popleft()
@@ -320,7 +324,7 @@ class League:
         # keep their own pins until _close, even if the score is discarded.
         s = self.fifo[bank][queue].popleft()
         self._invalidate(s.pair_id, reason)
-        self._release(bank, queue // QUEUES_PER_CHIP, s)
+        self._release(bank, queue // self.queues_per_chip, s)
 
     def _close(self, bank: int, row: int, s: MatchSpec, result: int):
         self._release(bank, row // self.envs_per_chip, s)
@@ -484,7 +488,7 @@ class League:
             self._traffic = {k: Counter(v) if isinstance(v, dict) else v for k, v in saved['traffic'].items()}
             self._last_traffic = deepcopy(saved['last'])
             live = state['live']
-            if len(live['fifo']) != 2 or any(len(bank) != N_CHIPS * QUEUES_PER_CHIP for bank in live['fifo']):
+            if len(live['fifo']) != 2 or any(len(bank) != N_CHIPS * self.queues_per_chip for bank in live['fifo']):
                 raise ValueError("Corrupt league queue layout")
             decks = [DeckSpecV2(*d) for d in live['decks']]
 
