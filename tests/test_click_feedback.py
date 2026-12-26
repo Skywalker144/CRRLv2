@@ -45,7 +45,46 @@ def test_same_display_other_slot_replacement_invalid_and_skills():
     assert decision_flags(u, clicked).tolist() == [0xf33d] + [0xf33f]*6
 
 
-@pytest.mark.parametrize('name', ['board_cnn', 'board_hybrid'])
+def test_cost_echo_conditional_budget_and_preview_mapping():
+    model = registry.build('board_tf')
+    u = _opening()
+    records = u[:, 384:1152].view(torch.bfloat16).view(1, 24, 64)
+    records[0, 5, 1] = .4
+    records[0, 5, 4] = 1
+    records[0, 5, 10] = 1
+    records[0, 5, 12] = .5
+    u[0, 186] = 61000
+    echo = torch.tensor([[1, 105, 3, 4, 0, 0, 1]], dtype=torch.int32)
+    obs = model.decode(u, echo, torch.ones(1))
+    preview = obs.attributes[0, obs.preview.item(), 32:58]
+    assert obs.preview.item() >= 0
+    assert preview[0].item() == pytest.approx(.4, abs=.001)
+    assert preview[[1, 2, 5, 18, 20, 22]].tolist() == [0., 0., 1., 1., .5, 0.]
+    torch.testing.assert_close(obs.attributes[0, 9, [3, 6]], torch.tensor([.4, .21]))
+    # The estimate has no authority to remove other cards, even if nearly empty.
+    u[0, 186] = 100
+    tight = model.decode(u, echo, torch.ones(1))
+    assert tight.attributes[0, 9, 6] == 0
+    assert torch.equal(obs.legal, tight.legal)
+
+
+@pytest.mark.parametrize('click', [False, True])
+def test_v1_publication_retains_decoder_and_readout(tmp_path, click):
+    old = registry.build('board_cnn', version=1, click_feedback=click, seed=8).eval()
+    current = registry.build('board_cnn', click_feedback=click)
+    assert registry.layout_digest(old) != registry.layout_digest(current)
+    assert recurrent_signature(old, old.mode, GREEDY) != recurrent_signature(current, current.mode, GREEDY)
+    restored = policy(publish(tmp_path / 'policies', old, 1), 'cpu').model
+    assert restored.cfg == old.cfg
+    u = _opening()
+    echo = u.new_tensor([[1, 105, 3, 4, 0, 0, 1]])
+    obs = restored.decode(u, echo, torch.ones(1))
+    assert obs.attributes[0, 9, 3].item() == pytest.approx(.04)
+    assert obs.attributes[0, 9, 6] == 0
+    torch.testing.assert_close(registry.step(old, u)[0].tile, registry.step(restored, u)[0].tile)
+
+
+@pytest.mark.parametrize('name', ['board_cnn', 'board_hybrid', 'board_tf'])
 @torch.no_grad()
 def test_one_decision_then_wait_reset_and_original_snapshot(name, tmp_path):
     u = _opening()
@@ -120,11 +159,12 @@ def test_audit_can_see_a_missed_retry_only_after_next_same_bank_frame():
 
 
 @pytest.mark.cuda
+@pytest.mark.parametrize('name', ['board_cnn', 'board_hybrid', 'board_tf', 'board_tf_v2', *registry.VARIANTS])
 @torch.no_grad()
-def test_two_bank_feedback_graph_and_loss_replay_without_updates():
+def test_two_bank_feedback_graph_and_loss_replay_without_updates(name):
     cfg = RolloutConfig(envs_per_chip=4, ticks=32, bptt_steps=8, enabled_aux=frozenset(),
                         cuda_graphs=True, frozen_graph_rows=8, workers=2)
-    actor = registry.build('board_cnn', seed=3).eval().cuda()
+    actor = registry.build(name, seed=3).eval().cuda()
     with Collector(actor, DualLaneCritic(seed=7).cuda(), cfg) as collector:
         batch = collector.collect()
         assert not collector.metrics['faults']
