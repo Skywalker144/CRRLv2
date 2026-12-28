@@ -20,7 +20,7 @@ from crrlv2.models import registry
 from crrlv2.models.apex import ActorOutput
 from crrlv2.policy import distribution
 from crrlv2.profiles import load_profile
-from crrlv2.provenance import effective_config
+from crrlv2.provenance import effective_config, manifest_config, matches_planned_config
 from crrlv2.training import ppo
 from crrlv2.training.schedules import training_schedule
 
@@ -61,6 +61,18 @@ def test_snapshot(folder, monkeypatch, caplog):
     archive.write_bytes(b'corrupt')
     with pytest.raises(ValueError, match='checksum'):
         snapshot.verify_source(folder)
+
+
+def test_planned_config_omits_only_disabled_slot_pairing():
+    for enabled in (False, True):
+        cfg = replace(TrainConfig(), pair_by_slot=enabled)
+        stored, planned = manifest_config(cfg), effective_config(cfg)
+        assert matches_planned_config(stored, planned)
+        assert matches_planned_config(stored, stored)
+        assert not matches_planned_config(stored, dict(planned, pair_by_slot=not enabled))
+        assert not matches_planned_config(stored, dict(planned, card_uniform_kl_weight=.03))
+        assert not matches_planned_config(stored, {k: v for k, v in planned.items() if k != 'wait_entropy_weight'})
+        assert ('pair_by_slot' in stored) == enabled
 
 
 def test_defaults_and_budget(folder):
