@@ -8,14 +8,15 @@ import torch
 G_CHANNELS = 24
 GRU_PROFILE = 'rs_10m_gru'
 GRU_WIDTH = 384
-GRU_WIDTHS = {GRU_PROFILE: GRU_WIDTH, 'rs_3m_gru': 160}
+GRU_WIDTHS = {GRU_PROFILE: GRU_WIDTH, 'rs_3m_gru': 160, 'legacy_v2': 160}
 ECHO_WIDTH = 7  # slot, tile, public id, cost, form, even, submitted (WAIT included)
 # An arm can be developed independently. Do not register absent packages or
 # import other competitors' code while constructing a particular model.
-VARIANTS = tuple(n for n in ('astra', 'gemini', 'claude', 'sky')
+VARIANTS = tuple(n for n in ('astra', 'gemini', 'claude', 'sky',
+                             'astra_v2', 'claude_v2', 'gemini_v2', 'astra_v3')
                  if (Path(__file__).parent / n / '__init__.py').is_file())
 BOARD_PROFILES = ('board_cnn', 'board_hybrid', 'board_tf', 'board_tf_v2') + VARIANTS
-PROFILES = tuple(GRU_WIDTHS) + BOARD_PROFILES
+PROFILES = tuple(GRU_WIDTHS) + ('legacy_v3',) + BOARD_PROFILES
 
 
 @lru_cache(maxsize=None)
@@ -32,6 +33,9 @@ def variant(profile):
 
 
 def state_schema(profile):
+    if profile == 'legacy_v3':
+        from .legacy_v3 import STATE
+        return {key: list(shape) for key, (shape, _) in STATE.items()}
     if profile in VARIANTS:
         shapes = {k: list(v[0]) for k, v in variant(profile).STATE.items()}
         return dict(shapes, echo=[ECHO_WIDTH], orientation=[])
@@ -43,6 +47,9 @@ def state_schema(profile):
 
 
 def zero_state(profile, rows, device):
+    if profile == 'legacy_v3':
+        from .legacy_v3 import Actor
+        return Actor.initial_state(rows, device)
     types = dict(ready=torch.bool, g_init=torch.bool, echo=torch.int32, orientation=torch.int32)
     if profile in VARIANTS:
         types.update({k: dtype for k, (_, dtype) in variant(profile).STATE.items()})
@@ -88,7 +95,7 @@ def mirror_state(state):
         return None
     result = dict(state, orientation=-state['orientation'], echo=mirror_echo(state['echo']))
     if 'g_prev' not in state:
-        # All Board actors keep their state in the locked canonical view.
+        # Board actors and legacy_v3 keep history in the locked canonical view.
         return result
     for key in ('g_prev','g_ema_fast','g_ema_slow'):
         result[key] = mirror_grid(state[key])
