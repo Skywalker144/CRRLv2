@@ -16,7 +16,8 @@ from .snapshot import capture_source, record_resume
 from .models import DualLaneCritic
 from .models.registry import build, profile_name
 from .profiles import load_profile, output_dir, read_sections
-from .provenance import effective_config, fingerprints, lease, reconcile, validate_identity
+from .provenance import (effective_config, fingerprints, lease, matches_planned_config,
+                         reconcile, validate_identity)
 from .training import checkpoint as cp
 from .training.learner import host_params, load_params
 from .publication import observation_from_manifest, policy, public_digest, publish
@@ -147,7 +148,7 @@ def _locked_progress(folder, arm, initial):
         # The trainer recovers the manifest if u0 was already published.
         if head['update'] != 0:
             raise ValueError('Missing arm manifest')
-        if head['config'] != arm['config']:
+        if not matches_planned_config(head['config'], arm['config']):
             raise ValueError('Missing arm manifest')
         return 0, 0., 0
     cfg = load_profile(arm['profile'])
