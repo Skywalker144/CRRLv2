@@ -30,6 +30,13 @@ def manifest_config(cfg):
     return config
 
 
+def matches_planned_config(stored, planned):
+    """A plan spells out the disabled pairing flag omitted by manifest_config."""
+    if 'pair_by_slot' not in stored and planned.get('pair_by_slot') is False:
+        return dict(stored, pair_by_slot=False) == planned
+    return stored == planned
+
+
 def fingerprints(cfg=None):
     with Engine() as tables:
         engine = tables.hashes_v4()
