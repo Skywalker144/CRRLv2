@@ -18,7 +18,7 @@ from .publication import observation_from_manifest
 from .models.registry import profile_name
 from .models.apex_deploy import temperatures
 from .profiles import output_dir, read_sections
-from .provenance import fingerprints, lease
+from .provenance import fingerprints, lease, matches_planned_config
 from .solvers import bradley_terry_elo, solve_projected_replicator_dynamics, solve_symmetric_nash
 from .training import checkpoint as cp
 
@@ -120,7 +120,7 @@ def _history(arm):
     body = {k:doc[k] for k in ('config','hashes','origin')}
     if sha256(cp.canonical(body)).hexdigest()!=doc['run_id']:
         raise ValueError('Arm configuration mismatch')
-    if doc['config'] != arm['config']:
+    if not matches_planned_config(doc['config'], arm['config']):
         raise ValueError('Arm configuration mismatch')
     _, head = cp.load(folder/'checkpoints', config=doc['config'],
                       hashes=dict(doc['hashes'],run_id=doc['run_id']), verify_only=True)
