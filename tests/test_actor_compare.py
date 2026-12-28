@@ -16,6 +16,66 @@ from crrlv2.training.collector import Collector, RolloutConfig
 from crrlv2.training.learner import Learner
 from crrlv2.training.replay import TerminalReplay
 from crrlv2.training.returns import prepare_targets
+from crrlv2.training.schedules import training_schedule
+
+
+@pytest.mark.parametrize('name', ('legacy_tf', 'legacy_v2', 'astra_v2', 'claude_v2', 'gemini_v2',
+                                   'legacy_v3', 'astra_v3'))
+def test_classic6_device_profiles_preserve_recipe(name):
+    folder = ROOT / 'configs/actor_compare' / name
+    base = load_profile(folder)
+    common = load_profile(ROOT / 'configs/board_v2_ablation/old_recipe.cfg')
+    assert base == replace(common, profile=name)
+    assert registry.is_board(name) == (name not in ('legacy_tf', 'legacy_v2', 'legacy_v3'))
+    assert registry.layout_digest(name) == registry.layout_digest(registry.build(base.profile))
+    for device in ('rtx5090', 'rtx5080'):
+        tuned = load_profile(folder / f'{device}.cfg')
+        assert tuned == replace(
+            base,
+            actor_microbatch_size=tuned.actor_microbatch_size,
+            critic_microbatch_size=tuned.critic_microbatch_size,
+            critic_inference_batch_size=tuned.critic_inference_batch_size,
+            frozen_graph_rows=tuned.frozen_graph_rows,
+            frozen_graph_budget_rows=tuned.frozen_graph_budget_rows,
+        )
+
+
+def test_legacy_v2_baseline_lr_only():
+    folder = ROOT / 'configs/actor_compare/legacy_v2'
+    old = load_profile(folder / 'rtx5090.cfg')
+    baseline = load_profile(ROOT / 'configs/baseline')
+    arm = load_profile(folder / 'rtx5090_constant_lr.cfg')
+    assert arm == replace(old, warmup_updates=baseline.warmup_updates, lr_floor=baseline.lr_floor)
+    assert arm.lr_peak == arm.lr_floor == .00015
+    assert arm.card_entropy_weight == .006 and arm.card_uniform_kl_weight == 0
+
+    def schedule(cfg, u):
+        return training_schedule(u - 1, (u - 1) * 98_304, cfg.total_frames,
+                                 **cfg.learner()['schedule_options'])
+
+    # Check the actual warmup boundary, the comparison snapshots and the original floor.
+    for u in (1, 40, 50, 750, 875, 1222):
+        actual, reference = schedule(arm, u), schedule(old, u)
+        assert actual['lr'] == schedule(baseline, u)['lr']
+        assert actual == dict(reference, lr=actual['lr'])
+        if u >= 750:
+            assert actual['lr'] > reference['lr']
+
+
+def test_legacy_v2_constant_exploration():
+    folder = ROOT / 'configs/actor_compare/legacy_v2'
+    lr_only = load_profile(folder / 'rtx5090_constant_lr.cfg')
+    arm = load_profile(folder / 'rtx5090_constant.cfg')
+    assert arm == replace(lr_only, wait_entropy_weight=0., card_entropy_weight=0.,
+                         card_uniform_kl_weight=.002, tile_entropy_weight=.002,
+                         tile_entropy_mid_ratio=1., tile_entropy_end_ratio=1.)
+    learner = arm.learner()
+    assert learner['critic_lr_mult'] == 2. and learner['ppo_options']['card_uniform_kl_weight'] == .002
+    assert learner['ppo_options']['card_entropy_weight'] == learner['ppo_options']['wait_entropy_weight'] == 0.
+    for u in (1, 49, 50, 51, 245, 750, 875, 1222, 10_000, 60_000):
+        s = training_schedule(u - 1, (u - 1) * 98_304, arm.total_frames, **learner['schedule_options'])
+        assert s['lr'] == pytest.approx(.00015 * min(u / 50., 1.))
+        assert s['beta_tile'] == .002 and s['beta_prior'] == 0.
 
 
 @pytest.mark.parametrize('name', registry.VARIANTS)
@@ -36,7 +96,7 @@ def test_comparison_recipe(name):
 
 
 @pytest.mark.cuda
-@pytest.mark.parametrize('name', registry.VARIANTS)
+@pytest.mark.parametrize('name', (*registry.VARIANTS, 'legacy_v3'))
 def test_replay_and_ppo_backward_without_updates(name):
     run = load_profile(ROOT/'configs/actor_compare'/name)
     cfg = RolloutConfig(envs_per_chip=4, ticks=128, bptt_steps=32, enabled_aux=run.enabled_aux,
