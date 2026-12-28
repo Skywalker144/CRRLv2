@@ -36,6 +36,12 @@ def build(profile, *, observation=None, idm=False, **kwargs):
     if is_board(profile):
         from .board_player import BoardPlayer
         return BoardPlayer(profile, idm=idm, **kwargs)
+    if profile == 'legacy_v2':
+        from .legacy_v2 import Actor
+        return Actor(**kwargs)
+    if profile == 'legacy_v3':
+        from .legacy_v3 import Actor
+        return Actor(**kwargs)
     return RecurrentActor(profile, **kwargs)
 
 
@@ -98,6 +104,12 @@ def _board_shapes(name, version):
 
 def public_shapes(profile, *, version=None):
     name = profile_name(profile)
+    if name == 'legacy_v2':
+        from . import legacy_v2
+        return legacy_v2.public_shapes()
+    if name == 'legacy_v3':
+        from . import legacy_v3
+        return legacy_v3.public_shapes()
     if version is None:
         version = getattr(getattr(profile, 'cfg', None), 'version', 2)
     return dict(_board_shapes(name, version)) if is_board(name) else research_shapes(name)
@@ -113,6 +125,10 @@ def layout_digest(model, *, click_feedback=None, version=None):
         version = getattr(getattr(model, 'cfg', None), 'version', 2)
     spec = dict(profile=name, public=public_shapes(name, version=version), dtype='float32',
                 state=state_schema(name), semantics='strict-d20-r5-open80-joint-v2')
+    if name == 'legacy_v3':
+        from .legacy_v3 import STATE
+        spec['semantics'] = 'strict-d20-r5-open80-eight-card-delta-v1'
+        spec['state_types'] = {k: str(dtype) for k, (_, dtype) in STATE.items()}
     if is_board(name):
         spec['semantics'] = f'player-board-{version}-d20-r5-open80-rope64-probability'
         if click_feedback is None:
