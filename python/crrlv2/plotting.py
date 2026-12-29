@@ -217,6 +217,8 @@ def _training_data(folder):
         group(learn, 'lr critic_lr wait_entropy_weight card_entropy_weight card_uniform_kl_weight tile_entropy_weight '
               'actor_steps critic_steps ppo_planned_steps ppo_rollback_fraction ppo_s ppg_s critic_s')
         group(learn.get('ppo') or {}, 'loss policy_loss value actor_value_explained_variance wait_entropy '
+              'dynamics dynamics_copy dynamics_linear dynamics_gain_2 dynamics_gain_4 dynamics_gain_5 '
+              'dyn_count_2 dyn_count_4 dyn_count_5 '
               'non_wait_action_entropy card_entropy legal_card_tile_entropy chosen_card_tile_entropy '
               'weighted_tile_entropy weighted_card_entropy weighted_card_uniform_kl emagnet_kl z_loss grad_norm clip_fraction gradient_clip_fraction '
               'opp_deck opp_cycle opp_elixir self_cycle deck_recall cycle_accuracy self_cycle_accuracy elixir_mae', 'ppo.')
@@ -225,7 +227,7 @@ def _training_data(folder):
               'replay_brier outcome_label_fraction', 'critic.')
         for name,diag in (learn.get('aux_grad') or {}).items():
             if isinstance(diag,dict):
-                group(diag, 'norm cosine', name+'.')
+                group(diag, 'norm cosine ratio', name+'.')
         for key in ('initial_policy_kl', 'peak_policy_kl'):
             for i,v in enumerate(learn.get(key) or []):
                 _append(data, f'{key}.{i}', u, v)
@@ -240,7 +242,9 @@ def _training_data(folder):
                 _append(data, 'rollback.'+phase, u, rollbacks[phase])
         if learn.get('ppg_attempted', True):
             group(learn, 'ppg_steps')
-            group(learn.get('ppg') or {}, 'loss value opp_deck opp_elixir opp_cycle self_cycle self_cycle_accuracy kd grad_norm', 'ppg.')
+            group(learn.get('ppg') or {}, 'loss value opp_deck opp_elixir opp_cycle self_cycle self_cycle_accuracy kd grad_norm '
+                  'dynamics dynamics_copy dynamics_linear dynamics_gain_2 dynamics_gain_4 dynamics_gain_5 '
+                  'dyn_count_2 dyn_count_4 dyn_count_5', 'ppg.')
             for i, v in enumerate(learn.get('ppg_kl_heads') or []):
                 _append(data, f'kl.{i}', u, v)
         league = row.get('league') or {}
@@ -705,6 +709,38 @@ def _performance(data, evaluation, probe, status):
     return fig
 
 
+def _ppg(data, status):
+    fig, a = _canvas(2, 2, 'Auxiliary phase and shared PPO gradients', status, 6.5, 3.4)
+    _panel(a[0], 'KL to frozen post-PPO policy', data, [('kl.0','Action'),('kl.1','Tile')], smooth=False)
+    _panel(a[1], 'Accepted PPG steps per phase', data, [('ppg_steps','Accepted')],
+           right=[('rollback.ppg','Cumulative rollbacks')], smooth=False)
+    _panel(a[2], 'PPG losses before weighting', data,
+           [('ppg.opp_deck','Deck'),('ppg.opp_cycle','Cycle'),('ppg.opp_elixir','Elixir'),
+            ('ppg.value','Value'),('ppg.dynamics','Forecast')])
+    _panel(a[3], 'Weighted sum of PPO auxiliary gradients', data, [('combined.ratio','Norm / policy norm')],
+           right=[('combined.cosine','Cosine vs policy')], fmt='.1%', rrefs=[0], smooth=False)
+    return fig
+
+
+def _dynamics(data, status):
+    phase = 'ppg' if data.get('ppg.dynamics') else 'ppo'
+    fig, a = _canvas(2, 2, 'Public board prediction  ·  '+phase.upper()+' samples', status, 6.5, 3.4)
+    horizons = ((2,'0.50 s'), (4,'1.00 s'), (5,'1.25 s'))
+    _panel(a[0], 'Error reduction vs copying the board', data,
+           [(f'{phase}.dynamics_gain_{k}', label) for k, label in horizons], refs=[0], fmt='.1%')
+    _panel(a[1], 'Squared error per board', data,
+           [(phase+'.dynamics','Forecast'), (phase+'.dynamics_copy','Copy')],
+           right=[(phase+'.dynamics_linear','Linear field extrapolation')])
+    _panel(a[2], 'Pairs per '+phase.upper()+' phase', data,
+           [(f'{phase}.dyn_count_{k}', label) for k, label in horizons], fmt=',.0f')
+    if phase == 'ppg':
+        _panel(a[3], 'KL to frozen post-PPO policy', data, [('kl.0','Action'),('kl.1','Tile')], smooth=False)
+    else:
+        _panel(a[3], 'Shared gradients before weighting', data, [('dynamics.norm','Forecast norm')],
+               right=[('dynamics.cosine','Cosine vs PPO')], rrefs=[0], smooth=False)
+    return fig
+
+
 def plot_run(run_dir):
     folder = _output(run_dir)
     for target in (folder/'autoelo', folder):
@@ -716,11 +752,16 @@ def plot_run(run_dir):
     evaluation, report = _evaluation_data(folder, latest['update'])
     probes, last = _probes(folder, latest['update'])
     with rc_context(STYLE):
-        return [_save(renderer(*args),folder,renderer.__name__[1:]+'.png') for renderer,args in (
+        outputs = [_save(renderer(*args),folder,renderer.__name__[1:]+'.png') for renderer,args in (
             (_strength,(folder,data,latest,evaluation,report,status,cfg)),
             (_behavior,(data,latest,status)),(_belief,(data,probes,status)),
             (_value,(data,probes,last,status)),(_optimization,(data,status,cfg)),
             (_performance,(data,evaluation,probes,status)))]
+        if data.get('ppg_steps'):
+            outputs.append(_save(_ppg(data, status), folder, 'ppg.png'))
+        if data.get('ppo.dynamics') or data.get('ppg.dynamics'):
+            outputs.append(_save(_dynamics(data, status), folder, 'dynamics.png'))
+        return outputs
 
 
 def plot_autoelo(folder, result):
