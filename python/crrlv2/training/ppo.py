@@ -11,7 +11,7 @@ from ..policy import centered_soft_cap
 KL_LIMITS = (.025, .025, .090)
 MANA_PLAY_PROBS = (.025, .04, .08, .25, .65)
 FREE, CARD, VALID, MULTI_TILE, LEGAL_CARDS, CHOSEN_MULTI, MULTI_OPT = range(7)
-BELIEF, CYCLE, MULTI_CARD, SELF_CYCLE, IDM = 7, 8, 9, 10, 11
+BELIEF, CYCLE, MULTI_CARD, SELF_CYCLE, IDM, DYNAMICS = 7, 8, 9, 10, 11, 12
 
 
 def _logp(z, legal):
@@ -95,6 +95,10 @@ def actor_counts(b):
         if 'self_cycle' not in b:
             rows.append(torch.zeros_like(valid))
         rows.append(b['idm_horizon'] > 0)
+    if 'dynamics_horizon' in b:
+        while len(rows) < DYNAMICS:
+            rows.append(torch.zeros_like(valid))
+        rows.append(b['dynamics_horizon'] > 0)
     return counts(*rows)
 
 
