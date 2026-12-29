@@ -183,7 +183,7 @@ class RecurrentActor(ActorBackbone):
         out = self._heads(p,lin,mm,dec,dyn,dv,even,spell,mask,avail,fine,enabled)
         return out, dict(state, **updates)
 
-    def forward(self, obs, state, prev_actions, reset_mask, enabled_aux=()):
+    def forward(self, obs, state, prev_actions, reset_mask, enabled_aux=(), *, return_features=False):
         if obs.ndim != 3 or obs.shape[-1] != 3712 or obs.dtype not in (torch.int32,torch.uint32):
             raise ValueError('Expected [batch,time,3712] Player View observations')
         b,k = obs.shape[:2]
@@ -201,8 +201,15 @@ class RecurrentActor(ActorBackbone):
                 p = {key:self.expand_weight(key,w) for key,w in self.p.items()}
             projection = partial(_cpu_projection,b) if k > 1 and u.device.type == 'cpu' else project
             delta = self._echo(aligned.flatten(0,1),p,self.mode,projection)
-            out,state = self._native(u,state,reset_mask,history==0,delta,p,self.mode,enabled_aux,projection)
+            args = (u,state,reset_mask,history==0,delta,p,self.mode,enabled_aux,projection)
+            if return_features:
+                out,state,features = self._native(*args, return_features=True)
+            else:
+                out,state = self._native(*args)
         out = restore_history(out,u,history)
         state = orient_state(state,history[:,-1]<0)
         state.update(orientation=history[:,-1],echo=echo[:,-1])
+        if return_features:
+            # The training head needs the orientation at the prediction origin.
+            return out.reshape(b,k),state,(*features,history.flatten())
         return out.reshape(b,k),state
