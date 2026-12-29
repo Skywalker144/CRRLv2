@@ -7,10 +7,11 @@ from contextlib import nullcontext
 import numpy as np
 import torch
 
-from . import ppo, ppg, sequences, idm
+from . import ppo, ppg, sequences, idm, dynamics
 from ..models.registry import parameter_map, load_parameters
 from .auxiliary import AUX_TASKS, AUX_WEIGHT_KEYS
 from .schedules import training_schedule
+from .ppg_window import Window
 from ..models.primitives import precision, BF16
 
 
@@ -50,10 +51,17 @@ class AdamW:
         # A phase must not decay a head owned exclusively by the other optimizer.
         self.inactive = []
         offset = 0
+        self.norm_end = None
         for name,p in parameter_map(model).items():
             # A head can be a single legacy tensor or a tree of named modules.
             if name.startswith(('aux/', 'aux.')) and name[4:].partition('.')[0] not in enabled_aux:
                 self.inactive.append(slice(offset,offset+p.numel()))
+                # The optional forecast is appended after all Legacy parameters.
+                # Even trailing zeros change CUDA's reduction order for clipping.
+                if name.startswith('aux.dynamics.') and self.norm_end is None:
+                    self.norm_end = offset
+            if self.norm_end is not None and not name.startswith('aux.dynamics.'):
+                raise ValueError('Inactive forecast must be the final parameter group')
             offset += p.numel()
         self.m = torch.zeros_like(self.vector())
         self.v = torch.zeros_like(self.m)
@@ -97,7 +105,7 @@ class AdamW:
     def step(self, lr):
         g = torch.cat([(p.grad if p.grad is not None else torch.zeros_like(p)).flatten()
                        for p in self.model.parameters()])
-        norm = g.norm()
+        norm = g[:self.norm_end].norm()
         g.mul_((self.max_norm/norm.clamp_min(1.e-12)).clamp_max(1.))
         self.t += 1
         self.m.mul_(self.beta1).add_(g, alpha=1-self.beta1)
@@ -156,10 +164,18 @@ def _records(rows):
                      ('replay_win_loss',1), ('cycle_accuracy',ppo.CYCLE),
                      ('self_cycle_accuracy',ppo.SELF_CYCLE),
                      ('idm',ppo.IDM), ('idm_accuracy',ppo.IDM), ('idm_logp_gain',ppo.IDM),
+                     ('dynamics',ppo.DYNAMICS), ('dynamics_copy',ppo.DYNAMICS), ('dynamics_linear',ppo.DYNAMICS),
                      ('deck_recall',ppo.BELIEF), ('elixir_mae',ppo.BELIEF)):
         if k in means:
             total = sum(r['counts'][index] for r in rows)
             means[k] = sum(r[k]*r['counts'][index] for r in rows)/total if total else None
+    if 'dynamics' in means:
+        for h in dynamics.HORIZONS:
+            # Pool squared errors over valid pairs, not per-microbatch ratios.
+            den = means.pop(f'dyn_copy_{h}')
+            err = means.pop(f'dyn_sse_{h}')
+            means[f'dynamics_gain_{h}'] = 1. - err / den if den else None
+            means[f'dyn_count_{h}'] = int(sum(r[f'dyn_count_{h}'] for r in rows))
     if 'ev_sums' in rows[0]:
         n, y, y2, e, e2 = np.sum([r['ev_sums'] for r in rows], axis=0, dtype=np.float64)
         ev = 1.-max(e2/n-(e/n)**2, 0.)/max(y2/n-(y/n)**2, 1.e-6) if n else 0.
@@ -176,7 +192,8 @@ def _records(rows):
         counts = np.sum([s['counts'] for s in rows],axis=0).astype(int)
         actor_labels = ('free_decisions','card_plays','valid_decisions','multi_tile_cards',
                         'legal_cards','chosen_multi_tile','non_wait_with_choice',
-                        'valid_beliefs','valid_cycle_cards','multi_card_decisions','valid_self_cycles','idm_pairs')
+                        'valid_beliefs','valid_cycle_cards','multi_card_decisions','valid_self_cycles','idm_pairs',
+                        'dynamics_pairs')
         critic_labels = ('valid_positions','known_outcomes','online_positions','replay_positions')
         labels = critic_labels if 'online_main' in means else actor_labels
         means['sample_counts'] = dict(zip(labels,counts.tolist()))
@@ -198,7 +215,7 @@ def _macro(data, q, phase):
         keys = ('valid','win_loss_valid','is_replay')
     else:
         keys = ('packed','actions','valid') + tuple(k for k in (
-            'action_flags','belief_valid','opp_cycle','self_cycle','idm_horizon') if k in data)
+            'action_flags','belief_valid','opp_cycle','self_cycle','idm_horizon','dynamics_horizon') if k in data)
     idx = q.index if isinstance(q,sequences.SeatShard) else torch.as_tensor(q, device=data['valid'].device)
     b = {}
     for key in keys:
@@ -232,7 +249,7 @@ class Learner:
                  optimizer_options=None, bptt_steps=32, schedule_options=None, ppo_options=None,
                  ppg_options=None, critic_options=None, ppo_limits=ppo.KL_LIMITS, ppg_limits=ppg.KL_LIMITS,
                  critic_lr_mult=2., aux_grad_every=0, opp_elixir_sigma=.35, opp_deck_pos_weight=1.,
-                 idm_weight=0.):
+                 idm_weight=0., dynamics_weight=0., ppg_dynamics_weight=0., ppg_window=1):
         self.schedule_options = schedule_options or {}
         self.ppo_limits, self.ppg_limits = ppo_limits, ppg_limits
         self.critic_lr_mult = critic_lr_mult
@@ -240,6 +257,11 @@ class Learner:
         self.loss_options, self.ppg_options = dict(ppo_options or {}),dict(ppg_options or {})
         self.aux_grad_every = aux_grad_every
         self.idm_weight = idm_weight
+        self.dynamics_weight = dynamics_weight
+        self.ppg_dynamics_weight = ppg_dynamics_weight
+        self.window = Window(ppg_window, seed) if ppg_window > 1 else None
+        if bool(dynamics_weight or ppg_dynamics_weight) != ('dynamics' in getattr(actor, 'aux', {})):
+            raise ValueError('Dynamics head and weight must be enabled together')
         if bool(idm_weight) != ('idm' in getattr(actor, 'aux', {})):
             raise ValueError('IDM head and weight must be enabled together')
         self.labels = dict(sigma=opp_elixir_sigma,pos_weight=opp_deck_pos_weight)
@@ -275,12 +297,17 @@ class Learner:
         ppo_heads = set(self.weights['ppo'])
         if idm_weight:
             ppo_heads.add('idm')
+        if dynamics_weight:
+            ppo_heads.add('dynamics')
         self.actor_ppo_opt = AdamW(actor,enabled_aux=ppo_heads,**opts)
         self.critic_opt = AdamW(critic,**opts)
         self.optimizers = dict(ppo=self.actor_ppo_opt,critic=self.critic_opt)
         self.actor_ppg_opt = None
         if ppg_every:
-            self.actor_ppg_opt = AdamW(actor,enabled_aux=self.weights['ppg'],**opts)
+            ppg_heads = set(self.weights['ppg'])
+            if ppg_dynamics_weight:
+                ppg_heads.add('dynamics')
+            self.actor_ppg_opt = AdamW(actor,enabled_aux=ppg_heads,**opts)
             self.optimizers['ppg'] = self.actor_ppg_opt
         self.rng, self.critic_rng = seed, seed_for(seed, 20)
         self.frames = self.update_index = 0
@@ -300,6 +327,8 @@ class Learner:
                      rollbacks=dict(self.rollbacks),schedule=self.schedule())
         if self.ppg_every:
             state['ppg_opt'] = self.actor_ppg_opt.state_dict(False)
+        if self.window is not None:
+            state['ppg_window'] = self.window.state_dict()
         if self.ema is not None:
             state['ema'] = host_params(self.ema)
         return state
@@ -312,6 +341,10 @@ class Learner:
             self.actor_ppg_opt.load_state_dict(state['ppg_opt'])
         self.critic_opt.load_state_dict(state['critic'])
         self.frames, self.update_index = state['frames'], state['update']
+        if ('ppg_window' in state) != (self.window is not None):
+            raise ValueError('PPG window layout mismatch')
+        if self.window is not None:
+            self.window.load_state_dict(state['ppg_window'], self.update_index, next(self.actor.parameters()).device)
         self.rng, self.critic_rng = state['rng'], state['critic_rng']
         self.rollbacks = dict(state['rollbacks'])
         if self.ema is not None:
@@ -359,7 +392,11 @@ class Learner:
         else:
             weights = self.weights[phase]
             options = self.loss_options if phase=='ppo' else self.ppg_options
-            out = sequences.forward(self.train_actor,b,tuple(weights),penalty=bool(options.get(phase+'_z_weight',.001)))
+            forecast = self.dynamics_weight if phase == 'ppo' else self.ppg_dynamics_weight
+            out = sequences.forward(self.train_actor,b,tuple(weights),penalty=bool(options.get(phase+'_z_weight',.001)),
+                                    return_features=bool(forecast))
+            if forecast:
+                out, features = out
             tensors = [x for x in vars(out).values() if x is not None]
             if phase == 'ppo':
                 ema = self._logp(self.ema,b) if self.ema is not None else None
@@ -373,6 +410,9 @@ class Learner:
             else:
                 loss, terms = ppg.ppg_loss(out,b,n,anchor,**options)
                 tensors.extend(anchor)
+            if forecast:
+                terms.update(dynamics.losses(self.actor, features, b, n[ppo.DYNAMICS]))
+                loss = loss + forecast*terms['dynamics']
             terms.update(ppo.auxiliary_losses(out,b,n,**self.labels))
             for key,w in weights.items():
                 loss = loss+w*terms[key]
@@ -435,7 +475,9 @@ class Learner:
         else:
             return {'policy_norm':0., 'skipped':'no_free_actions'}
         active = tuple(self.weights['ppo'])
-        out = sequences.forward(self.actor,b,active)
+        out = sequences.forward(self.actor,b,active,return_features=bool(self.dynamics_weight))
+        if self.dynamics_weight:
+            out, features = out
         masks = ppo.actor_masks(b)
         lp = ppo.logps(out,*masks)
         joint,_ = ppo.policy_stats(lp,b,masks[0],n)
@@ -446,17 +488,27 @@ class Learner:
         if self.idm_weight:
             losses.update(idm.losses(self.actor, b, n[ppo.IDM]))
             active += ('idm',)
+        if self.dynamics_weight:
+            losses.update(dynamics.losses(self.actor, features, b, n[ppo.DYNAMICS]))
+            active += ('dynamics',)
         shared = [p for k,p in parameter_map(self.actor).items() if not k.startswith(('aux/', 'aux.'))]
         def grad(loss):
             parts = torch.autograd.grad(loss,shared,retain_graph=True,allow_unused=True)
             return torch.cat([(torch.zeros_like(p) if g is None else g).flatten() for g,p in zip(parts,shared)])
         base = grad(pg)
         result = {'policy_norm':float(base.norm())}
+        combined = torch.zeros_like(base)
+        weights = dict(self.weights['ppo'], idm=self.idm_weight, dynamics=self.dynamics_weight)
         for name in active:
             g = grad(losses[name])
+            combined.add_(g, alpha=weights[name])
             norm = float(g.norm())
             cosine = float(torch.cosine_similarity(g,base,dim=0)) if norm and result['policy_norm'] else None
             result[name] = dict(norm=norm,cosine=cosine)
+        aux_norm = float(combined.norm())
+        result['combined'] = dict(norm=aux_norm,
+            ratio=aux_norm/result['policy_norm'] if result['policy_norm'] else None,
+            cosine=float(torch.cosine_similarity(combined,base,dim=0)) if aux_norm and result['policy_norm'] else None)
         return result
 
     def _ppo(self, data, groups, sch, metrics):
@@ -587,6 +639,9 @@ class Learner:
         if min(t//2,tape.length) != min(t//2,self.bptt_steps):
             raise ValueError('Collector and learner sequence lengths differ')
         groups = sequences.groups(t,self.K,tape.length,rng,tape)
+        ppg_actor = actor
+        if self.ppg_dynamics_weight and not self.dynamics_weight:
+            actor = {k:v for k,v in actor.items() if k != 'dynamics_horizon'}
         probe = self._score(actor,groups[0])
         if self.aux_grad_every and (self.update_index+1) % self.aux_grad_every == 0:
             metrics['aux_grad'] = self._diagnose(actor,groups)
@@ -604,8 +659,16 @@ class Learner:
                     torch._foreach_lerp_(list(self.ema.parameters()), list(self.actor.parameters()), 1-self.decay)
         torch.cuda.synchronize()
         first = perf_counter()
-        if self.ppg_every and (self.update_index+1)%self.ppg_every==0 and metrics['actor_steps']:
-            self._ppg(actor, groups, sch, metrics)
+        if self.window is not None:
+            self.window.append(ppg_actor, self.update_index)
+        if self.ppg_every and (self.update_index+1)%self.ppg_every==0:
+            ppg_groups = groups
+            if self.window is not None:
+                ppg_actor, ppg_groups = self.window.take(self.update_index, len(groups))
+                metrics['ppg_source_updates'] = list(range(self.update_index+2-self.window.size, self.update_index+2))
+                metrics['ppg_sequences_per_update'] = actor['valid'].numel()//(self.window.size*tape.length)
+            if metrics['actor_steps']:
+                self._ppg(ppg_actor, ppg_groups, sch, metrics)
         torch.cuda.synchronize()
         second = perf_counter()
         if not self.critic_options or any(self.critic_options.values()):
