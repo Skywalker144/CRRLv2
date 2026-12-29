@@ -120,9 +120,12 @@ def microbatches(data, ticks, size):
             yield _batch(data,index,initial,slice(i,stop))
 
 
-def forward(model, b, enabled_aux=(), *, penalty=False):
+def forward(model, b, enabled_aux=(), *, penalty=False, return_features=False):
     """Recurrent states are opaque. Replay the public action history in seat order."""
     shape = b['reset_before'].shape
-    raw,_ = model(b['packed'].unflatten(0,shape), b['state'], b['prev_actions'],
-                  b['reset_before'], enabled_aux)
+    args = (b['packed'].unflatten(0,shape), b['state'], b['prev_actions'], b['reset_before'], enabled_aux)
+    if return_features:
+        raw,_,features = model(*args, return_features=True)
+        return distribution(raw.flatten_time(), b['packed'], penalty=penalty), features
+    raw,_ = model(*args)
     return distribution(raw.flatten_time(), b['packed'], penalty=penalty)
