@@ -22,16 +22,25 @@ def effective_config(cfg):
     return asdict(cfg)
 
 
+_OPTIONAL_DEFAULTS = dict(dynamics_weight=0., ppg_window=1, ppg_dynamics_weight=0.)
+
+
 def manifest_config(cfg):
-    """Preserve the run IDs of shared-queue runs predating the slot-pairing option."""
+    """Keep pre-existing run identities when newer opt-in features are disabled."""
     config = effective_config(cfg)
+    for name, default in _OPTIONAL_DEFAULTS.items():
+        if config.get(name) == default:
+            config.pop(name)
     if not config.get('pair_by_slot'):
         config.pop('pair_by_slot', None)
     return config
 
 
 def matches_planned_config(stored, planned):
-    """A plan spells out the disabled pairing flag omitted by manifest_config."""
+    """Tolerate only the disabled defaults omitted by manifest_config."""
+    for name, default in _OPTIONAL_DEFAULTS.items():
+        if name not in stored and planned.get(name) == default:
+            stored = {**stored, name: default}
     if 'pair_by_slot' not in stored and planned.get('pair_by_slot') is False:
         return dict(stored, pair_by_slot=False) == planned
     return stored == planned
