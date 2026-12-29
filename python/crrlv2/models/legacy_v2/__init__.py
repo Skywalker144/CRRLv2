@@ -62,7 +62,7 @@ def _blocks(grid, p, mode):
 
 
 class Actor(RecurrentActor):
-    def __init__(self, *, seed=0, mode=BF16, wait_bias_init=0., enabled_aux=()):
+    def __init__(self, *, seed=0, mode=BF16, wait_bias_init=0., enabled_aux=(), dynamics=False):
         # Consume the original RNG draws, including the six retired matrices,
         # so all shared parameters (even the GRU and auxiliaries) start equal.
         super().__init__(_BASE, seed=seed, mode=mode, wait_bias_init=wait_bias_init,
@@ -70,6 +70,11 @@ class Actor(RecurrentActor):
         for key in _REMOVED:
             del self.p[key]
         self.cfg = _Config()
+        if dynamics:
+            from .forecast import Forecast
+            # Adding this task must not advance the policy or rollout RNG.
+            with torch.random.fork_rng(devices=[]):
+                self.aux = torch.nn.ModuleDict({'dynamics': Forecast(WIDTH, self.cfg.d_plan)})
 
     def initial_state(self, batch_size, device):
         return zero_state(_BASE, batch_size, device)
@@ -78,7 +83,7 @@ class Actor(RecurrentActor):
     def deploy_count(self):
         return sum(self.p[key].numel() for key in public_shapes())
 
-    def _native(self, u, state, reset, ties, delta, p, mode, enabled, projection):
+    def _native(self, u, state, reset, ties, delta, p, mode, enabled, projection, *, return_features=False):
         # RecurrentActor._native calls spatial.blocks directly. Keep its wiring
         # local until there is a shared dispatch point for the spatial kernel.
         b, k = reset.shape
@@ -135,4 +140,6 @@ class Actor(RecurrentActor):
         left, right = grid.chunk(2, -1)
         fine = rms(lin(0.5 * (left + right), "grid32/tile")) + delta[1]
         out = self._heads(p, lin, mm, dec, dyn, dv, even, spell, mask, avail, fine, enabled)
+        if return_features:
+            return out, dict(state, **updates), (grid, plan)
         return out, dict(state, **updates)
