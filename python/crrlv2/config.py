@@ -90,6 +90,7 @@ class TrainConfig:
     actor_value_weight: float = .02
     self_cycle_weight: float = .01
     idm_weight: float = 0.
+    dynamics_weight: float = 0.
     opp_deck_weight: float = .02
     opp_cycle_weight: float = .03
     opp_elixir_weight: float = .02
@@ -100,6 +101,8 @@ class TrainConfig:
     aux_grad_every: int = 25
 
     ppg_every: int = 0
+    ppg_window: int = 1
+    ppg_dynamics_weight: float = 0.
     ppg_action_kl_limit: float = .020
     ppg_tile_kl_limit: float = .050
     ppg_action_kl_weight: float = 1.
@@ -178,6 +181,11 @@ class TrainConfig:
             raise ValueError('Invalid budget or training geometry')
         if self.cuda_graphs and self.compile:
             raise ValueError('CUDA graph training requires an eager actor')
+        if self.ppg_dynamics_weight and not self.ppg_every:
+            raise ValueError('PPG dynamics requires a PPG phase')
+        if self.predict_dynamics and (self.profile != 'legacy_v2' or self.bptt_steps < 8
+                                     or self.rollout_steps_per_env % self.bptt_steps or self.compile):
+            raise ValueError('Dynamics requires legacy_v2, eager or CUDA graphs and complete BPTT chunks of at least 8 steps')
         if self.idm_weight and (self.profile != 'board_tf' or self.bptt_steps < 25
                                 or self.rollout_steps_per_env % self.bptt_steps or self.compile):
             raise ValueError('IDM requires board_tf, eager or CUDA graphs and complete BPTT chunks of at least 25 steps')
@@ -187,6 +195,12 @@ class TrainConfig:
         if rollout.ticks % self.ppo_minibatches:
             raise ValueError('ppo_minibatches must divide 2 * rollout_steps_per_env')
         macro = rollout.ticks // self.ppo_minibatches
+        if self.ppg_window != 1:
+            frames = 4 * macro * rollout.learners
+            if (self.ppg_window < 2 or self.ppg_every != self.ppg_window
+                    or self.rollout_steps_per_env % self.bptt_steps
+                    or frames % (self.ppg_window * self.bptt_steps)):
+                raise ValueError('PPG window must cover one phase with equal counts of whole sequences per minibatch')
         if self.bptt_steps > macro:
             from .training.sequences import check_shards
             check_shards(rollout, macro, self.actor_microbatch_size)
@@ -259,8 +273,12 @@ class TrainConfig:
         return frozenset(head for head, key in AUX_WEIGHT_KEYS.items()
                          if getattr(self, key) or (self.ppg_every and getattr(self, 'ppg_' + key)))
 
+    @property
+    def predict_dynamics(self):
+        return bool(self.dynamics_weight or self.ppg_dynamics_weight)
+
     def targets(self):
-        return self._options('enabled_aux idm_weight fast_data replay_mix_frac replay_ramp_samples critic_win_loss_self_play_only '
+        return self._options('enabled_aux idm_weight dynamics_weight ppg_dynamics_weight fast_data replay_mix_frac replay_ramp_samples critic_win_loss_self_play_only '
                              'gae_lambda_policy gae_lambda_value gamma')
 
     def rollout(self):
@@ -276,8 +294,8 @@ class TrainConfig:
         return dict(
             macro_ticks=2 * self.rollout_steps_per_env // self.ppo_minibatches,
             actor_micro=self.actor_microbatch_size, critic_micro=self.critic_microbatch_size,
-            **self._options('seed bptt_steps total_frames lr_scale critic_epochs critic_minibatches ppg_every '
-                            'critic_lr_mult emagnet_weight emagnet_decay aux_grad_every opp_elixir_sigma idm_weight '
+            **self._options('seed bptt_steps total_frames lr_scale critic_epochs critic_minibatches ppg_every ppg_window ppg_dynamics_weight '
+                            'critic_lr_mult emagnet_weight emagnet_decay aux_grad_every opp_elixir_sigma idm_weight dynamics_weight '
                             'opp_deck_pos_weight compile cuda_graphs fast_embedding'),
             schedule_options=self._options(
                 'warmup_updates lr_schedule_frames lr_peak lr_floor lr_hold_fraction '
