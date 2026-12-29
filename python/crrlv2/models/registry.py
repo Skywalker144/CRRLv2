@@ -27,18 +27,20 @@ def is_board(profile):
     return profile_name(profile) in BOARD_PROFILES
 
 
-def build(profile, *, observation=None, idm=False, **kwargs):
+def build(profile, *, observation=None, idm=False, dynamics=False, **kwargs):
     if observation is not None and observation != A1:
         raise ValueError("Expected Player View with 20 command ticks and 5 reaction ticks")
     profile = profile_name(profile)
     if idm and profile != 'board_tf':
         raise ValueError('IDM requires board_tf')
+    if dynamics and profile != 'legacy_v2':
+        raise ValueError('Dynamics requires legacy_v2')
     if is_board(profile):
         from .board_player import BoardPlayer
         return BoardPlayer(profile, idm=idm, **kwargs)
     if profile == 'legacy_v2':
         from .legacy_v2 import Actor
-        return Actor(**kwargs)
+        return Actor(dynamics=dynamics, **kwargs)
     if profile == 'legacy_v3':
         from .legacy_v3 import Actor
         return Actor(**kwargs)
