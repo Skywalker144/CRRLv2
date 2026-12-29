@@ -61,7 +61,7 @@ def _export(root, output, update):
     hashes = info['hashes']
     options = registry.layout_options(cfg.profile, hashes.get('policy_layout'))
     actor = registry.build(cfg.profile,observation=cfg.observation,enabled_aux=cfg.enabled_aux,
-                           idm=bool(cfg.idm_weight),**options)
+                           idm=bool(cfg.idm_weight),dynamics=cfg.predict_dynamics,**options)
     tree = state['learner']['actor']['p']
     params = registry.parameter_map(actor)
     if (state['learner']['update'] != info['update'] or set(tree) != set(params)
