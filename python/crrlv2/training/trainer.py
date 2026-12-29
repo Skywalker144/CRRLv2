@@ -289,7 +289,8 @@ def _train(cfg, folder, updates, resume, weights, max_hours, stopping,
         capture_source(folder, config_dict=dict(config, updates=updates or 0, max_hours=max_hours or 0.))
     a_seed, c_seed = np.random.SeedSequence(cfg.seed).spawn(2)
     actor = build(cfg.profile, seed=a_seed, wait_bias_init=cfg.wait_bias_init,
-                  observation=cfg.observation, enabled_aux=cfg.enabled_aux, idm=bool(cfg.idm_weight))
+                  observation=cfg.observation, enabled_aux=cfg.enabled_aux, idm=bool(cfg.idm_weight),
+                  dynamics=cfg.predict_dynamics)
     critic = DualLaneCritic(seed=c_seed)
     if weights:
         imported = a1_snapshot(weights, actor)
