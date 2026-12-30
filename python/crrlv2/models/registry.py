@@ -6,12 +6,13 @@ import torch
 
 from ..env.schema import Observation
 from ._parameters import AUX_KEYS
-from .recurrent_state import (BOARD_PROFILES, PROFILES, VARIANTS, variant,
+from .recurrent_state import (ACTION_FORECAST, BOARD_PROFILES, MEMENTO, MEMENTO_V2, PROFILES, VARIANTS, variant,
                               ECHO_WIDTH as ACTION_HISTORY_WIDTH, gather_rows, reset_rows,
                               record_action, state_schema as _schema, zero_state)
 from .recurrent_actor import RecurrentActor, research_shapes
 
 A1 = Observation()
+DYNAMICS = ('legacy_v2',) + ACTION_FORECAST
 
 
 def profile_name(profile):
@@ -33,8 +34,14 @@ def build(profile, *, observation=None, idm=False, dynamics=False, **kwargs):
     profile = profile_name(profile)
     if idm and profile != 'board_tf':
         raise ValueError('IDM requires board_tf')
-    if dynamics and profile != 'legacy_v2':
-        raise ValueError('Dynamics requires legacy_v2')
+    if dynamics and profile not in DYNAMICS:
+        raise ValueError('Dynamics requires a supported Legacy or Memento actor')
+    if profile in MEMENTO_V2:
+        from .memento.v2 import Actor
+        return Actor(profile, dynamics=dynamics, **kwargs)
+    if profile in MEMENTO:
+        from .memento import Actor
+        return Actor(profile, dynamics=dynamics, **kwargs)
     if is_board(profile):
         from .board_player import BoardPlayer
         return BoardPlayer(profile, idm=idm, **kwargs)
@@ -43,7 +50,7 @@ def build(profile, *, observation=None, idm=False, dynamics=False, **kwargs):
         return Actor(dynamics=dynamics, **kwargs)
     if profile == 'legacy_v3':
         from .legacy_v3 import Actor
-        return Actor(**kwargs)
+        return Actor(dynamics=dynamics, **kwargs)
     return RecurrentActor(profile, **kwargs)
 
 
@@ -106,6 +113,9 @@ def _board_shapes(name, version):
 
 def public_shapes(profile, *, version=None):
     name = profile_name(profile)
+    if name in MEMENTO:
+        from . import memento
+        return memento.public_shapes(name)
     if name == 'legacy_v2':
         from . import legacy_v2
         return legacy_v2.public_shapes()
@@ -127,6 +137,11 @@ def layout_digest(model, *, click_feedback=None, version=None):
         version = getattr(getattr(model, 'cfg', None), 'version', 2)
     spec = dict(profile=name, public=public_shapes(name, version=version), dtype='float32',
                 state=state_schema(name), semantics='strict-d20-r5-open80-joint-v2')
+    if name in MEMENTO:
+        from .memento import state_spec
+        spec['semantics'] = ('strict-d20-r5-open80-memento-attention-v2' if name in MEMENTO_V2
+                             else 'strict-d20-r5-open80-memento-sampled-action-v1')
+        spec['state_types'] = {k: str(dtype) for k, (_, dtype) in state_spec(name).items()}
     if name == 'legacy_v3':
         from .legacy_v3 import STATE
         spec['semantics'] = 'strict-d20-r5-open80-eight-card-delta-v1'
