@@ -392,7 +392,8 @@ def test_cuda_graph_switch_reset_padding(tmp_path,opening,profile,precision):
                 if fields:
                     assert torch.stack([state[k].reshape(64, -1).ne(0).any(1) for k in fields]).any(0).all()
             elif t:
-                assert bank.states[profile]['ready' if registry.is_board(profile) else 'g_init'].all()
+                ready = 'ready' if registry.is_board(profile) or profile in registry.ACTION_FORECAST else 'g_init'
+                assert bank.states[profile][ready].all()
         if t==2:
             assert not a[::3].any()
         if t==4:
