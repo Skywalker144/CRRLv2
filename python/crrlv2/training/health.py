@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from ..env._tables import load_schema_v2
+from .spells import estimate_coverage, non_summons
 
 WINDOW = 16
 MAX_FAULT_RATE = 0.001
@@ -44,7 +45,7 @@ def atomic(path: Path, data: bytes):
     os.replace(tmp, path)
 
 
-def opening(rollout):
+def opening(rollout, *, batch=None):
     """Behavior telemetry: play_by_mana, play_by_cost, spell_share_mixed, unit tile spread."""
     accepted = rollout["accepted"]
     joint = (rollout["fault"] == 0) & accepted[..., 0] & accepted[..., 1]
@@ -59,15 +60,17 @@ def opening(rollout):
 
     by_mana = {}
     n0 = p0 = 0
-    for name, upper in (("lt5", 50000), ("5_7", 70000), ("7_9", 90000),
-                        ("9_965", 96500), ("ge965", None)):
+    for name, upper in (("0_2", 20000), ("2_4", 40000), ("4_6", 60000),
+                        ("6_8", 80000), ("8_95", 95000), ("ge95", None)):
         avail = free if upper is None else free & (mana < upper)
         n = int(np.count_nonzero(avail))
         p = int(np.count_nonzero(avail & played))
         cnt, pl = n - n0, p - p0
         by_mana[name] = [pl / max(1, cnt), cnt]
         n0, p0 = n, p
-    full, full_play = cnt, pl
+    # Keep the historical full_* series comparable across a resume.
+    full = int(np.count_nonzero(free & (mana >= 96500)))
+    full_play = int(np.count_nonzero(played & (mana >= 96500)))
 
     card_mask = played & (slot >= 1) & (slot <= 4)
     idx = np.flatnonzero(card_mask)
@@ -91,9 +94,19 @@ def opening(rollout):
     valid_minutes = valid.sum()/240
     by_card = {}
     card_stats = {}
+    spell_stats = {}
     if 'hand_ids' in rollout:
         ids = rollout['hand_ids']
         names = load_schema_v2().card_names
+        cast_ids = ids.reshape(-1, 4)[idx[spell], opt[spell]]
+        spell_tiles = ctile[spell]
+        spell_stats['spell_tile_histogram'] = np.bincount(
+            spell_tiles[non_summons(cast_ids)], minlength=576).tolist()
+        if batch is not None:
+            accepted_spell = ~failed.reshape(-1)[idx[spell]]
+            positions = np.unravel_index(idx[spell][accepted_spell], slot.shape)
+            spell_stats['spell_coverage'] = estimate_coverage(
+                batch, positions, cast_ids[accepted_spell], spell_tiles[accepted_spell])
         legal = (flags[...,None] & (1 << np.arange(4))) != 0
         available = valid[...,None] & (ids != 0)
         chosen = card_mask[...,None] & (slot[...,None] == np.arange(1,5))
@@ -143,7 +156,7 @@ def opening(rollout):
         repeated_slot_rate=float(repeated.sum()/p) if p else None,
         rejected_intent_rate=float(failed.sum()/p) if p else None,
         mean_card_cost=mean_cost, card_counts=card_stats,
-        unit_tile_histogram=hist.tolist(),
+        unit_tile_histogram=hist.tolist(), **spell_stats,
         play_by_mana=by_mana, play_by_cost=by_cost, play_by_card=by_card,
         mixed_plays=mixed_n, mixed_spell_plays=mixed_sp,
         spell_share_mixed=mixed_sp / max(1, mixed_n),
