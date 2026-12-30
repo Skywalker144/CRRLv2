@@ -8,7 +8,7 @@
 
 ### 第一轮的事实
 
-数据来自 [timeline.csv](../../data/tmp/relay_1226_elo/timeline.csv)、[direct.csv](../../data/tmp/relay_1226_elo/direct.csv)，以及两次训练的 `metrics.jsonl`，统计范围为 u300–600 的中位数。
+数据来自 [timeline.csv](../../../../data/tmp/relay_1226_elo/timeline.csv)、[direct.csv](../../../../data/tmp/relay_1226_elo/direct.csv)，以及两次训练的 `metrics.jsonl`，统计范围为 u300–600 的中位数。
 
 | 有效帧数 | claude 联合 Elo | 同帧 Legacy（相邻快照线性插值） | 差 |
 |---:|---:|---:|---:|
@@ -107,7 +107,7 @@
 
 ## 最小对照
 
-只提出实验，不启动。条件全部沿用 [old_recipe.cfg](../../configs/board_v2_ablation/old_recipe.cfg) 的 PPO、Critic、辅助任务、BPTT 32、每轮 98,304 帧、学习率时钟和联赛设置，Classic6，种子 642，标准温度。claude_v2 使用独立 profile。
+只提出实验，不启动。条件全部沿用 [old_recipe.cfg](../../../../configs/board_v2_ablation/old_recipe.cfg) 的 PPO、Critic、辅助任务、BPTT 32、每轮 98,304 帧、学习率时钟和联赛设置，Classic6，种子 642，标准温度。claude_v2 使用独立 profile。
 
 | 比较 | 关键快照 | 结论方向 |
 |---|---|---|
@@ -124,12 +124,12 @@
 
 | 路径 | 内容 |
 |---|---|
-| [`python/crrlv2/models/claude_v2/__init__.py`](../../python/crrlv2/models/claude_v2/__init__.py) | `STATE`、`Actor(enabled_aux=(), *, width=128)`、`WIDTH`，以及前向流程 |
-| [`claude_v2/layers.py`](../../python/crrlv2/models/claude_v2/layers.py) | 归一化、SwiGLU、SDPA、二维 RoPE、汇总函数 |
-| [`claude_v2/encode.py`](../../python/crrlv2/models/claude_v2/encode.py) | 语义行、记录编码、真实坐标、双线性写入、32×18 画布 |
-| [`claude_v2/trunk.py`](../../python/crrlv2/models/claude_v2/trunk.py) | 实体注意力（含 sink 和 RoPE）、网格、GRU、规划器 |
-| [`claude_v2/head.py`](../../python/crrlv2/models/claude_v2/head.py) | 落点头与比较头 |
-| [`tests/test_claude_v2_actor.py`](../../tests/test_claude_v2_actor.py) | 12 项 CPU 测试 |
+| [`python/crrlv2/models/claude_v2/__init__.py`](../../../../python/crrlv2/models/claude_v2/__init__.py) | `STATE`、`Actor(enabled_aux=(), *, width=128)`、`WIDTH`，以及前向流程 |
+| [`claude_v2/layers.py`](../../../../python/crrlv2/models/claude_v2/layers.py) | 归一化、SwiGLU、SDPA、二维 RoPE、汇总函数 |
+| [`claude_v2/encode.py`](../../../../python/crrlv2/models/claude_v2/encode.py) | 语义行、记录编码、真实坐标、双线性写入、32×18 画布 |
+| [`claude_v2/trunk.py`](../../../../python/crrlv2/models/claude_v2/trunk.py) | 实体注意力（含 sink 和 RoPE）、网格、GRU、规划器 |
+| [`claude_v2/head.py`](../../../../python/crrlv2/models/claude_v2/head.py) | 落点头与比较头 |
+| [`tests/test_claude_v2_actor.py`](../../../../tests/test_claude_v2_actor.py) | 12 项 CPU 测试 |
 | `data/tmp/claude_v2/cost.py` | 代价对比脚本 |
 
 - **接口**：方案 A，即 board 公开解码。输入 `BoardFrames`，要求 `areas`、`cover`、`spell` 都不为 `None`，与 board_tf_v2 和第一轮 variants 的解码相同。
@@ -165,7 +165,7 @@ GPU 耗时、显存、CUDA Graph 捕获、GPU 上的 BF16 梯度、整轮吞吐�
 
 ### 共享层后续工作（由集成负责人处理）
 
-1. **注册**：把 `claude_v2` 加进 [recurrent_state.py](../../python/crrlv2/models/recurrent_state.py) 的 `VARIANTS` 名单，此后 `BoardPlayer` 的 variant 分支（core、`core_fields`、`_static_features(tf_v2=True)`、spell）可以直接使用，状态布局取包内 `STATE`。另外配一个独立 profile，从 `old_recipe.cfg` 派生。
+1. **注册**：把 `claude_v2` 加进 [recurrent_state.py](../../../../python/crrlv2/models/recurrent_state.py) 的 `VARIANTS` 名单，此后 `BoardPlayer` 的 variant 分支（core、`core_fields`、`_static_features(tf_v2=True)`、spell）可以直接使用，状态布局取包内 `STATE`。另外配一个独立 profile，从 `old_recipe.cfg` 派生。
 2. **消融 profile**：`width=192` 需要另一个 profile 名，或由集成层把构造参数传进来。当前公共接口只传 `enabled_aux`。
 3. **单位行数分档**：如果 GPU 实测显示实体注意力或写入矩阵是瓶颈，可以在公共层按批内最大单位数分 32、64、96 三档，每档各捕获一张图。模型本身对行数没有假设，任意 K 都能跑。
 
