@@ -1,5 +1,7 @@
 # 棋盘 Actor 与三种主干
 
+后续的 Legacy、Astra、Claude、Gemini 和 Memento 设计见[网络设计索引](networks/README.md)。
+
 三种棋盘 Actor 共享公开表征、单层 LSTM、卡牌特征与策略头设计。最关心的问题是保留半格坐标后，能否用更少的空间 Token 学会精确下牌。实际棋力要通过同牌池换边对打验证。
 
 | 配置名 | 一帧里怎样交换信息 | Classic6 配置 |
