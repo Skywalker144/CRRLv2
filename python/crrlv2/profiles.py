@@ -49,7 +49,7 @@ def load_profile(path):
     return TrainConfig(**{k: v for section in sections.values() for k, v in section.items()})
 
 
-def output_dir(config, explicit=None, filename='run.cfg'):
+def output_dir(config, explicit=None, filename='run.cfg', *, resume=False):
     from .env.schema import ROOT
     path = Path(config).resolve()
     if path.is_dir():
@@ -62,7 +62,15 @@ def output_dir(config, explicit=None, filename='run.cfg'):
         rel = rel.parent if rel.name == filename else rel.with_suffix('')
         if not rel.parts:
             raise ValueError('Missing output profile name')
-        explicit = ROOT/'data'/rel
+        legacy = ROOT/'data'/rel
+        explicit = ROOT/'data'/'experiments'/rel
+        if filename == 'run.cfg':
+            explicit = explicit/'runs'/'main'
+            if resume and not explicit.exists() and (legacy/'config.json').is_file():
+                explicit = legacy
+        elif filename == 'exp.cfg' and not explicit.exists() and (legacy/'plan.json').is_file():
+            # The experiment coordinator resumes an existing plan implicitly.
+            explicit = legacy
     output = Path(explicit).resolve()
     if not output.is_relative_to(ROOT) or output in (ROOT, ROOT/'data') or any(
             output.is_relative_to(ROOT/'data'/name) for name in ('baseline_v1_classic6', 'official_weights', 'reference')):
