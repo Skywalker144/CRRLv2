@@ -120,14 +120,14 @@ BoardPlayer (公共延迟包 t-5, D20, 5-tick, 同槽去重, 规范方向 direct
 ## 交接
 
 - **实际写入路径**：
-  - 设计文档：[network_v2/designs/gemini_v2.md](file:///home/sky/RL/CRRLv2/network_v2/designs/gemini_v2.md)
+  - 设计文档：[docs/networks/v2/designs/gemini_v2.md](gemini_v2.md)
   - 候选包：
-    - [python/crrlv2/models/gemini_v2/__init__.py](file:///home/sky/RL/CRRLv2/python/crrlv2/models/gemini_v2/__init__.py)（入口导出 `STATE`、`Actor`）
-    - [python/crrlv2/models/gemini_v2/objects.py](file:///home/sky/RL/CRRLv2/python/crrlv2/models/gemini_v2/objects.py)
-    - [python/crrlv2/models/gemini_v2/lattice.py](file:///home/sky/RL/CRRLv2/python/crrlv2/models/gemini_v2/lattice.py)
-    - [python/crrlv2/models/gemini_v2/memory.py](file:///home/sky/RL/CRRLv2/python/crrlv2/models/gemini_v2/memory.py)
-    - [python/crrlv2/models/gemini_v2/planner.py](file:///home/sky/RL/CRRLv2/python/crrlv2/models/gemini_v2/planner.py)
-  - 独立测试：[tests/test_gemini_v2_actor.py](file:///home/sky/RL/CRRLv2/tests/test_gemini_v2_actor.py)
+    - [python/crrlv2/models/gemini_v2/__init__.py](../../../../python/crrlv2/models/gemini_v2/__init__.py)（入口导出 `STATE`、`Actor`）
+    - [python/crrlv2/models/gemini_v2/objects.py](../../../../python/crrlv2/models/gemini_v2/objects.py)
+    - [python/crrlv2/models/gemini_v2/lattice.py](../../../../python/crrlv2/models/gemini_v2/lattice.py)
+    - [python/crrlv2/models/gemini_v2/memory.py](../../../../python/crrlv2/models/gemini_v2/memory.py)
+    - [python/crrlv2/models/gemini_v2/planner.py](../../../../python/crrlv2/models/gemini_v2/planner.py)
+  - 独立测试：[tests/test_gemini_v2_actor.py](../../../../tests/test_gemini_v2_actor.py)
   - 临时目录：`data/tmp/gemini_v2/`
 - **接口、状态、辅助头与导出**：
   - 输入类型：**方案 A（`BoardFrames`）**，可直接由 `BoardPlayer` 包装，无需修改解码字段；
