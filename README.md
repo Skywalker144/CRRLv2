@@ -54,6 +54,20 @@ bash scripts/run.sh plot "$RUN"
 
 续训时 `--updates` 和 `--max-hours` 指本次追加预算。训练器保存未完对局、记忆和联赛进度。改了训练配方请开新目录，旧策略仍可用于对战。
 
+## 找到实验和训练图
+
+正式实验统一放在 `data/experiments/`。单独运行 `configs/baseline_classic6` 时，默认写到 `data/experiments/baseline_classic6/runs/main/`。多组对照放在同一实验目录，训练数据分布在 `runs/<组名>/`，共享的安排、日志与互打结果分别见 `plan.json`、`logs/` 和 `autoelo/`。配置文件在 `configs/` 下的相对层级会保留。
+
+同一配置做多次独立实验时，用 `--run-dir data/experiments/<日期_实验名>/runs/<组名>` 或多组的 `--work-dir data/experiments/<日期_实验名>` 明确区分。显式路径始终优先。早期用默认目录开的单组实验，如果新目录不存在，`--resume` 仍会查找旧的 `data/<配置名>/`。以前用自定义路径开的实验请继续指定原路径。短测、缓存和临时验证留在 `data/tmp/`。部分历史运行仍然保存在这里，清理前先核对本机的 `data/experiments/README.md`。
+
+日常看 `plots/overview.png`，单卡使用率看 `plots/spells.png`。默认基线每 25 轮存盘并出图，每 50 轮评测。组内运行、自动绘图和评测可以分别检查实际 `config.json`。以下命令支持重画一组、一次重画多组，或把新图另存到其他目录。不会发起比赛或训练。
+
+```bash
+bash scripts/run.sh plot "$RUN"
+bash scripts/run.sh plot data/experiments/baseline_classic6
+bash scripts/run.sh plot "$RUN" --output-dir data/tmp/plot_preview
+```
+
 ## 比较两个版本
 
 沿用上面的 `RUN`，做 4 对同开局换边对局来检查流程。正式比较见[评测方法](RULES.md#比较棋力)。
