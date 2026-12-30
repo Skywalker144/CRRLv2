@@ -92,7 +92,7 @@ def host_rollout(batch, *, compact=True):
 
 def prepare_targets(batch, replay: TerminalReplay, *, seed, fast_data=True,
                     replay_mix_frac=.05, replay_ramp_samples=4096, critic_win_loss_self_play_only=True,
-                    enabled_aux=None, idm_weight=0., dynamics_weight=0., ppg_dynamics_weight=0.,
+                    profile=None, enabled_aux=None, idm_weight=0., dynamics_weight=0., ppg_dynamics_weight=0.,
                     gae_lambda_policy=LAMBDA_POLICY, gae_lambda_value=LAMBDA_VALUE, gamma=GAMMA):
     """Actor value targets follow decisions. Only belief labels follow the delayed picture."""
     if enabled_aux is None:
@@ -111,8 +111,8 @@ def prepare_targets(batch, replay: TerminalReplay, *, seed, fast_data=True,
         from .idm import horizons
         actor['idm_horizon'] = horizons(batch, seed)
     if dynamics_weight or ppg_dynamics_weight:
-        from .dynamics import horizons
-        actor['dynamics_horizon'] = horizons(batch, seed)
+        from .dynamics import ACTION_FORECAST, horizons
+        actor['dynamics_horizon'] = horizons(batch, seed, conditioned=profile in ACTION_FORECAST)
     if BELIEFS.intersection(enabled_aux):
         if batch.obs_belief is None or not BELIEFS.intersection(enabled_aux) <= batch.enabled_aux:
             raise ValueError("Requested delayed supervision missing from rollout")
