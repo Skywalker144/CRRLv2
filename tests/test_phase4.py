@@ -41,7 +41,7 @@ def test_profiles_and_dry_run(folder):
     assert cfg.eval_every == 50 and cfg.eval_pairs == 24 and cfg.auto_plot
     assert not cfg.compile and not cfg.updates and cfg.max_hours == 9
     assert cfg.checkpoint_every == 25 and cfg.snapshot_every == 50
-    assert output_dir(classic) == ROOT/'data'/classic.name
+    assert output_dir(classic) == ROOT/'data'/'experiments'/classic.name/'runs'/'main'
     for name in ('baseline_v1_classic6', 'reference', 'official_weights'):
         with pytest.raises(ValueError):
             output_dir(classic, ROOT/'data'/name/'nested')
@@ -163,7 +163,26 @@ def test_sigint_checkpoint_and_auto_plot(folder):
     assert saved['update'] == 1
     exported = run/'policies/actor_u000001.npz'
     assert policy(exported,'cpu').manifest['update'] == 1
-    expected = {'behavior.png', 'belief.png', 'strength.png', 'value.png',
+    expected = {'overview.png', 'behavior.png', 'belief.png', 'strength.png', 'value.png',
                 'performance.png', 'optimization.png'}
     assert expected <= {p.name for p in (run/'plots').glob('*.png')}
     assert (run/'analysis_heads'/exported.name).is_file()
+
+
+def test_default_experiment_tree_and_legacy_resume(folder,monkeypatch):
+    from crrlv2.env import schema
+    monkeypatch.setattr(schema, 'ROOT', folder)
+    config = folder/'configs'/'demo'
+    config.mkdir(parents=True)
+    previous = folder/'data'/'demo'
+    previous.mkdir(parents=True)
+    (previous/'config.json').write_text('{}')
+    current = folder/'data'/'experiments'/'demo'
+    assert output_dir(config) == current/'runs/main'
+    assert output_dir(config, resume=True) == previous
+    assert output_dir(config, previous) == previous
+    assert output_dir(config, filename='exp.cfg') == current
+    (previous/'plan.json').write_text('{}')
+    assert output_dir(config, filename='exp.cfg') == previous
+    (current/'runs/main').mkdir(parents=True)
+    assert output_dir(config, resume=True) == current/'runs/main'
