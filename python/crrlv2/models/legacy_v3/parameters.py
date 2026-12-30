@@ -58,7 +58,7 @@ def public_shapes():
     return p
 
 
-def initialize(seed, enabled, wait_bias_init):
+def initialize(seed, enabled, wait_bias_init, *, memory_tasks=(), history_width=160):
     rng = np.random.default_rng(seed)
     aux = np.random.Generator(np.random.PCG64(seed).jumped())
     params = {}
@@ -86,5 +86,6 @@ def initialize(seed, enabled, wait_bias_init):
             w = normal(rng, shape, scale / math.sqrt(fan))
         params[key] = nn.Parameter(w)
     for name in sorted(enabled):
-        params['aux/' + name] = nn.Parameter(normal(aux, (192, AUX_DIMS[name]), .25 / math.sqrt(192)))
+        width = history_width if name in memory_tasks else 192
+        params['aux/' + name] = nn.Parameter(normal(aux, (width, AUX_DIMS[name]), .25 / math.sqrt(width)))
     return nn.ParameterDict(params)
