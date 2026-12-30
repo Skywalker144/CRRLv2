@@ -16,7 +16,10 @@ VARIANTS = tuple(n for n in ('astra', 'gemini', 'claude', 'sky',
                              'astra_v2', 'claude_v2', 'gemini_v2', 'astra_v3')
                  if (Path(__file__).parent / n / '__init__.py').is_file())
 BOARD_PROFILES = ('board_cnn', 'board_hybrid', 'board_tf', 'board_tf_v2') + VARIANTS
-PROFILES = tuple(GRU_WIDTHS) + ('legacy_v3',) + BOARD_PROFILES
+MEMENTO_V2 = ('memento_v2', 'memento_v2_plan')
+MEMENTO = ('memento_gru', 'memento_lstm') + MEMENTO_V2
+ACTION_FORECAST = ('legacy_v3',) + MEMENTO
+PROFILES = tuple(GRU_WIDTHS) + ACTION_FORECAST + BOARD_PROFILES
 
 
 @lru_cache(maxsize=None)
@@ -33,6 +36,9 @@ def variant(profile):
 
 
 def state_schema(profile):
+    if profile in MEMENTO:
+        from .memento import state_spec
+        return {k: list(shape) for k, (shape, _) in state_spec(profile).items()}
     if profile == 'legacy_v3':
         from .legacy_v3 import STATE
         return {key: list(shape) for key, (shape, _) in STATE.items()}
@@ -47,6 +53,10 @@ def state_schema(profile):
 
 
 def zero_state(profile, rows, device):
+    if profile in MEMENTO:
+        from .memento import state_spec
+        return {k: torch.zeros((rows, *shape), dtype=dtype, device=device)
+                for k, (shape, dtype) in state_spec(profile).items()}
     if profile == 'legacy_v3':
         from .legacy_v3 import Actor
         return Actor.initial_state(rows, device)
