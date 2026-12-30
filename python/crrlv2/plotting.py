@@ -16,7 +16,8 @@ import numpy as np
 from sim.crsim_vecenv_v2 import TICKS_PER_SEC
 from .env.decks import CLASSIC6, fixed
 from .env.schema import ROOT
-from .training.checkpoint import atomic
+from .training.checkpoint import atomic, digest
+from .training.spells import OUTCOMES, spell_groups
 
 CANVAS = '#1e2127'
 BACKGROUND = '#282c34'
@@ -26,7 +27,7 @@ BORDER = '#454c5a'
 GRID = '#3b4250'
 REFERENCE = '#768398'
 LEGEND_BG = '#21252b'
-COLORS = ('#61afef', '#98c379', '#e5c07b', '#e06c75', '#c678dd', '#56b6c2', '#d19a66', '#a3a9f5')
+COLORS = ('#61afef', '#98c379', '#e5c07b', '#e06c75', '#c678dd', '#56b6c2', '#d19a66', '#a3a9f5', '#f2a9c8')
 STYLE = {
     'figure.facecolor': CANVAS, 'savefig.facecolor': CANVAS, 'axes.facecolor': BACKGROUND,
     'font.family': 'DejaVu Sans', 'font.size': 9.5, 'text.color': FOREGROUND,
@@ -37,7 +38,9 @@ STYLE = {
     'legend.facecolor': LEGEND_BG, 'legend.edgecolor': BORDER, 'legend.labelcolor': FOREGROUND,
     'lines.marker': 'None',
 }
-MANA = {'lt5': '< 5', '5_7': '5–7', '7_9': '7–9', '9_965': '9–9.65', 'ge965': '≥ 9.65'}
+OLD_MANA = {'lt5': '< 5', '5_7': '5–7', '7_9': '7–9', '9_965': '9–9.65', 'ge965': '≥ 9.65'}
+MANA = {'0_2': '0–2', '2_4': '2–4', '4_6': '4–6', '6_8': '6–8', '8_95': '8–9.5', 'ge95': '≥ 9.5'}
+SPELL_GROUPS = {'heavy': 'Heavy', 'utility': 'Light / utility', 'summon': 'Summon'}
 COST = {'1_2': '1–2', '3_4': '3–4', '5_6': '5–6', '7p': '7+'}
 DECK_LABELS = {'hog-cycle': '2.6 Hog', 'log-bait': 'Log Bait', 'xbow': 'X-Bow',
                'pekka-bridge': 'PEKKA', 'golem-night-witch': 'Golem NW', 'lava-balloon': 'LavaLoon'}
@@ -47,8 +50,11 @@ def _canvas(rows, cols, title, status, width, height):
     fig = Figure(figsize=(cols*width, rows*height + .85), dpi=150, layout='constrained')
     FigureCanvasAgg(fig)
     header, body = fig.subfigures(2, 1, height_ratios=(.82, rows*height))
-    header.text(.5, .68, title, ha='center', va='center', fontsize=17, color=TITLE, weight='bold')
-    header.text(.5, .22, status, ha='center', va='center', fontsize=10)
+    for y, text, size, color, weight in ((.68, title, 17, TITLE, 'bold'), (.22, status, 10, FOREGROUND, 'normal')):
+        artist = header.text(.5, y, text, ha='center', va='center', fontsize=size, color=color, weight=weight)
+        span = artist.get_window_extent(fig.canvas.get_renderer()).width
+        if span > .95 * fig.bbox.width:
+            artist.set_fontsize(size * .95 * fig.bbox.width / span)
     axes = body.subplots(rows, cols, squeeze=False).ravel()
     for ax in axes:
         ax.tick_params(labelsize=8.5, length=3)
@@ -101,10 +107,11 @@ def _envelope(x, y):
     return x[idx], y[idx]
 
 
-def _trend(ax, x, y, label, color, fmt='.3g', style='-', *, smooth=True):
+def _trend(ax, x, y, label, color, fmt='.3g', style='-', *, smooth=True, raw=True):
     text = f'{label}  {y[-1]:{fmt}}'
     if smooth and len(y) >= 12:
-        ax.plot(*_envelope(x, y), color=color, alpha=.22, lw=.9, marker='None')
+        if raw:
+            ax.plot(*_envelope(x, y), color=color, alpha=.22, lw=.9, marker='None')
         span = min(101, max(5, round(len(y)*.06)))
         end = np.arange(1, len(y)+1)
         start = np.maximum(end-span, 0)
@@ -150,7 +157,7 @@ def _axis(ax, fmt):
 
 
 def _panel(ax, title, data, left, *, right=(), fmt='.3g', rfmt='.3g', refs=(), rrefs=(),
-           columns=2, xlabel='Update', styles=(), aligned=False, smooth=True):
+           columns=2, xlabel='Update', styles=(), aligned=False, smooth=True, raw=True):
     """Keys on the right axis have a right arrow in the shared legend."""
     ax.set_xlabel(xlabel)
     ax.xaxis.set_major_locator(MaxNLocator(nbins=6, integer=xlabel == 'Update', min_n_ticks=1))
@@ -175,7 +182,7 @@ def _panel(ax, title, data, left, *, right=(), fmt='.3g', rfmt='.3g', refs=(), r
                 label = ('→ ' if is_right else '') + name
                 style = styles[i % len(styles)] if styles else '-'
                 handles.append(_trend(target, *_xy(data, key), label, COLORS[i % len(COLORS)],
-                                      spec, style, smooth=smooth))
+                                      spec, style, smooth=smooth, raw=raw))
         if spec == ',.0f' and target.has_data():
             lo, hi = target.dataLim.intervaly
             if hi-lo < 1:
@@ -186,6 +193,34 @@ def _panel(ax, title, data, left, *, right=(), fmt='.3g', rfmt='.3g', refs=(), r
         ax.text(.5, .5, 'Awaiting data', ha='center', va='center', color=REFERENCE,
                 transform=ax.transAxes, bbox=dict(facecolor=BACKGROUND, edgecolor='none'))
     return second
+
+
+def _spell_data(data, actions, u):
+    counts = actions.get('card_counts') or {}
+    if counts and 'free' in actions and 'forced_wait' in actions:
+        minutes = (actions['free'] + actions['forced_wait']) / 240
+        groups = spell_groups()
+        for name, rec in counts.items():
+            if name not in groups:
+                continue
+            if minutes:
+                _append(data, 'spell_min.'+name, u, rec['accepted'] / minutes)
+            if rec.get('legal') and 'attempts' in rec:
+                _append(data, 'spell_legal.'+name, u, rec['attempts'] / rec['legal'])
+                _append(data, 'opportunities.'+name, u, rec['legal'])
+        for group in SPELL_GROUPS:
+            cards = [v for k, v in counts.items() if groups.get(k) == group]
+            if not cards:
+                continue
+            if minutes:
+                _append(data, 'casts.'+group, u, sum(c['accepted'] for c in cards) / minutes)
+            legal = sum(c['legal'] for c in cards)
+            if legal and all('attempts' in c for c in cards):
+                _append(data, 'attempt.'+group, u, sum(c['attempts'] for c in cards) / legal)
+    coverage = actions.get('spell_coverage') or {}
+    if coverage.get('sampled'):
+        for key in OUTCOMES:
+            _append(data, 'cover.'+key, u, coverage[key] / coverage['sampled'])
 
 
 def _training_data(folder):
@@ -213,12 +248,13 @@ def _training_data(folder):
         group(row, 'wall_s rollout_s target_s update_s commit_s training_frames_per_second '
               'all_player_decisions_per_second free_decisions_per_second peak_allocated_gib peak_reserved_gib')
         if _number(row.get('equivalent_5090_factor')) and _number(row.get('wall_s')):
-            _append(data, 'equivalent_s', u, row['equivalent_5090_factor']*row['wall_s'])
+            _append(data, 'equivalent_s', u, row['equivalent_5090_factor']*(row['wall_s']-(row.get('commit_s') or 0)))
         group(learn, 'lr critic_lr wait_entropy_weight card_entropy_weight card_uniform_kl_weight tile_entropy_weight '
               'actor_steps critic_steps ppo_planned_steps ppo_rollback_fraction ppo_s ppg_s critic_s')
         group(learn.get('ppo') or {}, 'loss policy_loss value actor_value_explained_variance wait_entropy '
               'dynamics dynamics_copy dynamics_linear dynamics_gain_2 dynamics_gain_4 dynamics_gain_5 '
-              'dyn_count_2 dyn_count_4 dyn_count_5 '
+              'dyn_count_2 dyn_count_4 dyn_count_5 dynamics_gain_6 dynamics_gain_8 dyn_count_6 dyn_count_8 '
+              'dynamics_gain_wait dynamics_gain_play dyn_count_wait dyn_count_play '
               'non_wait_action_entropy card_entropy legal_card_tile_entropy chosen_card_tile_entropy '
               'weighted_tile_entropy weighted_card_entropy weighted_card_uniform_kl emagnet_kl z_loss grad_norm clip_fraction gradient_clip_fraction '
               'opp_deck opp_cycle opp_elixir self_cycle deck_recall cycle_accuracy self_cycle_accuracy elixir_mae', 'ppo.')
@@ -248,7 +284,10 @@ def _training_data(folder):
             for i, v in enumerate(learn.get('ppg_kl_heads') or []):
                 _append(data, f'kl.{i}', u, v)
         league = row.get('league') or {}
-        group(league, 'arch_gap pool_size max_fifo_len oldest_pair_age')
+        group(league, 'arch_gap pool_size max_fifo_len oldest_pair_age recent2_completed_share '
+              'old_completed_share completed_frozen_pairs normal_pairs')
+        for name, value in (league.get('deck_wr') or {}).items():
+            _append(data, 'deck.'+name, u, value)
         for kind in ('normal',):
             if league.get(kind+'_pairs') != 0:
                 group(league, kind+'_score')
@@ -270,6 +309,7 @@ def _training_data(folder):
                 _append(data,'graph_hit_rate',u,collector['frozen_graph_calls']/calls)
         group(actions, 'wasted_elixir_per_minute cards_per_minute repeated_slot_rate '
               'rejected_intent_rate voluntary_wait_rate mean_card_cost')
+        _spell_data(data, actions, u)
         if actions.get('stale_intents'):
             _append(data,'repeated_share',u,actions['stale_repeated_slot']/actions['stale_intents'])
         if actions.get('forced_wait',0)+actions.get('free',0):
@@ -299,14 +339,19 @@ def _training_data(folder):
     return data, latest, elapsed
 
 
-def _status(row, elapsed):
+def _status(row, elapsed, cfg, joint):
     def show(x, fmt):
         return format(x, fmt) if _number(x) else '—'
 
+    pool = (row.get('collector') or {}).get('pool') or cfg.get('pool')
+    name = 'Deck '+cfg['deck'] if pool == 'fixed' and cfg.get('deck') else f"Pool {pool or '—'}"
+    clock = f'{elapsed/3600:.2f} h logged'
+    if joint and joint[-1][0] == row['update']:
+        clock += f'   ·   {joint[-1][1]:.2f} h on 5090 (eq.)'
     return '   ·   '.join((
-        f"Update {row['update']:,}", f'Training {elapsed/3600:.2f} h',
-        f"Frames {show(row.get('frames'), ',.0f')}", f"Profile {row.get('profile') or '—'}",
-        f"Pool {(row.get('collector') or {}).get('pool') or '—'}",
+        f"Update {row['update']:,}", clock,
+        f"Frames {show(row.get('frames'), ',.0f')}", row.get('profile') or '—',
+        name,
         f"LR {show((row.get('learn') or {}).get('lr'), '.2e')}",
         f"Learner {show(row.get('training_frames_per_second'), ',.0f')} sps",
         f"Peak VRAM {show(row.get('peak_reserved_gib'), '.2f')} GiB"))
@@ -408,8 +453,9 @@ def _evaluation_data(folder, update):
 
 def _output(run_dir):
     folder = Path(run_dir).resolve()
-    if not folder.is_relative_to(ROOT):
-        raise ValueError('Plot output must be inside CRRLv2')
+    if not folder.is_relative_to(ROOT) or any(folder.is_relative_to(ROOT/'data'/name)
+            for name in ('baseline_v1_classic6', 'official_weights', 'reference')):
+        raise ValueError('Plot output must be inside a writable CRRLv2 directory')
     return folder
 
 
@@ -446,7 +492,7 @@ def _elo_reference(cfg, fit):
     for r in _rows(folder/'metrics.jsonl'):
         _append(clock,'wall_s',r['update'],r.get('wall_s'))
         if _number(r.get('equivalent_5090_factor')) and _number(r.get('wall_s')):
-            _append(clock,'equivalent_s',r['update'],r['equivalent_5090_factor']*r['wall_s'])
+            _append(clock,'equivalent_s',r['update'],r['equivalent_5090_factor']*(r['wall_s']-(r.get('commit_s') or 0)))
     return points,clock
 
 
@@ -535,10 +581,60 @@ def _empty(ax, title, text):
     ax.text(.5,.5,text,ha='center',va='center',color=FOREGROUND,transform=ax.transAxes)
 
 
-def _strength(folder, train, latest, data, report, status, cfg):
+def _joint_points(folder, path, update):
+    """Read one finished offline league. Match policies by file digest, never model name."""
+    fit = json.loads(Path(path).read_bytes())
+    if not fit.get('complete') or fit.get('pending') or not fit.get('plans'):
+        raise ValueError('Expected a completed joint fit with hashed match plans')
+    entries = {}
+    for plan in fit['plans']:
+        src = Path(plan['path']).resolve()
+        if not src.is_relative_to(ROOT/'data') or digest(src) != plan['sha256']:
+            raise ValueError('Joint fit match plan changed or outside data/')
+        for key, row in json.loads(src.read_bytes())['entries'].items():
+            if key in entries and entries[key]['sha256'] != row['sha256']:
+                raise ValueError('Conflicting weights for joint participant')
+            entries[key] = row
+    matches = defaultdict(list)
+    checked = {}
+    for point in fit['curves']:
+        u, name = point['update'], point['name']
+        if u > update:
+            continue
+        if u not in checked:
+            policy = folder/'policies'/f'actor_u{u:06d}.npz'
+            checked[u] = digest(policy) if policy.is_file() else None
+        entry = entries[name]
+        if checked[u] and u == entry['update'] and checked[u] == entry['sha256']:
+            rating = fit['ratings'][name]
+            matches[point['id']].append((u, point['eq_h'], rating['rating'], *rating['ci95']))
+    candidates = [sorted(v) for v in matches.values() if any(p[0] > 0 for p in v)]
+    if len(candidates) != 1:
+        raise ValueError('Expected one matching run in the offline ladder beyond initialization')
+    return candidates[0]
+
+
+def _offline_elo(ax, points):
+    _, hours, elo, low, high = np.asarray(points).T
+    if len(hours) == 1:
+        ax.vlines(hours, low, high, color=COLORS[0], alpha=.45, lw=5)
+    else:
+        ax.fill_between(hours, low, high, color=COLORS[0], alpha=.2, lw=0)
+    ax.plot(hours, elo, 'o-', color=COLORS[0], ms=3.8, lw=1.9)
+    ax.set_xlabel('5090-equivalent training time (h)')
+    _heading(ax, f'Joint Elo  ·  offline  ·  {elo[-1]:.0f}  [{low[-1]:.0f}, {high[-1]:.0f}]  ·  95% CI')
+
+
+def _strength(folder, train, latest, data, report, status, cfg, joint):
+    if not report:
+        fig,a = _canvas(2,2,'Training league  ·  no periodic match results',status,6.5,3.4)
+        _elo_panel(a[0], folder, latest, train, cfg, joint)
+        _scores(a[1], train, data, cfg)
+        _decks(a[2], train, latest)
+        _opponents(a[3], train)
+        return fig
     fig,a = _canvas(2,3,'Playing strength',status,5.3,3.25)
-    if not _global_elo(folder,latest['update'],train,a[0]):
-        _empty(a[0],'Elo','Awaiting scheduled evaluation' if cfg.get('elo_ladder') else 'Elo disabled')
+    _elo_panel(a[0], folder, latest, train, cfg, joint)
     primary = 'Policy' if cfg.get('eval_opponent') else 'Bot'
     _panel(a[1],'Paired score  ·  draws count half',data,
            [('score',primary),('local','History'),('reference','Reference')],fmt='.1%',refs=[.5],smooth=False)
@@ -558,44 +654,167 @@ def _strength(folder, train, latest, data, report, status, cfg):
     return fig
 
 
-def _behavior(data, latest, status):
-    fig,a = _canvas(3,3,'Decisions and execution',status,5.3,3.15)
-    pct = dict(fmt='.1%')
-    _panel(a[0],'Waiting',data,[('voluntary_wait_rate','By choice'),('forced_rate','Forced'),
-                                ('full_wait_rate','At 9.65+')],**pct)
-    _panel(a[1],'Action intent by available elixir',data,list(MANA.items()),**pct,columns=3)
-    _panel(a[2],'Execution  ·  model seats only',data,[('rejected_intent_rate','Rejected'),
-           ('repeated_slot_rate','Same slot'),('repeated_share','Repeats / rejects')],**pct)
-    _panel(a[3],'Pace per minute',data,[('cards_per_minute','Accepted cards')],
+def _mana_panel(ax, data):
+    keys = MANA if any(data.get(k) for k in MANA) else OLD_MANA
+    title = 'Action intent by available elixir'
+    if keys is MANA and any(data.get(k) for k in OLD_MANA):
+        title += '  ·  new bins only'
+    _panel(ax, title, data, list(keys.items()), fmt='.1%', columns=3)
+
+
+def _pace(ax, data):
+    _panel(ax, 'Pace per minute', data, [('cards_per_minute','Accepted cards')],
            right=[('wasted_elixir_per_minute','Lost elixir')])
-    _panel(a[4],'Card intents by cost',data,list(COST.items()),**pct)
-    _panel(a[5],'Normalized entropy  ·  available choices',data,
+
+
+def _entropy(ax, data):
+    _panel(ax, 'Normalized entropy  ·  available choices', data,
            [('ppo.wait_entropy','Wait'),('ppo.card_entropy','Card'),
-            ('ppo.chosen_card_tile_entropy','Chosen tile'),('ppo.legal_card_tile_entropy','All tiles')],**pct)
-    _panel(a[6],'Location and spell preferences',data,[('unit_top4_tile_share','Top 4 tiles'),
-           ('spell_share_mixed','Spell if mixed')],**pct)
+            ('ppo.chosen_card_tile_entropy','Chosen tile'),('ppo.legal_card_tile_entropy','All tiles')], fmt='.1%')
+
+
+def _tiles(ax, actions, key, label):
+    hist = actions.get(key)
+    if not hist or not sum(hist):
+        _empty(ax, label, 'Not logged in this run' if hist is None else 'No intents this update')
+        return
+    ax.grid(False)
+    im = ax.imshow(np.log1p(np.reshape(hist,(32,18))), cmap='magma', origin='lower',
+                   interpolation='nearest', aspect='auto')
+    ax.get_figure().colorbar(im, ax=ax, pad=.02)
+    _heading(ax, f'{label}  ·  log(1 + n)  ·  {sum(hist):,} intents')
+    ax.set(xlabel='Column', ylabel='Row')
+
+
+def _casts(ax, data, *, per_legal=False):
+    prefix = 'attempt.' if per_legal else 'casts.'
+    title = 'Spells  ·  attempts / legal opportunities' if per_legal else 'Spells  ·  accepted per minute'
+    series = [(prefix+k, label) for k, label in SPELL_GROUPS.items()]
+    if any(data.get(k) for k, _ in series):
+        _panel(ax, title, data, series, fmt='.2%' if per_legal else '.3g')
+    else:
+        _empty(ax, title, 'No spell opportunities logged')
+
+
+def _coverage_panel(ax, data, actions):
+    title = 'Estimated spell coverage'
+    counts = actions.get('spell_coverage')
+    if counts is None and any(data.get('attempt.'+k) for k in SPELL_GROUPS):
+        # Historical runs recorded intent counts but no future target locations.
+        _casts(ax, data, per_legal=True)
+        return
+    if not any(data.get('cover.'+k) for k in OUTCOMES):
+        _empty(ax, title, 'Not logged in this run' if counts is None else 'No complete casts yet')
+        return
+    if counts:
+        title += f"  ·  latest n = {counts['sampled']}/{counts['candidates']}"
+    _panel(ax, title, data, [('cover.'+k, label) for k, label in zip(OUTCOMES,
+           ('Empty', 'Tower only', 'Units only', 'Both'))], fmt='.1%')
+
+
+def _decks(ax, train, latest):
+    series = [('deck.'+name, DECK_LABELS[name]) for name in CLASSIC6]
+    if any(train.get(k) for k, _ in series):
+        gap = (latest.get('league') or {}).get('arch_gap')
+        title = 'PFSP score by deck' + (f'  ·  gap {gap:.1%}' if _number(gap) else '')
+        _panel(ax, title, train, series, columns=3, fmt='.1%', smooth=False)
+    elif train.get('arch_gap'):
+        _panel(ax, 'PFSP deck spread', train, [('arch_gap','Gap')], fmt='.1%', smooth=False)
+    else:
+        _panel(ax, 'PFSP pairs  ·  effective on right', train, [('completed_frozen_pairs','Completed')],
+               right=[('normal_pairs','Decayed')], fmt=',.0f', rfmt=',.0f')
+
+
+def _opponents(ax, train):
+    _panel(ax, 'PFSP opponent mix  ·  completed pairs', train,
+           [('recent2_completed_share','Latest two'),('old_completed_share','Older')],
+           right=[('pool_size','Pool size')], fmt='.1%', rfmt=',.0f')
+
+
+def _scores(ax, train, evaluation, cfg):
+    series = [('normal_score','PFSP score')]
+    key = 'bot_rate' if cfg.get('eval_opponent') else 'rate'
+    scores = dict(train, bot_wins=evaluation.get(key))
+    if scores['bot_wins']:
+        series.append(('bot_wins','Bot wins'))
+    _panel(ax, 'History score and bot wins' if len(series)>1 else 'PFSP score  ·  decayed pairs',
+           scores, series, fmt='.1%', refs=[.5], smooth=False)
+
+
+def _elo_panel(ax, folder, latest, train, cfg, joint):
+    if joint is not None:
+        _offline_elo(ax, joint)
+    elif not _global_elo(folder, latest['update'], train, ax):
+        message = ('Periodic evaluation disabled' if not cfg.get('eval_every') else
+                   'Elo disabled' if not cfg.get('elo_ladder') else 'Awaiting scheduled evaluation')
+        _empty(ax, 'Elo', message)
+
+
+def _overview(folder, train, latest, evaluation, status, cfg, joint):
+    fig, a = _canvas(3, 4, 'Training overview', status, 5.05, 3.15)
     actions = latest.get('actions') or {}
-    hist = actions.get('unit_tile_histogram')
-    if hist and sum(hist):
-        ax = a[7]
-        ax.grid(False)
-        im = ax.imshow(np.log1p(np.reshape(hist,(32,18))),cmap='magma',aspect='auto',origin='lower')
-        ax.get_figure().colorbar(im,ax=ax,pad=.02)
-        _heading(ax,'Unit tile intents  ·  latest log(1 + count)')
-        ax.set(xlabel='Column',ylabel='Row')
-    else:
-        _empty(a[7],'Unit tile intents','No samples')
-    rates = sorted(((v['accepted']/v['legal'],k) for k,v in actions.get('card_counts',{}).items()
-                    if v['legal']),reverse=True)[:8]
-    if rates:
-        ax = a[8]
-        ax.barh([k for _,k in rates],[r for r,_ in rates],color=COLORS[0])
-        ax.invert_yaxis()
-        ax.xaxis.set_major_formatter(PercentFormatter(1.))
-        ax.xaxis.set_major_locator(MaxNLocator(5))
-        _heading(ax,'Accepted / legal  ·  latest top 8')
-    else:
-        _empty(a[8],'Accepted / legal','No samples')
+    _elo_panel(a[0], folder, latest, train, cfg, joint)
+    _scores(a[1], train, evaluation, cfg)
+    _decks(a[2], train, latest)
+    _opponents(a[3], train)
+    _mana_panel(a[4], train)
+    _pace(a[5], train)
+    _entropy(a[6], train)
+    _tiles(a[7], actions, 'unit_tile_histogram', 'Unit placements')
+    _casts(a[8], train)
+    _coverage_panel(a[9], train, actions)
+    _panel(a[10], 'Training accuracy and explained variance', train,
+           [('ppo.deck_recall','Deck @8'), ('ppo.cycle_accuracy','Opp cycle'),
+            ('ppo.self_cycle_accuracy','Own order'), ('ppo.actor_value_explained_variance','Actor EV'),
+            ('critic.critic_value_explained_variance','Critic EV')],
+           right=[('ppo.elixir_mae','MAE')], fmt='.1%', columns=3)
+    _aux_loss(a[11], train)
+    return fig
+
+
+def _aux_loss(ax, data):
+    _panel(ax, 'Auxiliary loss before weighting', data,
+           [('ppo.opp_deck','Deck'),('ppo.opp_cycle','Cycle'),('ppo.opp_elixir','Elixir'),
+            ('ppo.value','Value'),('ppo.self_cycle','Own order'),('ppo.dynamics','Forecast')], columns=3)
+
+
+def _behavior(data, latest, status):
+    fig, a = _canvas(3, 3, 'Decisions and execution', status, 5.3, 3.15)
+    actions = latest.get('actions') or {}
+    _panel(a[0], 'Waiting', data, [('voluntary_wait_rate','By choice'),('forced_rate','Forced')], fmt='.1%')
+    _mana_panel(a[1], data)
+    _panel(a[2], 'Execution  ·  model seats only', data, [('rejected_intent_rate','Rejected'),
+           ('repeated_slot_rate','Same slot')], right=[('repeated_share','Repeats / rejects')],
+           fmt='.2%', rfmt='.1%')
+    _pace(a[3], data)
+    _casts(a[4], data)
+    _entropy(a[5], data)
+    _coverage_panel(a[6], data, actions)
+    _tiles(a[7], actions, 'unit_tile_histogram', 'Unit placements')
+    _tiles(a[8], actions, 'spell_tile_histogram', 'Spell placements')
+    return fig
+
+
+def _spells(data, status):
+    fig, a = _canvas(2, 2, 'Spell use  ·  up to nine cards with the most legal opportunities', status, 6.5, 3.4)
+    _casts(a[0], data)
+    _casts(a[1], data, per_legal=True)
+    total = {k: _xy(data, 'opportunities.'+k)[1].sum() for k in spell_groups() if data.get('opportunities.'+k)}
+    cards = sorted(total, key=total.get, reverse=True)[:9]
+    _panel(a[2], 'Accepted per minute by card', data, [('spell_min.'+k,k) for k in cards], columns=3, raw=False)
+    _panel(a[3], 'Attempts / legal opportunities by card', data, [('spell_legal.'+k,k) for k in cards],
+           fmt='.3%', columns=3, raw=False)
+    # A card can go from a 10% attempt rate to below 0.01% and then recover.
+    # Keep zero visible while separating rare uses in the tail.
+    for ax, threshold, ticks, labels in (
+            (a[2], .01, [0,.01,.1,1,10,100], ['0','0.01','0.1','1','10','100']),
+            (a[3], .0001, [0,.0001,.001,.01,.1,1], ['0','0.01%','0.1%','1%','10%','100%'])):
+        if ax.has_data() and ax.dataLim.ymax > 10 * threshold:
+            lim = ax.dataLim.ymax
+            ax.set_yscale('symlog', linthresh=threshold)
+            ax.set_yticks(ticks, labels)
+            ax.set_ylim(-.04 * threshold, 1.25 * lim)
+            ax.set_ylabel('Linear near zero, then log')
     return fig
 
 
@@ -673,8 +892,7 @@ def _optimization(data, status, cfg):
     _panel(a[6],'Learning rate and exploration weights',data,[('lr','Actor'),('critic_lr','Critic')],
            right=[(k,n) for k,n in exploration if data.get(k) and any(_xy(data,k)[1])],
            fmt='.2e',rfmt='.2e',smooth=False,styles=('-','-','-','--',':'))
-    _panel(a[7],'Auxiliary loss before weighting',data,[('ppo.opp_deck','Deck'),('ppo.opp_cycle','Cycle'),
-           ('ppo.opp_elixir','Elixir'),('ppo.value','Value'),('ppo.self_cycle','Own order')])
+    _aux_loss(a[7], data)
     if cfg.get('aux_grad_every'):
         _panel(a[8],'Gradient cosine vs policy',data,[(k+'.cosine',n) for k,n in
                zip(('opp_deck','opp_cycle','opp_elixir','value','self_cycle'),('Deck','Cycle','Elixir','Value','Own order'))],
@@ -725,7 +943,8 @@ def _ppg(data, status):
 def _dynamics(data, status):
     phase = 'ppg' if data.get('ppg.dynamics') else 'ppo'
     fig, a = _canvas(2, 2, 'Public board prediction  ·  '+phase.upper()+' samples', status, 6.5, 3.4)
-    horizons = ((2,'0.50 s'), (4,'1.00 s'), (5,'1.25 s'))
+    horizons = ((2,'0.50 s'), (4,'1.00 s'), (5,'1.25 s'), (6,'1.50 s'), (8,'2.00 s'),
+                ('play','Play'), ('wait','Wait'))
     _panel(a[0], 'Error reduction vs copying the board', data,
            [(f'{phase}.dynamics_gain_{k}', label) for k, label in horizons], refs=[0], fmt='.1%')
     _panel(a[1], 'Squared error per board', data,
@@ -741,26 +960,40 @@ def _dynamics(data, status):
     return fig
 
 
-def plot_run(run_dir):
-    folder = _output(run_dir)
+def plot_run(run_dir, *, output_dir=None, joint_fit=None):
+    folder = Path(run_dir).resolve()
+    output = _output(output_dir or folder)
+    if (folder/'runs').is_dir() and not (folder/'metrics.jsonl').is_file():
+        arms = [p for p in sorted((folder/'runs').iterdir()) if (p/'metrics.jsonl').is_file()]
+        if arms:
+            paths = []
+            for p in arms:
+                paths.extend(plot_run(p, output_dir=output/'runs'/p.name, joint_fit=joint_fit))
+            if (folder/'autoelo/results.json').is_file():
+                paths.extend(plot_autoelo(output/'autoelo', json.loads((folder/'autoelo/results.json').read_bytes())))
+            return paths
     for target in (folder/'autoelo', folder):
         if (target/'results.json').exists():
-            return plot_autoelo(target, json.loads((target/'results.json').read_bytes()))
+            return plot_autoelo(output if output_dir else target, json.loads((target/'results.json').read_bytes()))
     data, latest, elapsed = _training_data(folder)
-    status = _status(latest, elapsed)
     cfg = _plot_config(folder)
     evaluation, report = _evaluation_data(folder, latest['update'])
     probes, last = _probes(folder, latest['update'])
+    joint = _joint_points(folder, joint_fit, latest['update']) if joint_fit else None
+    status = _status(latest, elapsed, cfg, joint)
     with rc_context(STYLE):
-        outputs = [_save(renderer(*args),folder,renderer.__name__[1:]+'.png') for renderer,args in (
-            (_strength,(folder,data,latest,evaluation,report,status,cfg)),
+        outputs = [_save(renderer(*args),output,renderer.__name__[1:]+'.png') for renderer,args in (
+            (_overview,(folder,data,latest,evaluation,status,cfg,joint)),
+            (_strength,(folder,data,latest,evaluation,report,status,cfg,joint)),
             (_behavior,(data,latest,status)),(_belief,(data,probes,status)),
             (_value,(data,probes,last,status)),(_optimization,(data,status,cfg)),
             (_performance,(data,evaluation,probes,status)))]
+        if any(data.get('casts.'+k) for k in SPELL_GROUPS):
+            outputs.append(_save(_spells(data, status), output, 'spells.png'))
         if data.get('ppg_steps'):
-            outputs.append(_save(_ppg(data, status), folder, 'ppg.png'))
+            outputs.append(_save(_ppg(data, status), output, 'ppg.png'))
         if data.get('ppo.dynamics') or data.get('ppg.dynamics'):
-            outputs.append(_save(_dynamics(data, status), folder, 'dynamics.png'))
+            outputs.append(_save(_dynamics(data, status), output, 'dynamics.png'))
         return outputs
 
 
