@@ -96,7 +96,7 @@ def test_comparison_recipe(name):
 
 
 @pytest.mark.cuda
-@pytest.mark.parametrize('name', (*registry.VARIANTS, 'legacy_v3'))
+@pytest.mark.parametrize('name', (*registry.VARIANTS, 'legacy_v3', *registry.MEMENTO))
 def test_replay_and_ppo_backward_without_updates(name):
     run = load_profile(ROOT/'configs/actor_compare'/name)
     cfg = RolloutConfig(envs_per_chip=4, ticks=128, bptt_steps=32, enabled_aux=run.enabled_aux,
@@ -104,14 +104,15 @@ def test_replay_and_ppo_backward_without_updates(name):
     initial = torch.are_deterministic_algorithms_enabled()
     try:
         torch.use_deterministic_algorithms(True)
-        actor = registry.build(name, seed=3, enabled_aux=run.enabled_aux).cuda()
+        actor = registry.build(name, seed=3, enabled_aux=run.enabled_aux, dynamics=run.predict_dynamics).cuda()
         critic = DualLaneCritic(seed=7).cuda()
         learner = Learner(actor, critic, **run.learner())
         before = [p.detach().clone() for p in actor.parameters()]
         with Collector(actor, critic, cfg) as collector, torch.no_grad():
             batch = collector.collect()
             assert not collector.metrics['faults'] and batch.valid.all()
-            data, _, _ = prepare_targets(batch, TerminalReplay(), seed=11, replay_mix_frac=0.)
+            data, _, _ = prepare_targets(batch, TerminalReplay(), seed=np.random.SeedSequence(11),
+                                         replay_mix_frac=0., profile=name, dynamics_weight=run.dynamics_weight)
             state = collector.banks[0].learner_state
             restored = actor.initial_state(len(state['echo']), 'cuda')
             live._restore_tensors(restored, live._host(state))
