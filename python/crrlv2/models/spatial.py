@@ -11,8 +11,20 @@ def splat_weights(xy, valid):
     x, y = xy.unbind(-1)
     col = torch.arange(18, device=x.device)-8.5
     row = torch.arange(32, device=y.device)+.5
-    wx = (1-(x[...,None]-col).abs()).relu()
-    wy = (1-(y[...,None]-row).abs()).relu()
+    return _splat(x, y, valid, x[...,None]-col, y[...,None]-row)
+
+
+def coarse_weights(xy, valid):
+    """Two-tile cells. Use the same interpolation for placements and public targets."""
+    x, y = xy.unbind(-1)
+    col = torch.arange(9, device=x.device)-4.
+    row = torch.arange(16, device=y.device)+.5
+    return _splat(x, y, valid, .5*x[...,None]-col, .5*y[...,None]-row)
+
+
+def _splat(x, y, valid, dx, dy):
+    wx = (1-dx.abs()).relu()
+    wy = (1-dy.abs()).relu()
     on = valid & (x.abs() <= 9.001) & (y >= 0) & (y <= 32.001)
     # Normalize separably, including the four edges of the arena.
     wx = wx/wx.sum(-1,True).clamp_min(1.e-6)
