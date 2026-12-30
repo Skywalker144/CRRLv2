@@ -19,6 +19,7 @@ from ..models.registry import build, profile_name, public_parameter_keys, parame
 from ..publication import a1_snapshot, observation_from_manifest, publish, check_opponent
 from ..provenance import fingerprints, identity, lease, manifest_config, reconcile, validate_identity
 from . import checkpoint as cp
+from . import device_plan as devices
 from .collector import Collector
 from .health import Health, opening
 from .league import League
@@ -62,7 +63,7 @@ def _actions(b):
     data['previous_slots'] = b.prev_actions[...,0].cpu().numpy()
     data['stale'] = b.stale_rejected.cpu().numpy()
     data['accepted'] = data['accepted'] | data['stale']
-    result = opening(dict(data, fault=b.faults.cpu().numpy()))
+    result = opening(dict(data, fault=b.faults.cpu().numpy()), batch=b)
     result['click_feedback'] = _click_audit(b)
     return result
 
@@ -225,7 +226,7 @@ def _telemetry(row, start, learned):
 
 
 def train(cfg, run_dir, *, updates=None, max_hours=None, resume=False, weights=None,
-          shared_init=None, publish_history=True):
+          shared_init=None, publish_history=True, device_plan=None, equivalent_hours=None):
     if resume and weights:
         raise ValueError('resume requires an unchanged initialization')
     if updates is None:
@@ -240,14 +241,22 @@ def train(cfg, run_dir, *, updates=None, max_hours=None, resume=False, weights=N
         raise ValueError('Cannot mix shared initialization and weights')
     if updates is not None and updates < 1:
         raise ValueError('Expected positive update count')
+    if equivalent_hours is not None and (not math.isfinite(equivalent_hours) or equivalent_hours <= 0):
+        raise ValueError('Expected a positive finite equivalent hour budget')
     with lease(run_dir) as folder, graceful_stop() as stopping:
         return _train(cfg, folder, updates, resume, weights,
-                      max_hours, stopping, shared_init, publish_history)
+                      max_hours, stopping, shared_init, publish_history, device_plan, equivalent_hours)
 
 
 def _train(cfg, folder, updates, resume, weights, max_hours, stopping,
-           shared_init, publish_history):
+           shared_init, publish_history, device_plan=None, equivalent_hours=None):
     hashes = fingerprints(cfg)
+    runtime = cfg
+    if device_plan is not None:
+        hashes['device_plan'], runtime = devices.resolve(cfg, device_plan, torch.cuda.get_device_name())
+    budget = math.inf if equivalent_hours is None else equivalent_hours * 3600
+    if equivalent_hours and not runtime.equivalent_5090_factor and '5090' not in torch.cuda.get_device_name():
+        raise ValueError('Equivalent hours require a calibrated training device')
     if cfg.eval_every and cfg.eval_opponent:
         opponent = Path(cfg.eval_opponent)
         hashes['eval_npz'] = cp.digest(opponent)
@@ -280,6 +289,9 @@ def _train(cfg, folder, updates, resume, weights, max_hours, stopping,
         doc = identity(cfg, hashes, weights)
     config = doc['config']
     hashes = dict(hashes, run_id=doc['run_id'])
+    # Identity and checkpoint metadata bind the base config plus the entire
+    # device plan on both hosts. Runtime settings never rewrite either one.
+    cfg = runtime
     random.seed(cfg.seed)
     np.random.seed(cfg.seed % 2**32)
     torch.manual_seed(cfg.seed)
@@ -359,6 +371,10 @@ def _train(cfg, folder, updates, resume, weights, max_hours, stopping,
                 _optional(folder, u, 'probe', _probe, folder, cfg, actor, critic, u)
         if cfg.auto_plot:
             _optional(folder, u, 'plot', _plot, folder)
+    equivalent = (devices.elapsed_seconds(folder, learner.update_index, doc['run_id'])
+                  if equivalent_hours is not None else 0.)
+    if equivalent >= budget:
+        return dict(update=learner.update_index, frames=learner.frames, rollbacks=learner.rollbacks)
     limit = learner.update_index+updates if updates else None
     deadline = perf_counter()+3600*max_hours if max_hours else math.inf
     with Collector(actor, critic, cfg.rollout(), league=league, clocks=col['clocks'],
@@ -401,11 +417,16 @@ def _train(cfg, folder, updates, resume, weights, max_hours, stopping,
             factor = cfg.equivalent_5090_factor or (1. if '5090' in collector.metrics['gpu'] else None)
             if factor:
                 row['equivalent_5090_factor'] = factor
+                if equivalent_hours is not None:
+                    equivalent += factor * (learned - start)
+                    row['equivalent_train_s'] = equivalent
+            if device_plan is not None:
+                row['device_settings'] = hashes['device_plan'][collector.metrics['gpu']]
             gate = health.preview(row)
             if gate['failures']:
                 health.record(row)
                 raise RuntimeError(gate['failures'])
-            final = bool(stopping or u == limit or learner.frames >= cfg.total_frames
+            final = bool(stopping or u == limit or equivalent >= budget or learner.frames >= cfg.total_frames
                          or perf_counter() >= deadline)
             # A wall-clock budget rarely lands on an evaluation boundary.
             evaluate = bool(cfg.eval_every and (u % cfg.eval_every == 0 or
