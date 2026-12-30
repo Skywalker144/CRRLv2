@@ -17,6 +17,10 @@ def main():
         if name == "run":
             sub.add_argument("--run-dir", type=Path)
             sub.add_argument("--updates", type=int)
+            sub.add_argument("--device-plan", type=Path,
+                             help="Immutable JSON mapping GPU names to microbatch sizes and clock factors")
+            sub.add_argument("--equivalent-hours", type=float,
+                             help="Stop at this cumulative 5090-equivalent pure training time, including previous legs")
             sub.add_argument("--max-hours", type=float, help="Wall-clock budget for this invocation. "
                              "With --resume, 0 disables the configured time limit.")
             sub.add_argument("--eval-every", type=int)
@@ -46,6 +50,8 @@ def main():
     elo.add_argument('--dry-run', action='store_true')
     plot = commands.add_parser('plot')
     plot.add_argument('run_dir', type=Path)
+    plot.add_argument('--output-dir', type=Path, help='Write plots/ here without changing the source run')
+    plot.add_argument('--joint-fit', type=Path, help='Completed offline joint.json with hashed match plans')
     web = commands.add_parser('web', help='Serve the human vs policy arena on loopback')
     web.add_argument('--port', type=int, default=0, help='0 selects a free port')
     web.add_argument('--policy', dest='policies', action='append', required=True, metavar='[NAME=]PATH.npz',
@@ -80,10 +86,11 @@ def main():
         cfg = load_profile(path)
         if command == "run":
             from .training.trainer import train
-            args['run_dir'] = output_dir(path, args['run_dir'])
+            args['run_dir'] = output_dir(path, args['run_dir'], resume=args['resume'])
             interval = args.pop('eval_every')
             if interval is not None:
                 cfg = replace(cfg, eval_every=interval)
+            print(json.dumps(dict(event='run_directory', path=str(args['run_dir']))), flush=True)
             result = train(cfg, **args)
         else:
             from .env.decks import sample_pair
