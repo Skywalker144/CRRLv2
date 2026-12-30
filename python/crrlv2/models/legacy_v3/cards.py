@@ -31,10 +31,19 @@ def semantic(u, f, cards, previous, echo, even, spell, buffers, lin, embedding):
     deck_ok = live[:, 23:24] & (deck > 0) & (deck < 256)
     deck = deck.masked_fill(~deck_ok, 0)
     qualification = (f[:, 23, 10:18] * 2).round().int()
-    slot, _, identity, cost, form, click_even, submitted = echo.unbind(1)
-    clicked, high, known = clicked_base(echo, previous)
-    hand_click = (slot >= 1) & (slot <= 4) & submitted.bool()
-    clicked_skill = (slot >= 5) & submitted.bool()
+    # A memory-only actor never constructs an intent token or compares the
+    # current hand against the click. Preserve the shared 21-row tensor layout.
+    if echo is None:
+        identity = clicked = click_even = submitted = u.new_zeros(len(u))
+        hand_click = clicked_skill = submitted.bool()
+        same_slot = same_id = live.new_zeros(len(u), 4)
+    else:
+        slot, _, identity, cost, form, click_even, submitted = echo.unbind(1)
+        clicked, high, known = clicked_base(echo, previous)
+        hand_click = (slot >= 1) & (slot <= 4) & submitted.bool()
+        clicked_skill = (slot >= 5) & submitted.bool()
+        same_slot = (slot[:, None] == torch.arange(1, 5, device=u.device)) & hand_click[:, None]
+        same_id = same_slot & (ids[:, 1:5] == identity[:, None]) & (identity[:, None] > 0)
     disp = torch.cat((ids[:, :1], deck, ids[:, 1:6], ids[:, 9:15], identity[:, None]), 1)
     valid = torch.cat((live[:, :1], deck_ok, live[:, 1:6], live[:, 9:15], submitted[:, None].bool()), 1)
     valid = valid & live[:, :1]
@@ -46,28 +55,31 @@ def semantic(u, f, cards, previous, echo, even, spell, buffers, lin, embedding):
     base = torch.cat((F.pad(deck, (1, 0)), F.pad(held, (0, 7)), clicked[:, None]), 1)
     has_base = base > 0
     in_hand = F.pad(torch.cat((match.any(2), held > 0), 1), (1, 8))
-    same_slot = (slot[:, None] == torch.arange(1, 5, device=u.device)) & hand_click[:, None]
-    same_id = same_slot & (ids[:, 1:5] == identity[:, None]) & (identity[:, None] > 0)
 
     # MergeMaiden has two static rows only when its public hand form is known.
     stat_id = disp.clone()
     stat_id[:, 9:13] = torch.where(disp[:, 9:13] == 124, 229 + (cards >> 16), disp[:, 9:13])
-    stat_id[:, 20] = torch.where(identity == 124, torch.where(known, 229 + high, 0), disp[:, 20])
+    if echo is not None:
+        stat_id[:, 20] = torch.where(identity == 124, torch.where(known, 229 + high, 0), disp[:, 20])
     static_known = stat_id > 0
     special = torch.cat((held, clicked[:, None]), 1).long()
     base_features = torch.cat((static[special], embedding(special)), -1)
     base_delta = lin(base_features, '0_input/base').masked_fill((special == 0)[..., None], 0)
 
     xy, loc = _xy(u[:, 336:342], valid[:, 14:20])
-    click_xy, _ = echo_location(echo)
+    if echo is None:
+        click_xy = xy.new_zeros(len(u), 2)
+        intent = f.new_zeros(len(u), 64)
+    else:
+        click_xy, _ = echo_location(echo)
+        intent = torch.stack((cost * .1, form * .25, click_even, hand_click, clicked_skill,
+                              click_xy[:, 0].abs()/9 * hand_click, click_xy[:, 1]/32 * hand_click,
+                              submitted), 1)
+        onehot = slot[:, None] == torch.arange(7, device=u.device)
+        intent = F.pad(torch.cat((onehot, intent), 1), (0, 49))
     locations = torch.cat((xy, click_xy[:, None]), 1), torch.cat((loc, hand_click[:, None]), 1)
     global_row = f[:, :1].clone()
     global_row[:, :, 56:59] = torch.cat((f[:, 23:24, :2], f[:, 23:24, 18:19]), 2) * live[:, 23:, None]
-    intent = torch.stack((cost * .1, form * .25, click_even, hand_click, clicked_skill,
-                          click_xy[:, 0].abs()/9 * hand_click, click_xy[:, 1]/32 * hand_click,
-                          submitted), 1)
-    onehot = slot[:, None] == torch.arange(7, device=u.device)
-    intent = F.pad(torch.cat((onehot, intent), 1), (0, 49))
     dyn = torch.cat((global_row, f.new_zeros(len(u), 8, 64), f[:, 1:6], f[:, 9:15], intent[:, None]), 1)
     dyn[:, :, 48:52] = slots
     fee_known = torch.cat((f[:, 1:5, 23] > 0, live[:, 5:6], live[:, 9:15],
