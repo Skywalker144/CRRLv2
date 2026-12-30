@@ -67,8 +67,8 @@ def _pool(x, h, w):
 
 
 def spatial(x, entities, weights, locations, current, diffs, terrain, p, lin, mode):
-    r, field, _, count, groups = current
-    dr, de, du = diffs
+    r, field = current[:2]
+    dr, de = diffs[:2]
     aux = splat_weights(*locations) @ lin(rms(x[:, 14:21]), 'grid32/aux')
     local = aux + lin(terrain, 'grid32/geo')
     inp = torch.cat((field, local, r, dr, de), -1)
@@ -82,6 +82,4 @@ def spatial(x, entities, weights, locations, current, diffs, terrain, p, lin, mo
     read = weights.transpose(1, 2) @ fine.flatten(1, 2)
     entities = rms(entities + lin(read, 'grid32/read'))
     keys = rms(lin(_pool(coarse, 4, 3).flatten(1, 2), 'grid32/coarse'))
-    pooled = (groups @ entities) * count.clamp_min(1).rsqrt()
-    context = torch.cat((rms(x[:, 0] + x[:, 20]), pooled.flatten(1), du), -1)
-    return fine, entities, keys, context
+    return fine, entities, keys
