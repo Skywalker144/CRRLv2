@@ -1,6 +1,6 @@
 # 第二轮实现与协作规范
 
-本轮以仓库 [AGENTS.md](../AGENTS.md) 和用户当前指令为准。设计阶段可以自由选择网络结构。收到“设计并实现”任务的本地作者可以直接在自己的隔离目录实现候选和单测。只收到设计任务时交 Markdown 即可。公共注册、训练和改对战协议不在这些任务内。
+本轮以仓库 [AGENTS.md](../../../AGENTS.md) 和用户当前指令为准。设计阶段可以自由选择网络结构。收到“设计并实现”任务的本地作者可以直接在自己的隔离目录实现候选和单测。只收到设计任务时交 Markdown 即可。公共注册、训练和改对战协议不在这些任务内。
 
 ## 1. 四名本地作者各有一块目录
 
@@ -8,22 +8,22 @@
 
 | 内容 | 可写位置 |
 |---|---|
-| 首选设计及实现记录 | `network_v2/designs/<name>.md` |
+| 首选设计及实现记录 | `docs/networks/v2/designs/<name>.md` |
 | PyTorch 候选包 | `python/crrlv2/models/<name>/`，入口为包内 `__init__.py` |
 | 独立测试 | `tests/test_<name>_actor.py` |
 | 临时文件与本地测试产物 | `data/tmp/<name>/`，不入 Git |
 
-网页 GPT 的提案单独保存在 `network_v2/designs/legacy_v2_web.md`，由用户提供，本地 GPT 只读。四个实现之间不要相互 import。可复用已有公共代码，保留来源、原始文件头和许可。不要在共享文件里给自己加分支，也不要把补丁写进其他候选目录。没有明确授权不执行 Git 暂存、提交、切分支、重置或全仓格式化。
+网页 GPT 的提案单独保存在 `docs/networks/v2/designs/legacy_v2_web.md`，由用户提供，本地 GPT 只读。四个实现之间不要相互 import。可复用已有公共代码，保留来源、原始文件头和许可。不要在共享文件里给自己加分支，也不要把补丁写进其他候选目录。没有明确授权不执行 Git 暂存、提交、切分支、重置或全仓格式化。
 
 本轮用 CPU 做私有单测，避免多个对话争用机器和撞上网页试玩。不要在导入模块时占 GPU、自动训练、联网或启动服务。需要 GPU 的实测列在交付中统一安排。
 
 ## 2. 选择适合方案的输入
 
-**第二轮已接入。** [registry.py](../python/crrlv2/models/registry.py) 和 [recurrent_state.py](../python/crrlv2/models/recurrent_state.py) 将 `astra_v2`、`claude_v2`、`gemini_v2` 注册为 Board v2 变体，`legacy_v2` 保留独立的 V4 入口和参数布局。`legacy_tf` 仍映射到 `rs_3m_gru`。以下是原始交付接口。
+**第二轮已接入。** [registry.py](../../../python/crrlv2/models/registry.py) 和 [recurrent_state.py](../../../python/crrlv2/models/recurrent_state.py) 将 `astra_v2`、`claude_v2`、`gemini_v2` 注册为 Board v2 变体，`legacy_v2` 保留独立的 V4 入口和参数布局。`legacy_tf` 仍映射到 `rs_3m_gru`。以下是原始交付接口。
 
 ### 方案 A · 复用 Board 公开解码
 
-入口导出 `STATE` 和 `Actor`。按 [BoardPlayer.forward](../python/crrlv2/models/board_player.py) 的 core 调用方式和 [BoardFrames](../python/crrlv2/models/board_input.py) 工作。可直接读取单位、过程、痕迹、区域和语义记录。不要求使用栅格、固定记忆形式或第一版的注意力结构。
+入口导出 `STATE` 和 `Actor`。按 [BoardPlayer.forward](../../../python/crrlv2/models/board_player.py) 的 core 调用方式和 [BoardFrames](../../../python/crrlv2/models/board_input.py) 工作。可直接读取单位、过程、痕迹、区域和语义记录。不要求使用栅格、固定记忆形式或第一版的注意力结构。
 
 ```python
 # 接口示意，维度由你选择
@@ -37,11 +37,11 @@ class Actor(nn.Module):
 
 - 输入已对齐规范方向，第一维是按批再按时间展开的 `B*T`。重置掩码是 `[B,T]`。每个 STATE 项只写单席形状及 dtype，采用当前支持的 FP32、BF16、int32、bool。状态输入输出都是按批组织的字典，键、形状和 dtype 保持一致。公共层持有 `echo` 与 `orientation`。
 - `obs.hand` 指向八张基础牌的行，缺失为 −1。按显示槽还原输出，使用 `obs.tile_mask()`、`obs.skills` 等有效掩码。上一拍点击的同槽同牌已由公共层排除。空帧以 `obs.valid[:, :8].any(1)` 为可见标志。不要二次翻转或再屏蔽一个时间步。
-- 只启用传入的辅助头。参数放在 `self.aux` 的子模块中，保持无头部署构造与有头构造的主干初始化一致。例子见 [Astra v1 的接口](../python/crrlv2/models/astra/__init__.py)。
+- 只启用传入的辅助头。参数放在 `self.aux` 的子模块中，保持无头部署构造与有头构造的主干初始化一致。例子见 [Astra v1 的接口](../../../python/crrlv2/models/astra/__init__.py)。
 
 ### 方案 B · 直接使用 V4 玩家公开包
 
-建议 `legacy_v2` 从这里开始，其他三组同样可选。保留 [RecurrentActor](../python/crrlv2/models/recurrent_actor.py) 的外层时序边界即可，不强制继承其网络。入口导出 `Actor`，显式提供 `initial_state(batch_size, device)`，列出状态形状与类型，建议提供相同的 `STATE` 描述。
+建议 `legacy_v2` 从这里开始，其他三组同样可选。保留 [RecurrentActor](../../../python/crrlv2/models/recurrent_actor.py) 的外层时序边界即可，不强制继承其网络。入口导出 `Actor`，显式提供 `initial_state(batch_size, device)`，列出状态形状与类型，建议提供相同的 `STATE` 描述。
 
 ```python
 class Actor(nn.Module):
@@ -51,7 +51,7 @@ class Actor(nn.Module):
     # -> ActorOutput, next_state
 ```
 
-- `obs` 是本席已延迟的 strict V4 玩家包 `[B,T,3712]`，int32 或 uint32。与 [sanitize_public_obs](../python/crrlv2/models/symmetry.py) 一样检查公开标记并剔除保留字段。按现有 V4 规则处理规范方向、翻转复原和空帧，最终返回物理槽序及物理坐标。参考 [recurrent_symmetry.py](../python/crrlv2/models/recurrent_symmetry.py)。不要从 Board 解码中猜 V4 的字节含义。
+- `obs` 是本席已延迟的 strict V4 玩家包 `[B,T,3712]`，int32 或 uint32。与 [sanitize_public_obs](../../../python/crrlv2/models/symmetry.py) 一样检查公开标记并剔除保留字段。按现有 V4 规则处理规范方向、翻转复原和空帧，最终返回物理槽序及物理坐标。参考 [recurrent_symmetry.py](../../../python/crrlv2/models/recurrent_symmetry.py)。不要从 Board 解码中猜 V4 的字节含义。
 - `prev_actions` 是 `[B,T,7]`，依次为槽位、格点、公开 ID、费用、形态、偶数占地、是否有提交记录。它记录自己的意图，含 WAIT，绝不代表引擎接受。重置拍屏蔽旧动作。复用公共动作回写时须容纳 `echo`、`orientation` 和自己的状态，说明各自由谁初始化和更新。沿用原版 V4 的合法性与点击语义。
 - 复用原版参数布局可沿用 `self.p` 和 `expand_weight`。若选择普通子模块，写清导出键、静态表和冻结推理需要的转换，由集成人接适配器。现有 V4 冻结分支会访问 `model.p`，请勿把普通模块误标为已经兼容。
 
@@ -71,7 +71,7 @@ class Actor(nn.Module):
 | `opp_elixir_logits` | `[B,T,21]` |
 | `self_cycle_logits` | 可选兼容 `[B,T,6]`，本次旧配方权重为 0 |
 
-返回 [ActorOutput](../python/crrlv2/models/apex.py) 与下一状态。按需从扁平结果调用 `.reshape(B,T)`。未启用的头返回 None。策略输出为有限 FP32 原始 logits。合法性、居中软限幅、外部归一化和抽样由[公共策略层](../python/crrlv2/policy.py)与对应包装器完成。可在网络内部用合法选项做信息汇总。普通格与偶数建筑落点的锚点不同，参看[坐标实现](../python/crrlv2/env/coordinates.py)。
+返回 [ActorOutput](../../../python/crrlv2/models/apex.py) 与下一状态。按需从扁平结果调用 `.reshape(B,T)`。未启用的头返回 None。策略输出为有限 FP32 原始 logits。合法性、居中软限幅、外部归一化和抽样由[公共策略层](../../../python/crrlv2/policy.py)与对应包装器完成。可在网络内部用合法选项做信息汇总。普通格与偶数建筑落点的锚点不同，参看[坐标实现](../../../python/crrlv2/env/coordinates.py)。
 
 同一玩家每拍仅依赖已延迟的公开输入、此前本席的动作与过去状态。重置在读入该拍之前生效。空观测只能 WAIT，不能污染下一局记忆。禁止就地修改传入状态、跨 batch 共享记忆或用未来帧计算归一化量。训练按 BPTT 32，推理 T=1，支持分段重放。不能访问特权 Critic、未来模拟结果、真实对手费用、牌序标签或即时回执。
 
