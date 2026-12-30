@@ -482,7 +482,9 @@ class _CRTBData:
                 "ct_dmg_pct": iv[8],
                 "radius": iv[10],
                 "proj_radius": iv[12],
+                "proj_radius_y": iv[13],
                 "proj_range": iv[14],
+                "min_distance": iv[16],
                 "pushback": iv[17],
                 "spawn_unit_id": iv[18],
                 "spawn_count": iv[19],
@@ -1360,6 +1362,7 @@ def load_schema_v2(bin_path: str | Path = DEFAULT_TABLES_BIN_PATH) -> SchemaV2:
         "is_spell", "is_building", "is_troop", "is_air", "attacks_air",
         "targets_buildings_only", "spell_radius_tiles", "spell_damage_l11",
         "spell_crown_dmg_l11", "spell_flight_speed", "spell_delay_ticks",
+        "area_first_ticks", "throw_distance", "roll_distance", "roll_speed", "roll_half_depth",
         "is_rolling_spell", "is_dot_area", "deploy_ticks", "sight_range_tiles",
         "attack_range_tiles", "collision_radius_tiles", "elixir_cost",
         "is_even_fp", "can_deploy_anywhere", "hp_l11", "dps_l11",
@@ -1580,6 +1583,20 @@ def load_schema_v2(bin_path: str | Path = DEFAULT_TABLES_BIN_PATH) -> SchemaV2:
         v2_is_bldg[vid] = bool(props["is_building"] > 0.5)
         for k, val in props.items():
             cf_props[k][vid] = float(val)
+        # Diagnostics only. Read the child projectile for the ground phase
+        # of a thrown spell. The actor's static rows stay unchanged.
+        card = crtb.cards[tcid]
+        if card["aoe_id"] >= 0:
+            area = crtb.area_effects[card["aoe_id"]]
+            cf_props["area_first_ticks"][vid] = max(0, area["hit_speed_offset_ms"]) / 50
+        if card["spell_as_deploy"] and card["proj_id"] >= 0:
+            projectile = crtb.projectiles[card["proj_id"]]
+            if projectile["spawn_proj_id"] >= 0:
+                child = crtb.projectiles[projectile["spawn_proj_id"]]
+                cf_props["throw_distance"][vid] = projectile["min_distance"]
+                cf_props["roll_distance"][vid] = child["proj_range"]
+                cf_props["roll_speed"][vid] = child["speed"]
+                cf_props["roll_half_depth"][vid] = child["proj_radius_y"]
 
     # Fill Ability rows (190..224)
     for idx in range(N_ABILITIES):
