@@ -17,8 +17,8 @@ Classic6，自博弈种子 642，旧联合 PPO 配方，初始 WAIT 偏置、圣
 
 原天梯共 10 组、30,384 局、92 个唯一策略。A748 对 L875 的联合 Elo 差为 −81.4，95% 区间 [−110.0, −54.1]。当有效帧数接近时，L750 是 73.73M 帧、5.354 h、832 Elo，A748 对它的联合差为 −5.9，区间 [−56.8, +48.1]。第二个数来自天梯里其他交手的连接。没有证据证明两者完全等强。
 
-- [联合 Elo 图](../data/tmp/relay_1226_elo/classic6_5090_joint_elo_all10.png) · [时间和帧数](../data/tmp/relay_1226_elo/timeline.csv) · [直接互打](../data/tmp/relay_1226_elo/direct.csv) · [拟合代码](../data/tmp/relay_1226_elo/fit.py) · [训练状态](../data/tmp/relay_1226/status.json)
-- [Legacy 训练](../data/exp_3m_classic6_joint_9h_20261224/) · [Astra 训练](../data/tmp/relay_1226/lab/data/astra/) · [Claude 训练](../data/tmp/relay_1226/lab/data/claude/) · [Gemini 训练](../data/tmp/relay_1226/lab/data/gemini/)
+- [联合 Elo 图](../../../data/tmp/relay_1226_elo/classic6_5090_joint_elo_all10.png) · [时间和帧数](../../../data/tmp/relay_1226_elo/timeline.csv) · [直接互打](../../../data/tmp/relay_1226_elo/direct.csv) · [拟合代码](../../../data/tmp/relay_1226_elo/fit.py) · [训练状态](../../../data/tmp/relay_1226/status.json)
+- [Legacy 训练](../../../data/exp_3m_classic6_joint_9h_20261224/) · [Astra 训练](../../../data/tmp/relay_1226/lab/data/astra/) · [Claude 训练](../../../data/tmp/relay_1226/lab/data/claude/) · [Gemini 训练](../../../data/tmp/relay_1226/lab/data/gemini/)
 
 ## 2. 为什么行为不同，等帧 Elo 却接近
 
@@ -56,7 +56,7 @@ Classic6，自博弈种子 642，旧联合 PPO 配方，初始 WAIT 偏置、圣
 
 轻卡组为速猪、飞桶、速弩，重卡组为皮卡、石头人、天狗。不同对阵的相对表现能相互抵消。每种有序卡组组合仅有 5 对开局，拆分只辅助解释，无法据此定位因果。保持 A748 不变、Legacy 继续训练到 L875 后，双方圣水溢出约 0.75 和 0.73 费/分钟，Astra 仍只赢了 37.5%。
 
-[补测对战](../data/tmp/round2_1227/edges/A748-L750.json) · [逐局行为计数](../data/tmp/round2_1227/counters-A748-L750.json) · [等时间对照](../data/tmp/round2_1227/edges/A748-L875.json) · [计数脚本](../data/tmp/round2_1227/compare.py)
+[补测对战](../../../data/tmp/round2_1227/edges/A748-L750.json) · [逐局行为计数](../../../data/tmp/round2_1227/counters-A748-L750.json) · [等时间对照](../../../data/tmp/round2_1227/edges/A748-L875.json) · [计数脚本](../../../data/tmp/round2_1227/compare.py)
 
 ## 3. 对旧对话里几个判断的修正
 
@@ -65,10 +65,10 @@ Classic6，自博弈种子 642，旧联合 PPO 配方，初始 WAIT 偏置、圣
 - **上次点击和服务器回执不同。** 5090 的 A748 对 L875 共 9,108 次 Astra 尝试，连续同槽 0 次。连续点击不同槽 324 次，其中 202 次在第二拍实际可用费不足，被拒绝。另取 1,331 个上一拍点击过、仍有可选动作的决策，固定合法掩码后将网络内点击语义替换为 WAIT，平均出手率 3.49% → 3.64%。不能据此断言记忆完全没学会。
 - **速度可以改变排序。** 旧快照 5090 后期短测吞吐提升约 Astra 19.3%、Claude 9.2%、Legacy 4.9%。这些比例只反映特定阶段，不能直接改写整条 Elo 曲线。之后应分别校准每个候选和对照。
 
-[圣水干预](../data/tmp/parallel_1227/mana.log) · [点击干预](../data/tmp/parallel_1227/shadow.log) · [训练指标定义](../python/crrlv2/training/health.py) · [并行短测与投影](../data/tmp/parallel_1227/projection.json) · [Legacy 原始](../data/tmp/parallel_1227/lbase.log) / [调优](../data/tmp/parallel_1227/lfast.log)
+[圣水干预](../../../data/tmp/parallel_1227/mana.log) · [点击干预](../../../data/tmp/parallel_1227/shadow.log) · [训练指标定义](../../../python/crrlv2/training/health.py) · [并行短测与投影](../../../data/tmp/parallel_1227/projection.json) · [Legacy 原始](../../../data/tmp/parallel_1227/lbase.log) / [调优](../../../data/tmp/parallel_1227/lfast.log)
 
 ## 4. Legacy 已经是本地改造过的模型
 
 `legacy_tf` 是 `rs_3m_gru` 的配置别名。它吸收了 CR-Kata-v2 的实体注意力、规划器和选牌头设计。当前 Actor 使用严格 V4 公开输入，16 个决策位、48 个实体位（含 6 座塔）、32×18 卷积与多尺度时间差分、GRU160 和两层 Planner。原版 Ghost 未来投影、Effect Oracle 和对手 Ledger 估算没有作为当前策略输入。训练时仍有特权 Critic 和对齐标签。
 
-旧接口保留了空的后续牌位和部分零输入。手牌槽位改变也可能改变输出。恒零参数数量、实际耗时和棋力收益是三个不同的问题。原始 Legacy 长训后期还出现过火球尝试率很低的现象。请查[历史记录](../docs/RESEARCH.md)和[上游来源](../THIRD_PARTY_NOTICES.md)。
+旧接口保留了空的后续牌位和部分零输入。手牌槽位改变也可能改变输出。恒零参数数量、实际耗时和棋力收益是三个不同的问题。原始 Legacy 长训后期还出现过火球尝试率很低的现象。请查[历史记录](../../RESEARCH.md)和[上游来源](../../../THIRD_PARTY_NOTICES.md)。
