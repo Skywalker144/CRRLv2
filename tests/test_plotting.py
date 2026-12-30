@@ -151,7 +151,8 @@ def test_offline_redraw(folder):
     _write(folder/'metrics.jsonl', dict(update=1, learn={'ppo':{'loss':.165}}))
     _write(folder/'eval_metrics.jsonl', dict(update=1, pairs=24, wins=0, score=0, pair_scores=[0]*24))
     first = _pngs(plots.plot_run(folder))
-    assert set(first) == {'strength.png', 'behavior.png', 'value.png', 'belief.png', 'optimization.png', 'performance.png'}
+    assert set(first) == {'overview.png', 'strength.png', 'behavior.png', 'value.png', 'belief.png',
+                          'optimization.png', 'performance.png'}
     assert _pngs(plots.plot_run(folder)) == first
 
 
@@ -205,3 +206,70 @@ def test_joint_chart_uses_one_fit_and_same_clock_for_both_runs(folder,monkeypatc
     monkeypatch.setattr(plots,'_save',check)
     data,_,_ = plots._training_data(folder)
     assert plots._global_elo(folder,3,data)
+
+
+def test_training_overview_new_and_old_data(folder):
+    actions = dict(free=200, forced_wait=40, play_by_mana={'ge95':[.7,60],'0_2':[0.,0]},
+                   spell_coverage=dict(sampled=10,candidates=14,empty=1,tower=2,unit=3,both=4),
+                   card_counts=dict(Fireball=dict(accepted=2,attempts=4,legal=12),
+                                    Poison=dict(accepted=0,attempts=1,legal=8),
+                                    Log=dict(accepted=1,attempts=3,legal=30),
+                                    GoblinBarrel=dict(accepted=0,attempts=0,legal=0),
+                                    Archer=dict(accepted=20,attempts=22,legal=30)))
+    _write(folder/'metrics.jsonl',
+           dict(update=1,actions=dict(play_by_mana={'lt5':[.3,12]})),
+           dict(update=2,actions=actions,league=dict(deck_wr={'xbow':.6},arch_gap=.15,
+                recent2_completed_share=.8,old_completed_share=.2),
+                learn=dict(ppo=dict(dynamics_gain_6=.4,dynamics_gain_8=.2,dyn_count_8=4))))
+    train,latest,_ = plots._training_data(folder)
+    for key, value in [('casts.heavy',2),('casts.utility',1),('casts.summon',0),
+                       ('attempt.heavy',.25),('spell_legal.Fireball',1/3),('cover.both',.4),
+                       ('deck.xbow',.6),('recent2_completed_share',.8),('ppo.dynamics_gain_8',.2)]:
+        np.testing.assert_allclose(plots._xy(train,key), [[2],[value]])
+    assert 'attempt.summon' not in train and '0_2' not in train
+    with rc_context(plots.STYLE):
+        fig = plots._overview(folder,train,latest,{},'Status',{},None)
+        assert len(fig.axes) >= 12
+        mana = fig.axes[4]
+        assert len(mana.lines)==1 and '9.5' in mana.lines[0].get_label()
+        assert '10/14' in fig.axes[9].get_title(loc='left')
+        fig.clear()
+        fig = plots._behavior(train,latest,'Status')
+        assert not any('Accepted / legal' in ax.get_title(loc='left') for ax in fig.axes)
+        fig.clear()
+
+
+def test_offline_fit_only_uses_matching_policies_and_pinned_plan(folder):
+    policies = folder/'policies'
+    policies.mkdir()
+    path = policies/'actor_u000004.npz'
+    path.write_bytes(b'fixture')
+    plan = folder/'plan.json'
+    plan.write_text(json.dumps(dict(entries={'Y4': dict(update=4,sha256=plots.digest(path))})))
+    joint = folder/'joint.json'
+    joint.write_text(json.dumps(dict(complete=True,plans=[dict(path=str(plan),sha256=plots.digest(plan))],
+        curves=[dict(id='Y',name='Y4',update=4,eq_h=1.3)],ratings={'Y4':dict(rating=101,ci95=[10,201])})))
+    assert plots._joint_points(folder,joint,4)==[(4,1.3,101,10,201)]
+    with pytest.raises(ValueError,match='one matching run'):
+        plots._joint_points(folder,joint,3)
+    path.write_bytes(b'same filename, different policy')
+    with pytest.raises(ValueError,match='one matching run'):
+        plots._joint_points(folder,joint,4)
+    plan.write_bytes(b'{}')
+    with pytest.raises(ValueError,match='plan changed'):
+        plots._joint_points(folder,joint,4)
+
+
+def test_group_redraw_uses_separate_directories(folder,monkeypatch):
+    for name in ('first','second'):
+        run = folder/'runs'/name
+        run.mkdir(parents=True)
+        _write(run/'metrics.jsonl',dict(update=1))
+    (folder/'runs'/'pending').mkdir()
+    def save(fig,output,name):
+        fig.clear()
+        return output/'plots'/name
+    monkeypatch.setattr(plots,'_save',save)
+    outputs = plots.plot_run(folder,output_dir=folder/'views')
+    assert {p.parent.parent for p in outputs} == {folder/'views'/'runs'/a for a in ('first','second')}
+    assert not list((folder/'runs').rglob('*.png'))
