@@ -4,7 +4,7 @@ import math
 
 from .env.decks import POOLS, CLASSIC6
 from .env.schema import Observation
-from .models.registry import profile_name
+from .models.registry import ACTION_FORECAST, profile_name
 from .training.auxiliary import AUX_WEIGHT_KEYS
 from .training.rollout import RolloutConfig
 
@@ -183,9 +183,14 @@ class TrainConfig:
             raise ValueError('CUDA graph training requires an eager actor')
         if self.ppg_dynamics_weight and not self.ppg_every:
             raise ValueError('PPG dynamics requires a PPG phase')
-        if self.predict_dynamics and (self.profile != 'legacy_v2' or self.bptt_steps < 8
-                                     or self.rollout_steps_per_env % self.bptt_steps or self.compile):
-            raise ValueError('Dynamics requires legacy_v2, eager or CUDA graphs and complete BPTT chunks of at least 8 steps')
+        if self.predict_dynamics:
+            if self.profile in ACTION_FORECAST and self.ppg_dynamics_weight:
+                raise ValueError('Action-conditioned Dynamics requires sampled PPO actions')
+            minimum = 16 if self.profile in ACTION_FORECAST else {'legacy_v2': 8}.get(self.profile)
+            if (minimum is None or self.bptt_steps < minimum or
+                    self.rollout_steps_per_env % self.bptt_steps or self.compile):
+                raise ValueError('Dynamics requires eager or CUDA graphs and complete BPTT chunks '
+                                 'of at least 8 (legacy_v2) or 16 (legacy_v3 and Memento) steps')
         if self.idm_weight and (self.profile != 'board_tf' or self.bptt_steps < 25
                                 or self.rollout_steps_per_env % self.bptt_steps or self.compile):
             raise ValueError('IDM requires board_tf, eager or CUDA graphs and complete BPTT chunks of at least 25 steps')
@@ -278,7 +283,7 @@ class TrainConfig:
         return bool(self.dynamics_weight or self.ppg_dynamics_weight)
 
     def targets(self):
-        return self._options('enabled_aux idm_weight dynamics_weight ppg_dynamics_weight fast_data replay_mix_frac replay_ramp_samples critic_win_loss_self_play_only '
+        return self._options('profile enabled_aux idm_weight dynamics_weight ppg_dynamics_weight fast_data replay_mix_frac replay_ramp_samples critic_win_loss_self_play_only '
                              'gae_lambda_policy gae_lambda_value gamma')
 
     def rollout(self):
