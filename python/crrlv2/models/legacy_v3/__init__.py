@@ -16,6 +16,7 @@ from ..apex import ActorBackbone, ActorOutput
 from ..apex_deploy import _geo, _pair, _xy, load_static_table
 from ..primitives import BF16, COMPENSATED, FP32, attention, precision, project, rms
 from ..recurrent_actor import _cell, _cpu_projection
+from ..recurrent_state import MEMENTO_V2
 from ..recurrent_symmetry import canonical_history, restore_history
 from ..spatial import native_terrain, splat_weights
 from ..symmetry import even_hands, sanitize_public_obs
@@ -24,13 +25,23 @@ from .parameters import PROFILE, STATE, Config, initialize, public_shapes
 
 
 class Actor(ActorBackbone):
-    def __init__(self, *, seed=0, mode=BF16, wait_bias_init=0., enabled_aux=()):
+    click_token = True
+    history_width = 160
+    memory_tasks = frozenset()
+
+    def __init__(self, *, seed=0, mode=BF16, wait_bias_init=0., enabled_aux=(), dynamics=False):
         nn.Module.__init__(self)
         self.cfg, self.mode, self.observation = Config(), mode, Observation()
         self.enabled_aux = frozenset(enabled_aux)
         if self.enabled_aux - AUX_DIMS.keys():
             raise ValueError('Unknown auxiliary head')
-        self.p = initialize(seed, self.enabled_aux, wait_bias_init)
+        self.p = initialize(seed, self.enabled_aux, wait_bias_init,
+                            memory_tasks=self.memory_tasks, history_width=self.history_width)
+        if dynamics:
+            from .forecast import Forecast
+            # Keep policy initialization and the rollout random stream identical.
+            with torch.random.fork_rng(devices=[]):
+                self.aux = nn.ModuleDict({'dynamics': Forecast(self.history_width)})
         table = load_static_table(WEIGHTS / 'static_tab_v4.npy', CONTRACT['static_tab_sha256'])
         self.register_buffer('static', torch.from_numpy(table).clamp(-4, 4).bfloat16().float())
         terrain = native_terrain(torch.from_numpy(_geo()))[..., :12].reshape(576, 12)
@@ -79,12 +90,29 @@ class Actor(ActorBackbone):
             history.append(h)
         return torch.stack(history, 1).flatten(0, 1), h
 
-    def _native(self, u, echo, state, reset, p, enabled):
+    def _summary(self, x, dv, entities, ev, coarse, current, diffs, p, lin):
+        count, groups = current[3:]
+        pooled = (groups @ entities) * count.clamp_min(1).rsqrt()
+        return torch.cat((rms(x[:, 0] + x[:, 20]), pooled.flatten(1), diffs[2]), -1)
+
+    def _planner_inputs(self, x, dv, read):
+        return (x + read[:, None]) * dv[..., None], dv
+
+    def _memory(self, context, x, fine, echo, state, reset, live, use, p, mm, lin, last):
+        history, h = self._scan(context, state['h_inv'].detach(), reset, live, p, mm)
+        return history, lin(history, 'gru/planner'), fine, dict(h_inv=h)
+
+    def _native(self, u, echo, state, reset, p, enabled, return_features):
         b, t = reset.shape
         mm = (partial(_cpu_projection, b) if t > 1 and u.device.type == 'cpu' else project)
 
         def lin(x, key):
             w = p[key]
+            if key == '4_heads/query' and x.device.type == 'cpu' and self.cfg.name in MEMENTO_V2:
+                # Keep each seat's four queries in a separate matrix. Folding
+                # batches into one GEMM gives the tail a different reduction.
+                # Older policies retain their original CPU inference arithmetic.
+                w = w.expand(len(x), -1, -1)
             compensate = (self.mode == COMPENSATED and min(w.shape) >= 64
                           and key.startswith(('1_entity/', '3_plan/', 'grid32/')))
             return mm(x, w, self.mode, compensate=compensate)
@@ -100,12 +128,15 @@ class Actor(ActorBackbone):
         live = ((u[:, 0] & 65536) != 0).view(b, t)
         use = live & ~reset & field.shift(state['ready'], live)
         hand = cards.pack_hand(u, f)
-        prev = field.shift(state['last_card'], hand.view(b, t, 4)).masked_fill(~use[..., None], 0)
+        prev = None
+        if self.click_token:
+            prev = field.shift(state['last_card'], hand.view(b, t, 4)).masked_fill(~use[..., None], 0)
+            prev = prev.flatten(0, 1)
         avail, mask = legal_masks(u)
         even = even_hands(u)
         spell = ((u[:, 176:177] >> torch.arange(12, 16, device=u.device)) & 1).bool()
         buffers = p['0_input/role'][self.roles], self.slots, self.static
-        x, dv, locations = cards.semantic(u, f, hand, prev.flatten(0, 1), echo, even, spell,
+        x, dv, locations = cards.semantic(u, f, hand, prev, echo if self.click_token else None, even, spell,
                                           buffers, lin, embedding)
         ev = ((u[:, 40:88] & 65536) != 0) & dv[:, :1]
         ids = (u[:, 40:88] & 65535).masked_fill(~ev, 0).long()
@@ -117,31 +148,37 @@ class Actor(ActorBackbone):
         values = lin(entities, 'grid32/send')
         current = field.measure(tag, weights, values, embedding)
         diffs = field.changes(state, current, use, embedding)
-        fine, entities, coarse, context = field.spatial(
+        fine, entities, coarse = field.spatial(
             x, entities, weights, locations, current, diffs, self.terrain, p, lin, self.mode)
-        history, h = self._scan(context, state['h_inv'].detach(), reset, live, p, mm)
-        x = (x + lin(history, 'gru/planner')[:, None]) * dv[..., None]
+        context = self._summary(x, dv, entities, ev, coarse, current, diffs, p, lin)
+        history, read, placement, new = self._memory(
+            context, x, fine, echo, state, reset, live, use, p, mm, lin, last)
+        x, dv = self._planner_inputs(x, dv, read)
         dec = self._planner(p, lin, self.mode, x, entities, coarse, dv, ev)
         g = dec[:, 0]
-        tiles, hand_rows = decision.placement(fine, g, dec[:, 9:13], even, mask, spell, p, lin)
+        tiles, hand_rows = decision.placement(placement, g, dec[:, 9:13], even, mask, spell, p, lin)
         actions = decision.actions(g, hand_rows, dec[:, 14:16], f, dv[:, 9:13], avail, p, lin)
         aux = {}
+        memory = rms(history) if self.memory_tasks and enabled else None
         for name in enabled:
-            logits = lin(g, 'aux/' + name)
+            logits = lin(memory if name in self.memory_tasks else g, 'aux/' + name)
             aux[name + '_logits'] = logits.unflatten(-1, (124, 5)) if name == 'opp_cycle' else logits
         out = ActorOutput(actions.masked_fill(~dv[:, :1], 0),
                           tiles.masked_fill(~dv[:, :1, None], 0), **aux)
-        new = dict(h_inv=h, hist_tag=last(tag), hist_xy=last(u[:, 192:240].masked_fill(~now[1], 0)),
-                   hist_val=last(values[..., :8]), last_card=last(hand), ready=live[:, -1].clone())
-        return out, new
+        new.update(hist_tag=last(tag), hist_xy=last(u[:, 192:240].masked_fill(~now[1], 0)),
+                   hist_val=last(values[..., :8]))
+        if self.click_token:
+            new['last_card'] = last(hand)
+        new['ready'] = live[:, -1].clone()
+        return out, new, (fine, history, g, dec[:, 9:16]) if return_features else None
 
-    def forward(self, obs, state, prev_actions, reset_mask, enabled_aux=()):
+    def forward(self, obs, state, prev_actions, reset_mask, enabled_aux=(), *, return_features=False):
         if obs.ndim != 3 or obs.shape[-1] != 3712 or obs.dtype not in (torch.int32, torch.uint32):
             raise ValueError('Expected [batch,time,3712] strict V4 player observations')
         if not obs.size(1) or reset_mask.shape != obs.shape[:2] or prev_actions.shape != (*reset_mask.shape, 7):
             raise ValueError('Invalid recurrent sequence axes')
         if not self.enabled_aux.issuperset(enabled_aux):
-            raise ValueError('Requested disabled legacy_v3 auxiliary head')
+            raise ValueError(f'Requested disabled {self.cfg.name} auxiliary head')
         echo = prev_actions.masked_fill(reset_mask[..., None], 0)
         raw = obs.flatten(0, 1).view(torch.int32)
         torch._assert_async((raw[:, 187] != 0x424F4101).all(), 'Unexpected Board packet for V4')
@@ -151,6 +188,10 @@ class Actor(ActorBackbone):
             p = getattr(self, '_rollout_weights', None)
             if p is None:
                 p = {k: self.expand_weight(k, w) for k, w in self.p.items()}
-            out, new = self._native(u, aligned.flatten(0, 1), state, reset_mask, p, enabled_aux)
+            out, new, features = self._native(u, aligned.flatten(0, 1), state, reset_mask,
+                                              p, enabled_aux, return_features)
         new.update(orientation=direction[:, -1].clone(), echo=echo[:, -1].clone())
-        return restore_history(out, u, direction).reshape(*reset_mask.shape), new
+        out = restore_history(out, u, direction).reshape(*reset_mask.shape)
+        if return_features:
+            return out, new, (*features, direction.flatten())
+        return out, new
