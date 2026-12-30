@@ -59,7 +59,7 @@ def export_actor(path, actor, *, update):
         if {k.split('.')[1] for k in heads} != actor.enabled_aux:
             raise ValueError('Unexpected board analysis heads')
     else:
-        if actor.cfg.name == 'legacy_v2':
+        if actor.cfg.name in registry.DYNAMICS:
             params = {k for k in params if not k.startswith('aux.dynamics.')}
         heads = {'aux/'+name for name in actor.enabled_aux}
         if not heads <= AUX_KEYS:
