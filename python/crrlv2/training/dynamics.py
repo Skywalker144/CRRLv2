@@ -4,15 +4,18 @@ import torch
 
 from ..env.schema import OPENING_TICKS
 from ..models.apex_deploy import _xy
-from ..models.spatial import splat_weights
+from ..models.recurrent_state import ACTION_FORECAST
+from ..models.spatial import coarse_weights, splat_weights
 
 
 HORIZONS = (2, 4, 5)
 PAIR_LIMIT = 8
+ACTION_HORIZONS = (6, 8)
+ACTION_PAIRS = 4
 
 
-def horizons(batch, seed):
-    """Choose up to eight origins per seat/chunk, including forced waits.
+def horizons(batch, seed, *, conditioned=False):
+    """Choose forecast origins per seat/chunk, including forced waits.
 
     Collector time alternates banks. An example uses the preceding observation
     for the motion baseline and cannot cross any reset, fault or terminal.
@@ -34,49 +37,70 @@ def horizons(batch, seed):
     # Separate the random stream from PPO shuffles, replay and rollout.
     gen = torch.Generator(device=tick.device)
     gen.manual_seed(int(seed.generate_state(1, dtype=np.uint64)[0]))
-    choice = torch.randint(3, tick.shape, device=tick.device, generator=gen)
-    k = torch.where(choice == 0, 2, choice + 3)
+    periods = ACTION_HORIZONS if conditioned else HORIZONS
+    choice = torch.randint(len(periods), tick.shape, device=tick.device, generator=gen)
+    k = 6 + 2*choice if conditioned else torch.where(choice == 0, 2, choice + 3)
     pos = torch.arange(length, device=tick.device)
     end = pos + k
-    # Same set of candidate origins for all three horizons.
-    ok = ((pos >= 1) & (pos + max(HORIZONS) < length) & valid &
+    # Same set of candidate origins for all horizons.
+    ok = ((pos >= 1) & (pos + max(periods) < length) & valid &
           (segment[:, (pos-1).clamp_min(0)] == segment.gather(1, end.clamp_max(length-1))))
     rank = torch.rand(tick.shape, device=tick.device, generator=gen).masked_fill(~ok, -1.)
-    keep = rank.topk(PAIR_LIMIT, 1).indices
+    if conditioned:
+        # Prefer two commands and two waits. Backfill unused places from the other
+        # stratum without duplicates. Never select by eventual command acceptance.
+        play = chunks(batch.actions[..., 0]) != 0
+        preferred = torch.zeros_like(ok)
+        for group in (play, ~play):
+            score, top = rank.masked_fill(~group, -1.).topk(ACTION_PAIRS//2, 1)
+            preferred |= torch.zeros_like(ok).scatter_(1, top, score >= 0)
+        rank = rank + 2. * preferred
+    keep = rank.topk(ACTION_PAIRS if conditioned else PAIR_LIMIT, 1).indices
     chosen = torch.zeros_like(k).scatter_(1, keep, k.masked_fill(~ok, 0).gather(1, keep))
     return chosen.view(chips, -1, rows, 2, length).transpose(2, 4).reshape(chips, ticks, rows)
 
 
 @torch.no_grad()
-def board(packed):
+def board(packed, *, coarse=False):
     """Render public V4 entity groups in seat coordinates, without row matching.
 
-    Each side has unit, projectile, area and HP mass, plus a fixed four-channel
-    code for the visible token type. No queue, hand, click or critic fields.
+    Each side has unit, projectile, area and HP mass. V2 also uses a fixed
+    four-channel type code. No queue, hand, click or critic fields.
     """
     u = packed.view(torch.int32)
     tokens = u[:, 40:88]
-    weights = splat_weights(*_xy(u[:, 192:240], (tokens & 65536) != 0))
+    splat = coarse_weights if coarse else splat_weights
+    weights = splat(*_xy(u[:, 192:240], (tokens & 65536) != 0))
     dyn = u[:, 384+40*32:3200].view(torch.bfloat16).reshape(-1, 48, 64)
-    # Deterministic type code, independent of the trainable card embeddings.
-    ids = (tokens & 65535).float()
-    code = .5 * torch.stack((ids.sin(), ids.cos(), (ids * .1).sin(), (ids * .1).cos()), -1)
-    x = torch.cat((dyn[..., 9:12].float(), dyn[..., 5:6].float(), code), -1)
+    fields = [dyn[..., 9:12].float(), dyn[..., 5:6].float()]
+    if not coarse:
+        ids = (tokens & 65535).float()
+        fields.append(.5 * torch.stack((ids.sin(), ids.cos(), (ids * .1).sin(), (ids * .1).cos()), -1))
+    x = torch.cat(fields, -1)
     own = dyn[..., :1].float()
     values = torch.cat((own * x, (1 - own) * x), -1)
-    return torch.bmm(weights, values).reshape(-1, 32, 18, 16)
+    shape = (16, 9, 8) if coarse else (32, 18, 16)
+    return torch.bmm(weights, values).reshape(-1, *shape)
 
 
 def losses(actor, features, b, count):
     length = b['reset_before'].shape[1]
-    k, row = b['dynamics_horizon'].view(-1, length).topk(PAIR_LIMIT, 1)
+    conditioned = actor.cfg.name in ACTION_FORECAST
+    limit = ACTION_PAIRS if conditioned else PAIR_LIMIT
+    k, row = b['dynamics_horizon'].view(-1, length).topk(limit, 1)
     start = (row + torch.arange(len(row), device=row.device)[:, None] * length).flatten()
     k = k.flatten()
     active = k > 0
     # Padded entries stay at the same position even at the start of a chunk.
-    pred = actor.aux['dynamics'](features, start, k)
+    head = actor.aux['dynamics']
+    if conditioned:
+        actions = b['actions'].index_select(0, start)
+        flags = b['packed'][:, 176].index_select(0, start)
+        pred = head(features, start, k, actions, flags)
+    else:
+        pred = head(features, start, k)
     indices = torch.cat((start-active.long(), start, start+k))
-    prev, now, future = board(b['packed'].index_select(0, indices)).chunk(3)
+    prev, now, future = board(b['packed'].index_select(0, indices), coarse=conditioned).chunk(3)
     target = future - now
 
     def error(x):
@@ -90,8 +114,10 @@ def losses(actor, features, b, count):
     copy = error(target)
     motion = error((now - prev) * k[:, None, None, None] - target)
     terms = dict(dynamics=mean(delta), dynamics_copy=mean(copy), dynamics_linear=mean(motion))
-    for h in HORIZONS:
-        mask = k == h
+    groups = {h: k == h for h in (ACTION_HORIZONS if conditioned else HORIZONS)}
+    if conditioned:
+        groups.update(play=active & (actions[:, 0] != 0), wait=active & (actions[:, 0] == 0))
+    for h, mask in groups.items():
         terms[f'dyn_count_{h}'] = mask.float().sum()
         terms[f'dyn_sse_{h}'] = delta.detach().masked_fill(~mask, 0.).sum()
         terms[f'dyn_copy_{h}'] = copy.masked_fill(~mask, 0.).sum()
