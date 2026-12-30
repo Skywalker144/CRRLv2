@@ -170,7 +170,7 @@ def _records(rows):
             total = sum(r['counts'][index] for r in rows)
             means[k] = sum(r[k]*r['counts'][index] for r in rows)/total if total else None
     if 'dynamics' in means:
-        for h in dynamics.HORIZONS:
+        for h in [key.removeprefix('dyn_sse_') for key in means if key.startswith('dyn_sse_')]:
             # Pool squared errors over valid pairs, not per-microbatch ratios.
             den = means.pop(f'dyn_copy_{h}')
             err = means.pop(f'dyn_sse_{h}')
