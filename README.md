@@ -2,19 +2,17 @@
 
 从随机权重开始，通过自博弈训练能在玩家视角下对战的《皇室战争》AI。
 
-**为什么速弩模型对机器人 48 局全胜，却几乎不用火球？** [研究记录](docs/RESEARCH.md)从最近两次长训出发，记录模型学会了什么、哪些判断还缺证据，以及为什么改变训练方法。
+[设计目标](docs/CRRL_Design.md) · [实验记录](docs/experiments/README.md) · [文档导航](docs/README.md) · [三轮短测](#用三轮训练跑通流程) · [本地试玩](#本地试玩)
 
-[目标与玩家视角](docs/GOAL.md) · [玩家输入设计](docs/BOARD.md) · [两种棋盘 Actor](docs/ACTOR.md) · [下一步想法](docs/IDEAS.md) · [怎么看训练图](docs/METRICS.md) · [如何比较实验](RULES.md)
+**两套模型记牌一样准，为什么棋力差这么多？** 在 [Classic6 六组对照](docs/experiments/20261230_memento_v3.md)中，Memento v2 两套配方在固定轨迹上猜中对手全部四张手牌的比例都约为 71%，直接交手时旧配方却拿到 73.41% 的得分。我们用约 5 个等效 RTX 5090 训练小时筛选方案。更长训练能达到什么水平、能否战胜熟练玩家，还得分别验证。
 
 ## 一局对战怎样变成训练数据
 
-1. [引擎](sim/src/pack_v4.hpp)从双方各自的玩家视角生成画面。[棋盘 Actor](python/crrlv2/models/board_player.py)读取延迟后的公开对象、覆盖范围和己方信息，用 LSTM 保留记忆。原有[基线](python/crrlv2/models/recurrent_actor.py)使用 GRU。先选等待、手牌或技能，选了手牌再选落点。
+1. [引擎](sim/src/pack_v4.hpp)为双方分别生成[玩家画面](docs/PROTOCOL.md)。以 [Memento v2](docs/networks/memento/README.md) 为例，每 250 ms 读取一份延迟画面，把当前局面摘要和自己上一次的点击写进 GRU。策略选择等待、手牌或技能，选了手牌再选落点。
 2. [训练联赛](python/crrlv2/training/league.py)把一半对局分给当前策略自博弈，另一半用于挑战历史版本。两组环境交错推进。只有当前策略控制的一方提供 PPO 样本。
-3. [Critic](python/crrlv2/models/critic.py)在训练时看到双方的完整手牌和队列，为未结束的片段估值。[PPO](python/crrlv2/training/ppo.py)用终局胜负形成的优势更新策略，同时训练价值、己方循环和对手卡组、循环、圣水预测。策略独立发布，实战无需 Critic 或辅助头。
+3. [Critic](python/crrlv2/models/critic.py)在训练时看到双方的完整手牌和队列，为未结束的片段估值。[PPO](python/crrlv2/training/ppo.py)用终局胜负和估值计算出的优势更新策略。各配方另选价值、记牌、算费和局面预测任务。实战只加载独立发布的策略，网页可另读分析头展示预测。
 
-参数看[基线配置](configs/baseline)，历史实验看当次运行的 `config.json`。全量卡组、Classic6 和速弩分别用 `configs/baseline`、`configs/baseline_classic6` 和 `configs/baseline_xbow`。棋盘 CNN 使用 [Classic6](configs/board_classic6/run.cfg) 或 [速弩](configs/board_xbow/run.cfg) 配置，单次预算 3 小时，沿用原有 Critic。首次使用建议从下方短测开始。
-
-[棋盘 Transformer](docs/ACTOR.md) 保留半格棋盘和 LSTM，可选 [Classic6](configs/board_tf_classic6/run.cfg) 或 [速弩](configs/board_tf_xbow/run.cfg)。混合架构另有 [Classic6 配置](configs/board_hybrid_classic6/run.cfg)。旧 3M 在配置中称为 `legacy_tf`，已发布模型沿用原标识。
+**选配置时先确认网络和配方。** [全卡组](configs/baseline)、[Classic6](configs/baseline_classic6) 和 [速弩](configs/baseline_xbow) 的默认基线仍是 `legacy_tf`。[Memento v2 默认配置](configs/actor_compare/memento_v2/run.cfg)使用恒定配方。复查旧配方 u1057 请看[当次设置](docs/experiments/20261230_memento_v3.md#两套配方差在哪)和运行目录的 `config.json`。其他网络见[设计索引](docs/networks/README.md)。
 
 ## 环境与资源
 
@@ -55,6 +53,8 @@ bash scripts/run.sh plot "$RUN"
 续训时 `--updates` 和 `--max-hours` 指本次追加预算。训练器保存未完对局、记忆和联赛进度。改了训练配方请开新目录，旧策略仍可用于对战。
 
 ## 找到实验和训练图
+
+在[实验目录](docs/experiments/README.md)按问题找结论、对照和本机路径。简短记录随 Git 保存，原始对局、模型和图片留在 `data/`。图表含义见[指标说明](docs/METRICS.md)。
 
 正式实验统一放在 `data/experiments/`。单独运行 `configs/baseline_classic6` 时，默认写到 `data/experiments/baseline_classic6/runs/main/`。多组对照放在同一实验目录，训练数据分布在 `runs/<组名>/`，共享的安排、日志与互打结果分别见 `plan.json`、`logs/` 和 `autoelo/`。配置文件在 `configs/` 下的相对层级会保留。
 
