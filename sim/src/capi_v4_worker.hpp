@@ -19,6 +19,7 @@ struct SeatV4 {
     int overflow = 0;
     bool strict = false;
     bool board = false;
+    bool visible_age = false;
 };
 
 #include "oracle_v4.hpp"
@@ -235,6 +236,7 @@ inline void write_row_v4(const CrSimV2Tables& ct, WorkerWorkspaceV2& ws, EnvInst
                  ability && h != 0, priv, drop, h, idle, out.packed_u32 + r * core_v4};
         v.strict = strict;
         v.board = (out.flags & CRSIM_V4_BOARD) != 0;
+        v.visible_age = (out.flags & CRSIM_V4_VISIBLE_AGE) != 0;
         write_seat_v4(v, *ws.ghost_scratch[0], ws.trace.get(),
                       out.oracle_mode ? out.oracle_u32 + r * dense_v4 : nullptr,
                       stats, out.out_stats != nullptr, inject ? &out : nullptr);
