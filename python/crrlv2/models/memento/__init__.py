@@ -26,12 +26,13 @@ def state_spec(name):
         raise ValueError(f'Unknown Memento profile {name}')
     # Match forward's key order so a sequence starting at reset can replay the
     # same graph as a continuation (the signature includes ordered keys).
-    hidden = ([V2_WIDTH], torch.float32) if name in MEMENTO_V2 else legacy_v3.STATE['h_inv']
+    hidden = ([V2_WIDTH], torch.float32) if name in MEMENTO_V2 or name == 'memento_v3' else legacy_v3.STATE['h_inv']
     spec = dict(h_inv=hidden, hand_keys=([7, 192], torch.float32),
                 site_keys=([576, 32], torch.float32))
     if name == 'memento_lstm':
         spec['cell'] = ([160], torch.float32)
-    for key in ('hist_tag', 'hist_xy', 'hist_val', 'ready', 'orientation', 'echo'):
+    snapshot = () if name == 'memento_v3' else ('hist_tag', 'hist_xy', 'hist_val')
+    for key in (*snapshot, 'ready', 'orientation', 'echo'):
         spec[key] = legacy_v3.STATE[key]
     return spec
 
@@ -43,6 +44,9 @@ def public_shapes(name):
         'memory/slot': (7, 32), 'memory/row': (32, 16), 'memory/col': (18, 16),
         'memory/action': (192 + 32 + 32 + 32, 128),
     })
+    if name == 'memento_v3':
+        from .v3 import unified_shapes
+        return unified_shapes(shapes)
     if name in MEMENTO_V2:
         from .v2 import MEMORY_SHAPES
         return {**shapes, **MEMORY_SHAPES}
@@ -74,19 +78,24 @@ class Actor(legacy_v3.Actor):
     def __init__(self, name, *, seed=0, **kwargs):
         super().__init__(seed=seed, **kwargs)
         self.cfg = Config(name)
+        shapes = public_shapes(name)
         for k in list(self.p):
-            if k.startswith('gru/'):
+            if not k.startswith('aux/') and (k not in shapes or self.p[k].shape != shapes[k]):
                 del self.p[k]
         rng = np.random.Generator(np.random.PCG64(seed).jumped(2))
-        for k, shape in public_shapes(name).items():
+        for k, shape in shapes.items():
             if k in self.p:
                 continue
             if k == 'memory/bias':
                 value = torch.zeros(shape)
+            elif len(shape) == 1:
+                value = torch.ones(shape)
             else:
                 std = (1. if k in ('memory/slot', 'memory/row', 'memory/col',
-                                   'memory/query', 'memory/region')
+                                   'memory/query', 'memory/region', 'memory/summary')
                        else (.25 if k == 'memory/planner' else .5) / math.sqrt(shape[0]))
+                if k.startswith('3_plan/') and k.endswith(('/qkv', '/gate_up')):
+                    std = 1. / math.sqrt(shape[0])
                 value = torch.from_numpy(rng.standard_normal(shape, dtype=np.float32) * np.float32(std))
             self.p[k] = nn.Parameter(value)
 
