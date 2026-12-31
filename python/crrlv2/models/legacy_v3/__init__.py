@@ -26,6 +26,7 @@ from .parameters import PROFILE, STATE, Config, initialize, public_shapes
 
 class Actor(ActorBackbone):
     click_token = True
+    visible_age = False
     history_width = 160
     memory_tasks = frozenset()
 
@@ -102,13 +103,36 @@ class Actor(ActorBackbone):
         history, h = self._scan(context, state['h_inv'].detach(), reset, live, p, mm)
         return history, lin(history, 'gru/planner'), fine, dict(h_inv=h)
 
+    def _scene(self, u, f, x, dv, locations, state, use, p, lin, embedding, last):
+        ev = ((u[:, 40:88] & 65536) != 0) & dv[:, :1]
+        ids = (u[:, 40:88] & 65535).masked_fill(~ev, 0).long()
+        now = _xy(u[:, 192:240], ev)
+        inputs = torch.cat((f[:, 40:88], self.static[ids], embedding(ids)), -1)
+        entities = self._entities(inputs, now, ev, p, lin)
+        weights = splat_weights(*now)
+        tag = field.tags(ids, f[:, 40:88], ev, now[1])
+        values = lin(entities, 'grid32/send')
+        current = field.measure(tag, weights, values, embedding)
+        diffs = field.changes(state, current, use, embedding)
+        fine, entities, coarse = field.spatial(
+            x, entities, weights, locations, current, diffs, self.terrain, p, lin, self.mode)
+        context = self._summary(x, dv, entities, ev, coarse, current, diffs, p, lin)
+        previous = dict(hist_tag=last(tag), hist_xy=last(u[:, 192:240].masked_fill(~now[1], 0)),
+                        hist_val=last(values[..., :8]))
+        return x, dv, context, fine, (entities, coarse, ev), previous
+
+    def _decision(self, x, dv, read, detail, p, lin):
+        entities, coarse, ev = detail
+        x, dv = self._planner_inputs(x, dv, read)
+        return self._planner(p, lin, self.mode, x, entities, coarse, dv, ev)
+
     def _native(self, u, echo, state, reset, p, enabled, return_features):
         b, t = reset.shape
         mm = (partial(_cpu_projection, b) if t > 1 and u.device.type == 'cpu' else project)
 
         def lin(x, key):
             w = p[key]
-            if key == '4_heads/query' and x.device.type == 'cpu' and self.cfg.name in MEMENTO_V2:
+            if key == '4_heads/query' and x.device.type == 'cpu' and (self.cfg.name in MEMENTO_V2 or self.visible_age):
                 # Keep each seat's four queries in a separate matrix. Folding
                 # batches into one GEMM gives the tail a different reduction.
                 # Older policies retain their original CPU inference arithmetic.
@@ -138,23 +162,11 @@ class Actor(ActorBackbone):
         buffers = p['0_input/role'][self.roles], self.slots, self.static
         x, dv, locations = cards.semantic(u, f, hand, prev, echo if self.click_token else None, even, spell,
                                           buffers, lin, embedding)
-        ev = ((u[:, 40:88] & 65536) != 0) & dv[:, :1]
-        ids = (u[:, 40:88] & 65535).masked_fill(~ev, 0).long()
-        now = _xy(u[:, 192:240], ev)
-        inputs = torch.cat((f[:, 40:88], self.static[ids], embedding(ids)), -1)
-        entities = self._entities(inputs, now, ev, p, lin)
-        weights = splat_weights(*now)
-        tag = field.tags(ids, f[:, 40:88], ev, now[1])
-        values = lin(entities, 'grid32/send')
-        current = field.measure(tag, weights, values, embedding)
-        diffs = field.changes(state, current, use, embedding)
-        fine, entities, coarse = field.spatial(
-            x, entities, weights, locations, current, diffs, self.terrain, p, lin, self.mode)
-        context = self._summary(x, dv, entities, ev, coarse, current, diffs, p, lin)
+        x, dv, context, fine, detail, previous = self._scene(
+            u, f, x, dv, locations, state, use, p, lin, embedding, last)
         history, read, placement, new = self._memory(
             context, x, fine, echo, state, reset, live, use, p, mm, lin, last)
-        x, dv = self._planner_inputs(x, dv, read)
-        dec = self._planner(p, lin, self.mode, x, entities, coarse, dv, ev)
+        dec = self._decision(x, dv, read, detail, p, lin)
         g = dec[:, 0]
         tiles, hand_rows = decision.placement(placement, g, dec[:, 9:13], even, mask, spell, p, lin)
         actions = decision.actions(g, hand_rows, dec[:, 14:16], f, dv[:, 9:13], avail, p, lin)
@@ -165,8 +177,7 @@ class Actor(ActorBackbone):
             aux[name + '_logits'] = logits.unflatten(-1, (124, 5)) if name == 'opp_cycle' else logits
         out = ActorOutput(actions.masked_fill(~dv[:, :1], 0),
                           tiles.masked_fill(~dv[:, :1, None], 0), **aux)
-        new.update(hist_tag=last(tag), hist_xy=last(u[:, 192:240].masked_fill(~now[1], 0)),
-                   hist_val=last(values[..., :8]))
+        new.update(previous)
         if self.click_token:
             new['last_card'] = last(hand)
         new['ready'] = live[:, -1].clone()
@@ -182,7 +193,7 @@ class Actor(ActorBackbone):
         echo = prev_actions.masked_fill(reset_mask[..., None], 0)
         raw = obs.flatten(0, 1).view(torch.int32)
         torch._assert_async((raw[:, 187] != 0x424F4101).all(), 'Unexpected Board packet for V4')
-        u = sanitize_public_obs(raw)
+        u = sanitize_public_obs(raw, visible_age=self.visible_age)
         u, aligned, direction = canonical_history(u, echo, reset_mask, state['orientation'])
         with precision(self.mode):
             p = getattr(self, '_rollout_weights', None)
