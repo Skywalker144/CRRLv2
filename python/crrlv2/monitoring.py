@@ -155,7 +155,9 @@ def fixed_probe(cfg, actor, critic):
     rng = np.random.default_rng(seed)
     device = next(actor.parameters()).device
     delay = OpeningReaction()
-    board_delay = OpeningReaction() if registry.is_board(actor) else None
+    is_board = registry.is_board(actor)
+    visible_age = registry.uses_visible_age(actor)
+    board_delay = OpeningReaction() if is_board or visible_age else None
     board = None
     labels = BeliefDelay(n//2)
     lane = heuristic_bot.DelayedLane(2*n)
@@ -178,7 +180,7 @@ def fixed_probe(cfg, actor, critic):
             # observes the very same public time through a separate delay.
             actor_words = frame.packed
             if board_delay is not None:
-                board = env.pack_v4(board=True, out=board)
+                board = env.pack_v4(board=is_board, visible_age=visible_age, out=board)
                 if board.fault[active].any():
                     raise RuntimeError('Fixed probe board observation fault')
                 actor_words = board_delay.push(board.packed).packed
@@ -218,7 +220,7 @@ def fixed_probe(cfg, actor, critic):
             z = values.win_loss.reshape(n,-1)
             data = dict(valid=valid,tick=obs[...,177],rate=(obs[...,384] & -65536).view(torch.float32)*3,
                         critic_value=torch.cat([v,-v]),outcome=torch.cat([z,-z]).sigmoid(),**targets)
-            if board_delay is not None:
+            if is_board:
                 data.update(_centerline(raw, obs, temperatures(cfg.eval_temperature)[2]))
             if raw.value_logits is not None:
                 data['value'] = expectation(raw.value_logits.float()).clamp(-1,1)
