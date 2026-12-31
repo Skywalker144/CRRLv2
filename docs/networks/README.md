@@ -1,6 +1,8 @@
 # Actor 网络设计索引
 
-按设计轮次查阅原始任务、网页提案和本地实现说明。横向比较同一系列时，可以从下面的表格直接跳到各版定稿。
+查正在比较的网络，先读 [Memento 各版数据流](memento/README.md)和[六组实测](../experiments/20261230_memento_v3.md)。查早期空间表征，读 [Board 网络](board/README.md)与[棋盘输入](board/INPUT.md)。查代码入口，见[模型注册](../../python/crrlv2/models/registry.py)。
+
+下面按当时的设计轮次整理。`v1/`、`v2/`、`v3/` 是多组网络的三轮设计稿。后来从 Legacy v3 演进出的 Memento 有独立的版本号，均收在 `memento/`。
 
 | 系列 | [第一轮](v1/README.md) | [第二轮](v2/README.md) | [第三轮](v3/README.md) | 后续 |
 |---|---|---|---|---|
@@ -11,7 +13,7 @@
 
 ## 查设计依据
 
-- [早期棋盘网络](../ACTOR.md)记录 Board 系列的公开输入、空间坐标和策略头。[公开棋盘协议](../BOARD.md)说明字段的可见性。
+- [Memento 研究题与原答](memento/research/README.md)包含记忆、探索、动力学、实验设计和自主组牌的候选思路。实现情况以[代码](../../python/crrlv2/models/memento/)为准。
 - [第一轮实测](v2/HISTORY.md)是第二轮的设计依据。[第二轮任务](v2/BRIEF.md)与[接口约定](v2/CONTRACT.md)保留了当时的协作分工。
 - 网页原稿和本地定稿分开存放。网页提案包括 [Legacy v2](v2/designs/legacy_v2_web.md)、[Astra v3](v3/designs/astra_v3_web.md) 和 [Legacy v3](v3/designs/legacy_v3_web.md)。第三轮原文件 `Astra-v3.md`、`Legacy-v3.md` 各自与同名系列的 `*_web.md` 逐字节相同，归档时各保留一份。
 
