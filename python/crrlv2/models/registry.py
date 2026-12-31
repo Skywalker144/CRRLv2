@@ -28,6 +28,10 @@ def is_board(profile):
     return profile_name(profile) in BOARD_PROFILES
 
 
+def uses_visible_age(profile):
+    return profile_name(profile) == 'memento_v3'
+
+
 def build(profile, *, observation=None, idm=False, dynamics=False, **kwargs):
     if observation is not None and observation != A1:
         raise ValueError("Expected Player View with 20 command ticks and 5 reaction ticks")
@@ -36,6 +40,9 @@ def build(profile, *, observation=None, idm=False, dynamics=False, **kwargs):
         raise ValueError('IDM requires board_tf')
     if dynamics and profile not in DYNAMICS:
         raise ValueError('Dynamics requires a supported Legacy or Memento actor')
+    if uses_visible_age(profile):
+        from .memento.v3 import Actor
+        return Actor(profile, dynamics=dynamics, **kwargs)
     if profile in MEMENTO_V2:
         from .memento.v2 import Actor
         return Actor(profile, dynamics=dynamics, **kwargs)
@@ -142,6 +149,8 @@ def layout_digest(model, *, click_feedback=None, version=None):
         spec['semantics'] = ('strict-d20-r5-open80-memento-attention-v2' if name in MEMENTO_V2
                              else 'strict-d20-r5-open80-memento-sampled-action-v1')
         spec['state_types'] = {k: str(dtype) for k, (_, dtype) in state_spec(name).items()}
+        if uses_visible_age(name):
+            spec['semantics'] = 'strict-d20-r5-open80-memento-unified-v3-visible-age-v1'
     if name == 'legacy_v3':
         from .legacy_v3 import STATE
         spec['semantics'] = 'strict-d20-r5-open80-eight-card-delta-v1'
