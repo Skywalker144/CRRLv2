@@ -17,7 +17,7 @@ VARIANTS = tuple(n for n in ('astra', 'gemini', 'claude', 'sky',
                  if (Path(__file__).parent / n / '__init__.py').is_file())
 BOARD_PROFILES = ('board_cnn', 'board_hybrid', 'board_tf', 'board_tf_v2') + VARIANTS
 MEMENTO_V2 = ('memento_v2', 'memento_v2_plan')
-MEMENTO = ('memento_gru', 'memento_lstm') + MEMENTO_V2
+MEMENTO = ('memento_gru', 'memento_lstm') + MEMENTO_V2 + ('memento_v3',)
 ACTION_FORECAST = ('legacy_v3',) + MEMENTO
 PROFILES = tuple(GRU_WIDTHS) + ACTION_FORECAST + BOARD_PROFILES
 
