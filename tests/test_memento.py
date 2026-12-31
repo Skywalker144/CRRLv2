@@ -46,7 +46,9 @@ def test_same_ppo_recipe_and_shared_initialization():
         assert not registry.is_board(name)
         assert ('cell' in registry.state_schema(name)) == (name == 'memento_lstm')
         actors.append(actor)
-    a, b, v2, plan = actors
+    a, b, v2, plan, v3 = actors
+    assert "hist_val" not in registry.state_schema(v3)
+    assert registry.layout_digest(v3) != registry.layout_digest(v2)
     assert registry.state_schema(plan) == registry.state_schema(v2)
     assert registry.layout_digest(plan) != registry.layout_digest(v2)
     for key in registry.public_parameter_keys(v2):
