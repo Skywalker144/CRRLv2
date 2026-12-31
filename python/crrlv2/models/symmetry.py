@@ -35,7 +35,10 @@ def _public(u):
     return out
 
 
-def sanitize_public_obs(packed):
+VISIBLE_AGE = 0x56495301
+
+
+def sanitize_public_obs(packed, *, visible_age=False):
     """Reject privileged or unmarked packets before orientation and decoding."""
     u = _public(packed.view(torch.int32))
     torch._assert_async(((u[:,178] & (1 << 20)) != 0).all(), 'Expected native Player View')
@@ -46,12 +49,17 @@ def sanitize_public_obs(packed):
     u[:,240:336] = -1
     u[:,342:366] = -1
     u[:,40:88] &= (1 << 19) - 1
+    if visible_age:
+        raw = packed.view(torch.int32)
+        valid = (raw[:, 187:188] == VISIBLE_AGE) & ((u[:, 46:88] & 65536) != 0)
+        u[:, 46:88] |= (raw[:, 46:88] & (4095 << 19)).masked_fill(~valid, 0)
     return u.view(packed.dtype)
 
 
 def mirror_public(packed):
     u = packed.view(torch.int32)
     v = _public(u)
+    v[:, 187] = (u[:, 187] == VISIBLE_AGE).int() * VISIBLE_AGE
     v[:, 179:185] = _towers(u[:, 179:185])
     v[:, 192:240] = _world(u[:, 192:240])
     v[:, 192:198] = _towers(v[:, 192:198])
