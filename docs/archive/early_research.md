@@ -1,6 +1,6 @@
 # 早期自主研究记录
 
-本文保留当时的假设、实验与反例。文中的计划、授权、PID 和命令仅供历史复查。近期实验见[实验索引](../RESEARCH.md)。
+本文保留当时的假设、实验与反例。文中的计划、授权、PID 和命令仅供历史复查。近期实验见[实验索引](../experiments/README.md)。
 
 下文按时间保留研究历史。早期自主研究流程、排期、配方和训练路径均已退役，旧实验目录已清理。引用的路径可能已失效。
 
@@ -786,7 +786,7 @@ Codex 对全部 2,700 轮日志、缓存对局与 u900 断点进行了只读审�
 
 ## `rs_3m_gru` 落地、双机速度校准与方案 A（速弩 1v1 `10M vs 3M`）启动（2026-12-23 19:18）
 
-- **战略定调**：经人类与 Gemini/Codex 盲审一致确认，暂时搁置 CR-Kata 外挂对照，双机全投入 Strict Human-S0，先在速弩 1v1 上按**等帧数 + 等 5090 墙钟**双口径实测 `rs_10m_gru (11.14M)` vs `rs_3m_gru (3.02M)` Scaling Law，并新建 [docs/NEXT_GOALS.md](../IDEAS.md) 记录后续研究构想（含反事实双方停手物理辅助任务、正弦周期熵、`FirstLight-Zero` 借鉴项等）。
+- **战略定调**：经人类与 Gemini/Codex 盲审一致确认，暂时搁置 CR-Kata 外挂对照，双机全投入 Strict Human-S0，先在速弩 1v1 上按**等帧数 + 等 5090 墙钟**双口径实测 `rs_10m_gru (11.14M)` vs `rs_3m_gru (3.02M)` Scaling Law，并新建 [docs/NEXT_GOALS.md](20261225_ideas.md) 记录后续研究构想（含反事实双方停手物理辅助任务、正弦周期熵、`FirstLight-Zero` 借鉴项等）。
 - **代码交付与验收（`c826a74`，`source_sha256 = 11b0e566...`）**：
   - 新增 `rs_3m_gru`（`d=192, ent_L=2, plan_L=2, grid32=64, gru=160, c_tile=16`，部署 `3,023,549` / 含辅助头 `3,089,469`），15/15 既有 profile 布局与输出 0 漂移；
   - `probes.py` 新增 `--pool fixed --deck <deck>` 支持固定卡组 8 选 4 手牌循环探针与 `macro` 清零对决；`health.py` / `trainer.py` 新增轻量 `actions.play_by_card` 分卡出牌与出牌圣水统计；
