@@ -107,7 +107,7 @@ class _Bank:
 
     def pack_public(self):
         return self.env.pack_v4(layout=2, n_chip=4, first_side=self.owner.sides,
-                                board=self.owner.board, out=self.public)
+                                board=self.owner.board, visible_age=self.owner.visible_age, out=self.public)
 
     def _prepare(self):
         # Do not touch Reaction, terminal metadata or league state here.
@@ -187,6 +187,7 @@ class Collector:
         self.league, self.clocks = league, clocks
         self.actor, self.critic, self.cfg = actor, critic, cfg
         self.board = registry.is_board(actor)
+        self.visible_age = registry.uses_visible_age(actor)
         self.device = next(actor.parameters()).device
         if self.device.type != 'cuda' or next(critic.parameters()).device != self.device:
             raise ValueError('Actor and Critic must reside on the same CUDA device')
