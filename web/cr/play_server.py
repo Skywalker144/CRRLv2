@@ -64,9 +64,10 @@ class View:
             raise RuntimeError(f'snapshot rc={rc} {battle.lib.crsim_v2_last_error()!r}')
         return json.loads(self.buf.value)
 
-    def strict(self, battle, seat, *, board=False):
+    def strict(self, battle, seat, *, board=False, visible_age=False):
         words = np.empty(STRIDE_U32,np.uint32)
-        if self.fn(battle.ptr,seat,3 if board else 2,words.ctypes.data,words.nbytes) != words.nbytes:
+        mode = 4 if visible_age else (3 if board else 2)
+        if self.fn(battle.ptr,seat,mode,words.ctypes.data,words.nbytes) != words.nbytes:
             raise RuntimeError('Strict public observation failed')
         return words
 
@@ -266,7 +267,8 @@ class Match:
     def _predict(self, analyze=False):
         # Prepare exactly one pre-submit forward. Polls never consume memory, time or RNG.
         delay = copy(self.delay)
-        packet = self.view.strict(self.battle,self.ai,board=registry.is_board(self.actor.model))
+        packet = self.view.strict(self.battle, self.ai, board=registry.is_board(self.actor.model),
+                                  visible_age=registry.uses_visible_age(self.actor.model))
         words = delay.push(packet[None]).packed
         then = time.perf_counter()
         heads = self.actor.model.enabled_aux if analyze else frozenset()
