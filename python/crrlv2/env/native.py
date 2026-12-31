@@ -37,7 +37,8 @@ class CrSimVecEnvV2(_VecEnv):
                              strict_human_obs=strict_human_obs, **kwargs)
 
     def _begin_v4(self, *, include_privileged=False, strict_human_obs=None,
-                  stepped, layout=0, n_chip=1, first_side=None, out=None, board=False):
+                  stepped, layout=0, n_chip=1, first_side=None, out=None, board=False,
+                  visible_age=False):
         if type(include_privileged) is not bool:
             raise ValueError("include_privileged must be boolean")
         strict = not include_privileged
@@ -45,9 +46,13 @@ class CrSimVecEnvV2(_VecEnv):
             raise ValueError("Player View is mandatory for public packets")
         if type(board) is not bool or (board and not strict):
             raise ValueError("Board packets require a public player view")
+        if type(visible_age) is not bool or (visible_age and (not strict or board)):
+            raise ValueError("Visible ages require a public entity packet")
         batch = super()._begin_v4(stepped=stepped, layout=layout, n_chip=n_chip, first_side=first_side,
                                   out=out, include_privileged=include_privileged, strict_human_obs=strict,
                                   oracle_mode=0)
         if board:
             batch.c_out.flags |= 1 << 6
+        if visible_age:
+            batch.c_out.flags |= 1 << 7
         return batch
