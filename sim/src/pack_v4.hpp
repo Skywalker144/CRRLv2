@@ -305,6 +305,7 @@ struct Writer {
             w[178] = (w[178] & 3u) | (1u << 20); // native strict selection marker
             std::fill(w + 366, w + 384, 0u);
         } else opponent_history();
+        if (seat.visible_age && seat.strict && !seat.board) w[187] = 0x56495301u;
         if (!seat.board) entities();
         global();
         if (seat.board) board_entities();
