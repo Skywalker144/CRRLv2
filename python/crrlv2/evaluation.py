@@ -44,12 +44,13 @@ def packet_protocol(profiles):
     return {'actor_input': 'board-public-v1'} if True in kinds else {}
 
 
-def _step(env, batch, frame, wire, active, *, board=False):
+def _step(env, batch, frame, wire, active, *, board=False, visible_age=False):
     n = len(active)
     eligible = legal_intents(frame.packed, *wire.reshape(-1, 2).T).reshape(2, n).T
     if ((wire[:, active, 0] != 0) & ~eligible[active].T).any():
         raise RuntimeError('Intent outside the consumed delayed mask')
-    env.step_v4(*(wire[s,:,k] for s in range(2) for k in range(2)), out=batch, board=board)
+    env.step_v4(*(wire[s,:,k] for s in range(2) for k in range(2)), out=batch,
+                board=board, visible_age=visible_age)
     stale = stale_rejections(eligible, batch.accepted, batch.fault)
     rejected = (batch.accepted == 0) & ~stale
     if batch.fault[active].any() or rejected[active].any():
@@ -121,7 +122,8 @@ def play(env, records, actors, temps):
     env.reset()
     delay = OpeningReaction()
     board = bool(packet_protocol(a.model.cfg.name for a in actors))
-    batch = env.pack_v4(board=board)
+    visible_age = any(registry.uses_visible_age(a.model) for a in actors)
+    batch = env.pack_v4(board=board, visible_age=visible_age)
     if batch.fault.any():
         raise RuntimeError('Initial observation fault')
     for pair in range(0, n, 2):
@@ -151,7 +153,7 @@ def play(env, records, actors, temps):
             memory.commit(model,u,ix,state,intent)
         active = ~done
         wire = np.stack((slots, tiles), -1).reshape(2, n, 2)
-        stale = _step(env, batch, frame, wire, active, board=board)
+        stale = _step(env, batch, frame, wire, active, board=board, visible_age=visible_age)
         for i, s in np.argwhere(active[:, None] & stale):
             records[i]['plays'][s] -= 1
             records[i]['stale_rejected'] = records[i].get('stale_rejected', 0) + 1
@@ -538,7 +540,7 @@ class InferencePool:
         return wire
 
 
-def _bank(env, jobs, complete, board=False):
+def _bank(env, jobs, complete, board=False, *, visible_age=False):
     """Each row owns one current and one staged game. Terminal metadata is old,
     while the returned packet and state hash already belong to the staged game.
     """
@@ -578,7 +580,7 @@ def _bank(env, jobs, complete, board=False):
     for i,job in enumerate(current):
         begin(i,job)
     staged = [stage(i) for i in range(n)]
-    batch = env.pack_v4(board=board)
+    batch = env.pack_v4(board=board, visible_age=visible_age)
     if batch.fault.any():
         raise RuntimeError('Initial observation fault')
     left = len(jobs)
@@ -588,7 +590,7 @@ def _bank(env, jobs, complete, board=False):
         plays += wire[:,:,0] != 0
         keys[:,2] += 1
         live = owners[:n] >= 0
-        stale = _step(env, batch, frame, wire, live, board=board)
+        stale = _step(env, batch, frame, wire, live, board=board, visible_age=visible_age)
         plays -= stale.T
         stale_counts += stale.T
         slots = wire[:,:,0]
@@ -670,6 +672,7 @@ def _anchor_matches(cfg, path, expected, update):
     protocol = match_protocol(views)
     protocol.update(packet_protocol([cfg.profile, *(p['architecture'] for p in policies)]))
     board = 'actor_input' in protocol
+    visible_age = any(registry.uses_visible_age(p['architecture']) for p in policies)
     filters = {key: cfg.pool not in ('fixed','classic6') if getattr(cfg,key) is None
                else getattr(cfg,key) for key in ('exclude7','exclude8')}
     rng = np.random.default_rng(cfg.eval_seed)
@@ -694,9 +697,9 @@ def _anchor_matches(cfg, path, expected, update):
             n = len(block)
             with vector(n, workers=min(16,n), seed=cfg.eval_seed,
                         command_delay_ticks=views[0].command_delay_ticks) as env:
-                bank = _bank(env, block, complete, board)
+                bank = _bank(env, block, complete, board, visible_age=visible_age)
                 lane = heuristic_bot.DelayedLane(2*n) if bot else None
-                lane_delay = OpeningReaction() if bot and board else None
+                lane_delay = OpeningReaction() if bot and (board or visible_age) else None
                 public = None
                 state = next(bank)
                 while state is not None:
@@ -742,10 +745,10 @@ def _anchor_matches(cfg, path, expected, update):
     return row
 
 
-def _series(env, queue, complete, board):
+def _series(env, queue, complete, board, visible_age=False):
     # Only this bank drains at a cohort boundary. Its peer can keep stepping.
     for chunk in queue:
-        yield from _bank(env,chunk,complete,board)
+        yield from _bank(env,chunk,complete,board,visible_age=visible_age)
 
 
 @torch.inference_mode()
@@ -763,7 +766,9 @@ def play_pooled(entries, jobs, settings, complete, stopping=None):
         if 'architecture' in entry:
             return entry['architecture']
         return json.loads(Path(entry['path']).with_suffix('.json').read_bytes())['profile']
-    board = bool(packet_protocol(architecture(e) for e in entries))
+    profiles = [architecture(e) for e in entries]
+    board = bool(packet_protocol(profiles))
+    visible_age = any(map(registry.uses_visible_age, profiles))
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         pool = InferencePool(entries,{'recurrent_cuda_graphs':True, **settings})
@@ -792,7 +797,7 @@ def play_pooled(entries, jobs, settings, complete, stopping=None):
                 for i,(q,n) in enumerate(zip(queues,sizes)):
                     env = stack.enter_context(vector(n,workers=min(n,(workers+i)//nb),
                         seed=settings['seed'],command_delay_ticks=protocol['command_delay_ticks']))
-                    bank = _series(env,q,complete,board)
+                    bank = _series(env,q,complete,board,visible_age)
                     pending.append((bank,None))
                 if nb == 1:
                     state = next(bank)
