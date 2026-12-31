@@ -19,8 +19,8 @@ def tags(ids, dyn, valid, located):
     return word.masked_fill(~valid, 0)
 
 
-def measure(tag, weights, values, embedding):
-    """Return spatial mass and enemy type sums using the *current* embedding table."""
+def raster(tag, weights, values):
+    """Current public frame only. V3 uses no cross-frame grid differences."""
     category = (tag >> 12) & 3
     non_tower = (tag != 0) & (category != 3)
     friendly = ((tag >> 11) & 1).bool()
@@ -29,6 +29,15 @@ def measure(tag, weights, values, embedding):
                          non_tower & (category == 2), deploying), -1)
     sides = torch.cat((masks & friendly[..., None], masks & ~friendly[..., None]), -1)
     density, field = (weights @ torch.cat((sides.float(), values), -1)).split((8, values.size(2)), 2)
+    return density, field
+
+
+def measure(tag, weights, values, embedding):
+    """Return spatial mass and enemy type sums using the *current* embedding table."""
+    density, field = raster(tag, weights, values)
+    non_tower = (tag != 0) & (((tag >> 12) & 3) != 3)
+    friendly = ((tag >> 11) & 1).bool()
+    deploying = ((tag >> 14) & 1).bool() & non_tower
     groups = torch.stack((non_tower & ~friendly, deploying & ~friendly), 1).float()
     phi = F.layer_norm(embedding((tag & 2047).long())[..., :63], (63,))
     types = groups @ F.pad(phi, (1, 0), value=1.)
@@ -68,10 +77,9 @@ def _pool(x, h, w):
 
 def spatial(x, entities, weights, locations, current, diffs, terrain, p, lin, mode):
     r, field = current[:2]
-    dr, de = diffs[:2]
     aux = splat_weights(*locations) @ lin(rms(x[:, 14:21]), 'grid32/aux')
     local = aux + lin(terrain, 'grid32/geo')
-    inp = torch.cat((field, local, r, dr, de), -1)
+    inp = torch.cat((field, local, r, *diffs[:2]), -1)
     fine = F.silu(lin(inp, 'grid32/input')).unflatten(1, (32, 18))
     coarse = F.silu(lin(_pool(fine, 2, 2), 'grid32/down'))
     coarse = _residual(coarse, p['grid32/d1/conv'], mode)
