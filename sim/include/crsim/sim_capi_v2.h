@@ -510,6 +510,9 @@ CRSIM_V2_API uint64_t crsim_v2_vecenv_get_env_state_hash(
 #define CRSIM_V4_STRICT_HUMAN (1u << 5)
 // bit6 requests Board v1 in the same transport. Only valid with bit5.
 #define CRSIM_V4_BOARD (1u << 6)
+// Optional strict entity view. Bits 19..30 of non-tower entity headers
+// contain consecutive visible ticks (0 = unknown, 1 = first visible tick).
+#define CRSIM_V4_VISIBLE_AGE (1u << 7)
 typedef struct CrSimV4Out {
     uint32_t struct_size, schema_major, schema_minor, layout;
     uint32_t n_env, n_chip, flags, oracle_mode;
