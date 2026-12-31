@@ -542,6 +542,15 @@
                 const Position pos = center(g);
                 w[192+slot] = pos.word();
                 token(40 + slot, offset + g.row + 256, human_features(g, slot), pos.flags());
+                // Match only the visible type, side and position on this seat.
+                // Never use a spawn time, cast record or engine object ID.
+                if (seat.visible_age && slot >= 6) {
+                    const auto& hist = seat.env.history.view[self];
+                    if (hist.now == st.tick) {
+                        const int age = hist.age(offset + g.row, g.side, g.total_x, g.total_y);
+                        w[40+slot] |= unsigned(std::clamp(age, 0, 4095)) << 19;
+                    }
+                }
                 continue;
             }
             const int target = g.mixed ? 0 : set.target_plus1(g.target);
