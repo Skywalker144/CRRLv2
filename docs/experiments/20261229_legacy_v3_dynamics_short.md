@@ -9,4 +9,4 @@
 
 **用了出牌信息吗？** 单看 2,307 个出牌时刻，合并两个预测时距。使用实际动作时，误差比把动作替换成等待低 24.91%，比打乱出牌低 35.79%。这能说明预测头使用了动作信息，仍不足以说明它能分清相邻一格的落点。是否改善棋力需要另做[等时互打](20261231_v2_value_dynamics.md)。
 
-**复查**　训练种子 642，探针从 38301 开始。`data/experiments/20261229_legacy_v3_dynamics_short/results/` 下 `training.json` 的 `timing` 与 `probe-u52.json` 的 `reactive → 6/8 → all`、`reactive → both → play`。[预测目标](../../python/crrlv2/training/dynamics.py) · [实验索引](README.md)
+**复查**　训练种子 642，探针从 38301 开始。`data/experiments/20261229_legacy_v3_dynamics_short/results/` 下 `training.json` 的 `timing` 与 `probe-u52.json` 的 `reactive → 6/8 → all`、`reactive → both → play`。[预测目标](../../python/crrl/training/dynamics.py) · [实验索引](README.md)
