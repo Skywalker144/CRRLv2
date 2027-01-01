@@ -203,7 +203,8 @@ def _records(rows):
                 means['win_loss'] = None
             means['outcome_label_fraction'] = float(counts[1]/max(counts[0],1))
     names = dict(pg='policy_loss', k3='mean_accepted_policy_kl', z='z_loss',
-                 magnet='emagnet_kl',h_gate='wait_entropy', h_opt='non_wait_action_entropy',
+                 magnet='emagnet_kl', slow_magnet='slow_emagnet_kl',
+                 h_gate='wait_entropy', h_opt='non_wait_action_entropy',
                  h_tile='legal_card_tile_entropy', h_chosen='chosen_card_tile_entropy',
                  tile_entropy='weighted_tile_entropy', chain_card_entropy='weighted_card_entropy',
                  online_ev='critic_value_explained_variance',actor_val_ev='actor_value_explained_variance')
@@ -246,6 +247,7 @@ class Learner:
     def __init__(self, actor, critic, *, seed=642, macro_ticks=16, total_frames=6_000_000_000,
                  lr_scale=1., critic_epochs=1, critic_minibatches=None, ppg_every=0, actor_micro=256, critic_micro=256,
                  emagnet_weight=0., emagnet_decay=.995, compile=False, cuda_graphs=False, fast_embedding=False,
+                 slow_emagnet_weight=0., slow_emagnet_decay=.9995,
                  optimizer_options=None, bptt_steps=32, schedule_options=None, ppo_options=None,
                  ppg_options=None, critic_options=None, ppo_limits=ppo.KL_LIMITS, ppg_limits=ppg.KL_LIMITS,
                  critic_lr_mult=2., aux_grad_every=0, opp_elixir_sigma=.35, opp_deck_pos_weight=1.,
@@ -314,6 +316,8 @@ class Learner:
         self.rollbacks = dict(ppo=0, ppg=0, critic=0, nonfinite=0)
         self.ema = deepcopy(actor).eval().requires_grad_(False) if emagnet_weight else None
         self.alpha, self.decay = emagnet_weight, emagnet_decay
+        self.slow_ema = deepcopy(actor).eval().requires_grad_(False) if slow_emagnet_weight else None
+        self.slow_alpha, self.slow_decay = slow_emagnet_weight, slow_emagnet_decay
 
     def schedule(self):
         sch = training_schedule(self.update_index,self.frames,self.total_frames,**self.schedule_options)
@@ -331,10 +335,13 @@ class Learner:
             state['ppg_window'] = self.window.state_dict()
         if self.ema is not None:
             state['ema'] = host_params(self.ema)
+        if self.slow_ema is not None:
+            state['slow_ema'] = host_params(self.slow_ema)
         return state
 
     def load_state_dict(self, state):
-        if ('ppg_opt' in state) != bool(self.ppg_every) or ('ema' in state) != (self.ema is not None):
+        if (('ppg_opt' in state) != bool(self.ppg_every) or ('ema' in state) != (self.ema is not None)
+                or ('slow_ema' in state) != (self.slow_ema is not None)):
             raise ValueError('Optimizer or reference layout mismatch')
         self.actor_ppo_opt.load_state_dict(state['actor'])
         if self.ppg_every:
@@ -349,6 +356,8 @@ class Learner:
         self.rollbacks = dict(state['rollbacks'])
         if self.ema is not None:
             load_params(self.ema, state['ema'])
+        if self.slow_ema is not None:
+            load_params(self.slow_ema, state['slow_ema'])
         if state['schedule'] != self.schedule():
             raise ValueError('schedule mismatch')
 
@@ -400,9 +409,11 @@ class Learner:
             tensors = [x for x in vars(out).values() if x is not None]
             if phase == 'ppo':
                 ema = self._logp(self.ema,b) if self.ema is not None else None
+                slow_ema = self._logp(self.slow_ema,b) if self.slow_ema is not None else None
                 if not self.schedule_options.get('elixir_prior_kl_weight',0.):
                     beta_prior = 0.
-                loss, terms = ppo.ppo_loss(out,b,n,beta_prior,beta_tile,ema=ema,alpha=self.alpha,**options)
+                loss, terms = ppo.ppo_loss(out,b,n,beta_prior,beta_tile,ema=ema,alpha=self.alpha,
+                                           slow_ema=slow_ema, slow_alpha=self.slow_alpha, **options)
                 if self.idm_weight:
                     terms.update(idm.losses(self.actor, b, n[ppo.IDM]))
                     loss = loss + self.idm_weight*terms['idm']
@@ -639,6 +650,8 @@ class Learner:
         if min(t//2,tape.length) != min(t//2,self.bptt_steps):
             raise ValueError('Collector and learner sequence lengths differ')
         groups = sequences.groups(t,self.K,tape.length,rng,tape)
+        if tape.adaptive and tape.length > self.K:
+            groups = sequences.compact_shards(groups, actor['valid'], self.micro['ppo'])
         ppg_actor = actor
         if self.ppg_dynamics_weight and not self.dynamics_weight:
             actor = {k:v for k,v in actor.items() if k != 'dynamics_horizon'}
@@ -654,9 +667,11 @@ class Learner:
             self._ppo(actor, groups, sch, metrics)
             # PPO-EMAg, Algorithm 1. All minibatches see the same reference.
             # A rejected tail leaves only the accepted prefix in the Actor.
-            if self.ema is not None and metrics['actor_steps']:
+            if metrics['actor_steps']:
                 with torch.no_grad():
-                    torch._foreach_lerp_(list(self.ema.parameters()), list(self.actor.parameters()), 1-self.decay)
+                    for model, decay in ((self.ema, self.decay), (self.slow_ema, self.slow_decay)):
+                        if model is not None:
+                            torch._foreach_lerp_(list(model.parameters()), list(self.actor.parameters()), 1-decay)
         torch.cuda.synchronize()
         first = perf_counter()
         if self.window is not None:

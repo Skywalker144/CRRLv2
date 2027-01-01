@@ -6,12 +6,12 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.env.schema import ROOT
-from crrlv2.models import DualLaneCritic, registry
-from crrlv2.profiles import load_profile
-from crrlv2.training import Collector, Learner, TerminalReplay
-from crrlv2.training.learner import microbatches, _macro, random_state
-from crrlv2.training.returns import prepare_targets
+from crrl.env.schema import ROOT
+from crrl.models import DualLaneCritic, registry
+from crrl.profiles import load_profile
+from crrl.training import Collector, Learner, TerminalReplay
+from crrl.training.learner import microbatches, _macro, random_state
+from crrl.training.returns import prepare_targets
 
 
 @pytest.fixture(scope='module',autouse=True)
@@ -97,15 +97,16 @@ def test_real_gradients(sample,monkeypatch):
 
 
 
-def test_ppg_off_and_ema_epoch(sample,monkeypatch):
+@pytest.mark.parametrize('slow_weight', [0., .001])
+def test_ppg_off_and_ema_epoch(sample,monkeypatch,slow_weight):
     cfg,actor,critic,_,x,_,q = sample
-    cfg = replace(cfg,ppg_every=0,aux_grad_every=1,cuda_graphs=True)
+    cfg = replace(cfg,ppg_every=0,aux_grad_every=1,cuda_graphs=True,slow_emagnet_weight=slow_weight)
     learner = Learner(deepcopy(actor),deepcopy(critic),**cfg.learner())
     assert learner.actor_ppg_opt is None and 'ppg_opt' not in learner.state_dict()
     monkeypatch.setattr(learner,'_anchors',lambda *_: pytest.fail('PPG off'))
     monkeypatch.setattr(learner,'_critic',lambda *_: None)
     # Reuse real on-policy batches and inspect a single, complete epoch.
-    from crrlv2.training import sequences
+    from crrl.training import sequences
     forced = np.arange(0,8,2)
     # The collector also stores the effective action bits after click feedback.
     # Keep the synthetic WAIT-only macro consistent in both representations.
@@ -124,6 +125,10 @@ def test_ppg_off_and_ema_epoch(sample,monkeypatch):
     with torch.no_grad():
         for p,prev,current in zip(learner.ema.parameters(),actor.parameters(),learner.actor.parameters()):
             assert torch.equal(p,torch.lerp(prev,current,1-learner.decay))
+        assert ('slow_emagnet_kl' in result['ppo']) == bool(slow_weight)
+        if slow_weight:
+            for p,prev,current in zip(learner.slow_ema.parameters(),actor.parameters(),learner.actor.parameters()):
+                assert torch.equal(p,torch.lerp(prev,current,1-learner.slow_decay))
 
 
 @pytest.mark.parametrize('phase,kind',[('ppo','kl'),('ppg','kl'),('ppo','nan'),('ppg','inf'),('critic','nan')])
@@ -164,8 +169,8 @@ def test_fast_transaction(sample,monkeypatch,phase,kind):
 @torch.no_grad()
 def test_exact_size_frozen_cache_switch_and_eviction(sample):
     """Changing the group order, weights and cache residency must not change logits or GRU state."""
-    from crrlv2.training.graphs import FrozenGraph
-    from crrlv2.models.recurrent_state import gather_rows, scatter_rows
+    from crrl.training.graphs import FrozenGraph
+    from crrl.models.recurrent_state import gather_rows, scatter_rows
 
     _,_,_,batch,*_ = sample
     packets = batch.packed[:,-1].flatten(0,1)[:16].contiguous()
@@ -198,7 +203,7 @@ def test_exact_size_frozen_cache_switch_and_eviction(sample):
 
 def test_model_independent_sequence_and_graph(sample):
     """Opaque state and ordinary named parameters work without a GRU-specific adapter."""
-    from crrlv2.models.apex import ActorOutput
+    from crrl.models.apex import ActorOutput
 
     class TinyActor(torch.nn.Module):
         def __init__(self):
