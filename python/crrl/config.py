@@ -98,6 +98,8 @@ class TrainConfig:
     opp_elixir_sigma: float = .35
     emagnet_weight: float = .01
     emagnet_decay: float = .995
+    slow_emagnet_weight: float = 0.
+    slow_emagnet_decay: float = .9995
     aux_grad_every: int = 25
 
     ppg_every: int = 0
@@ -128,6 +130,14 @@ class TrainConfig:
     replay_ramp_samples: int = 4096
 
     self_play_frac: float = .5
+    pfsp_mode: str = 'legacy'
+    pfsp_adaptive: bool = False
+    pfsp_min_frac: float = .1
+    pfsp_max_frac: float = .5
+    pfsp_uniform_weight: int = 0
+    pfsp_hard_weight: int = 0
+    pfsp_balanced_weight: int = 0
+    pfsp_half_life_updates: int = 0
     pfsp_prior_pairs: float = 8.
     pfsp_score_decay: float = .99
     pfsp_matchup_decay: float = .995
@@ -217,6 +227,7 @@ class TrainConfig:
                 or self.adam_weight_decay < 0 or not 0 < self.ppo_log_ratio_limit < 88):
             raise ValueError('Invalid schedule or optimizer options')
         if (not 0 < self.clip_ratio < 1 or not 0 <= self.emagnet_decay < 1
+                or not 0 <= self.slow_emagnet_decay < 1
                 or min(self.opp_elixir_sigma, self.opp_deck_pos_weight) <= 0):
             raise ValueError('Invalid PPO or auxiliary settings')
         if (not all(0 <= p <= 1 for p in self.elixir_play_probs)
@@ -234,11 +245,28 @@ class TrainConfig:
         if (not 0 <= self.replay_mix_frac <= .5
                 or min(self.replay_ramp_samples, self.replay_stride, self.replay_capacity) < 1):
             raise ValueError('Invalid replay settings')
-        if (self.self_play_frac != .5 or self.history_limit < 3
+        if (self.history_limit < 3
                 or not 0 <= self.milestone_limit <= self.history_limit or self.pfsp_prior_pairs <= 0
                 or min(self.snapshot_every, self.milestone_every_updates, self.pfsp_reuse_pairs,
-                       self.max_pending_pairs_per_queue, self.max_pair_age_updates) < 1):
+                       self.max_pending_pairs_per_queue) < 1):
             raise ValueError('Invalid balanced PFSP settings')
+        if not 0 < self.pfsp_min_frac <= self.pfsp_max_frac < 1:
+            raise ValueError('Invalid PFSP fraction limits')
+        if self.pfsp_adaptive and (self.pfsp_mode != 'classic6_v2'
+                                   or not self.pfsp_min_frac <= 1-self.self_play_frac <= self.pfsp_max_frac):
+            raise ValueError('Adaptive PFSP requires Classic6 v2 and an initial fraction inside the limits')
+        if self.pfsp_mode == 'legacy':
+            if (self.self_play_frac != .5 or self.max_pair_age_updates < 1 or self.pfsp_half_life_updates
+                    or any(self.pfsp_weights)):
+                raise ValueError('Invalid legacy PFSP settings')
+        elif self.pfsp_mode == 'classic6_v2':
+            if (self.pool != 'classic6' or self.exclude7 or self.exclude8 or self.pair_by_slot
+                    or self.pfsp_reuse_pairs != 1 or self.max_pair_age_updates != 0
+                    or self.pfsp_half_life_updates < 1 or not sum(self.pfsp_weights)
+                    or rollout.self_play != self.envs_per_chip * self.self_play_frac):
+                raise ValueError('Invalid Classic6 v2 PFSP settings')
+        else:
+            raise ValueError('Unknown PFSP mode')
         from .models.apex_deploy import temperatures
         temperatures(self.eval_temperature)
         if (self.eval_every < 0 or self.eval_pairs < 1 or self.eval_seed < 0
@@ -286,6 +314,22 @@ class TrainConfig:
         return self._options('profile enabled_aux idm_weight dynamics_weight ppg_dynamics_weight fast_data replay_mix_frac replay_ramp_samples critic_win_loss_self_play_only '
                              'gae_lambda_policy gae_lambda_value gamma')
 
+    @property
+    def pfsp_weights(self):
+        return self.pfsp_uniform_weight, self.pfsp_hard_weight, self.pfsp_balanced_weight
+
+    def make_league(self):
+        from .training.league import League
+        from .training.pfsp import Classic6Sampler
+        sampler = (Classic6Sampler(self.pfsp_weights, self.pfsp_half_life_updates)
+                   if self.pfsp_mode == 'classic6_v2' else None)
+        return League(self.seed, self.envs_per_chip, deck_pool=self.pool, history_every=self.snapshot_every,
+                      sampler=sampler, **self._options(
+                          'deck exclude7 exclude8 self_play_frac pfsp_adaptive pfsp_min_frac pfsp_max_frac '
+                          'pfsp_prior_pairs pfsp_score_decay '
+                          'pfsp_matchup_decay pfsp_reuse_pairs history_limit milestone_limit '
+                          'milestone_every_updates max_pending_pairs_per_queue pair_by_slot max_pair_age_updates'))
+
     def rollout(self):
         # Two interleaved banks share one storage axis. Configuration uses the clock of a single game.
         return RolloutConfig(
@@ -293,14 +337,15 @@ class TrainConfig:
             value_micro=self.critic_inference_batch_size,
             **self._options('envs_per_chip seed pool deck exclude7 exclude8 command_delay_ticks '
                             'reaction_delay_ticks strict_human_obs bptt_steps prepack frozen_graph_rows '
-                            'frozen_graph_budget_rows self_play_frac enabled_aux cuda_graphs'))
+                            'frozen_graph_budget_rows self_play_frac pfsp_adaptive enabled_aux cuda_graphs'))
 
     def learner(self):
         return dict(
             macro_ticks=2 * self.rollout_steps_per_env // self.ppo_minibatches,
             actor_micro=self.actor_microbatch_size, critic_micro=self.critic_microbatch_size,
             **self._options('seed bptt_steps total_frames lr_scale critic_epochs critic_minibatches ppg_every ppg_window ppg_dynamics_weight '
-                            'critic_lr_mult emagnet_weight emagnet_decay aux_grad_every opp_elixir_sigma idm_weight dynamics_weight '
+                            'critic_lr_mult emagnet_weight emagnet_decay slow_emagnet_weight slow_emagnet_decay '
+                            'aux_grad_every opp_elixir_sigma idm_weight dynamics_weight '
                             'opp_deck_pos_weight compile cuda_graphs fast_embedding'),
             schedule_options=self._options(
                 'warmup_updates lr_schedule_frames lr_peak lr_floor lr_hold_fraction '
