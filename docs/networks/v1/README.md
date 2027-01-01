@@ -6,9 +6,9 @@
 
 | 方案 | 设计与交付 | 实现 |
 |---|---|---|
-| Astra | [设计说明](designs/astra.md) | [模型](../../../python/crrlv2/models/astra/) |
-| Claude | [设计说明](designs/claude.md) | [模型](../../../python/crrlv2/models/claude/) |
-| Gemini | [设计说明](designs/gemini.md) | [模型](../../../python/crrlv2/models/gemini/) |
+| Astra | [设计说明](designs/astra.md) | [模型](../../../python/crrl/models/astra/) |
+| Claude | [设计说明](designs/claude.md) | [模型](../../../python/crrl/models/claude/) |
+| Gemini | [设计说明](designs/gemini.md) | [模型](../../../python/crrl/models/gemini/) |
 
 ## 早期提案原文
 
