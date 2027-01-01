@@ -15,6 +15,7 @@ import torch
 
 from ..snapshot import capture_source, record_resume
 from ..models import DualLaneCritic
+from ..models.primitives import training_kernels
 from ..models.registry import build, profile_name, public_parameter_keys, parameter_map
 from ..publication import a1_snapshot, observation_from_manifest, publish, check_opponent
 from ..provenance import fingerprints, identity, lease, manifest_config, reconcile, validate_identity
@@ -377,9 +378,11 @@ def _train(cfg, folder, updates, resume, weights, max_hours, stopping,
                                   key=index['key'], rejected=index['rejected'], **index['summary'])), flush=True)
         print(json.dumps(dict(event='ready', run_id=doc['run_id'], config=config,
                               gpu=torch.cuda.get_device_name(), clocks=collector.clocks)), flush=True)
+        fused = cfg.cuda_graphs and cfg.profile == 'memento_v2'
         while learner.frames < cfg.total_frames and (limit is None or learner.update_index < limit):
             start = perf_counter()
-            batch = collector.collect()
+            with training_kernels(fused):
+                batch = collector.collect()
             collected = perf_counter()
             actions = _actions(batch)
             actor_b, critic_b, targets = prepare_targets(
@@ -388,7 +391,8 @@ def _train(cfg, folder, updates, resume, weights, max_hours, stopping,
             del batch
             torch.cuda.synchronize()
             prepared = perf_counter()
-            metrics = learner.update(actor_b, critic_b)
+            with training_kernels(fused):
+                metrics = learner.update(actor_b, critic_b)
             del actor_b, critic_b
             learned = perf_counter()
             u = learner.update_index
