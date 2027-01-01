@@ -12,21 +12,21 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2 import autoelo, evaluation
-from crrlv2.env.decks import fixed
-from crrlv2.env.engine import CrSimVecEnvV2, Engine, OpeningReaction, vector
-from crrlv2.env.reaction import Reaction, legal_intents, stale_rejections
-from crrlv2.env.schema import Observation, OPENING_TICKS, ROOT
-from crrlv2.models import DualLaneCritic, registry
-from crrlv2.models.apex_deploy import extract_legal_masks
-from crrlv2.models.symmetry import even_hands, mirror_public, mirror_tiles, sanitize_public_obs
-from crrlv2.profiles import load_profile
-from crrlv2.publication import observation_from_manifest
-from crrlv2.training import Collector, checkpoint
-from crrlv2.training.auxiliary import AUX_TASKS, BeliefDelay, belief_labels
-from crrlv2.training.rng import first_sides
-from crrlv2.training.replay import TerminalReplay
-from crrlv2.training.returns import compute_returns, host_rollout, prepare_targets
+from crrl import autoelo, evaluation
+from crrl.env.decks import fixed
+from crrl.env.engine import CrSimVecEnvV2, Engine, OpeningReaction, vector
+from crrl.env.reaction import Reaction, legal_intents, stale_rejections
+from crrl.env.schema import Observation, OPENING_TICKS, ROOT
+from crrl.models import DualLaneCritic, registry
+from crrl.models.apex_deploy import extract_legal_masks
+from crrl.models.symmetry import even_hands, mirror_public, mirror_tiles, sanitize_public_obs
+from crrl.profiles import load_profile
+from crrl.publication import observation_from_manifest
+from crrl.training import Collector, checkpoint
+from crrl.training.auxiliary import AUX_TASKS, BeliefDelay, belief_labels
+from crrl.training.rng import first_sides
+from crrl.training.replay import TerminalReplay
+from crrl.training.returns import compute_returns, host_rollout, prepare_targets
 
 VIEW = Observation()
 STRICT = dict(strict_human_obs=True, include_privileged=False)
@@ -632,7 +632,7 @@ def test_belief_masks_and_head_selection():
 
 
 def test_self_cycle_only_after_two_deployments_with_a_complete_deck():
-    from crrlv2.training.auxiliary import _self_cycle
+    from crrl.training.auxiliary import _self_cycle
     deck = np.tile(np.arange(1,9), (12,1))
     cards = deck.copy()
     cards[:6,5:] = list(permutations((6,7,8)))

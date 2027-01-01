@@ -5,19 +5,19 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.env.engine import vector
-from crrlv2.evaluation import recurrent_signature
-from crrlv2.models import DualLaneCritic, registry
-from crrlv2.models.apex_deploy import GREEDY, sample_logits
-from crrlv2.policy import clicked_hand, decision_flags, legal_masks
-from crrlv2.publication import policy, publish
-from crrlv2.training import ppo, ppg, sequences
-from crrlv2.training.collector import Collector, RolloutConfig
-from crrlv2.training.graphs import ActorGraphs
-from crrlv2.training.learner import _macro
-from crrlv2.training.replay import TerminalReplay
-from crrlv2.training.returns import prepare_targets
-from crrlv2.training.trainer import _actions, _click_audit
+from crrl.env.engine import vector
+from crrl.evaluation import recurrent_signature
+from crrl.models import DualLaneCritic, registry
+from crrl.models.apex_deploy import GREEDY, sample_logits
+from crrl.policy import clicked_hand, decision_flags, legal_masks
+from crrl.publication import policy, publish
+from crrl.training import ppo, ppg, sequences
+from crrl.training.collector import Collector, RolloutConfig
+from crrl.training.graphs import ActorGraphs
+from crrl.training.learner import _macro
+from crrl.training.replay import TerminalReplay
+from crrl.training.returns import prepare_targets
+from crrl.training.trainer import _actions, _click_audit
 from web.cr.analysis import load_heads, placements
 
 
