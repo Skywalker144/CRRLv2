@@ -22,7 +22,6 @@ from . import checkpoint as cp
 from . import device_plan as devices
 from .collector import Collector
 from .health import Health, opening
-from .league import League
 from .learner import Learner, host_params, load_params, random_state, restore_random
 from .replay import TerminalReplay
 from .returns import prepare_targets
@@ -54,7 +53,8 @@ def _click_audit(b):
 
 
 def _actions(b):
-    data = {k: getattr(b, k).cpu().numpy() for k in ('actions', 'accepted', 'action_info', 'hand_cost_u16')}
+    data = {k: getattr(b, k).cpu().numpy() for k in ('actions', 'accepted', 'action_info', 'hand_cost_u16',
+                                                    'learner_valid')}
     # Delayed hand f22 is base ID / 256. Count legal opportunities separately
     # from sampled intents and actual successful submissions.
     packed = b.packed[:, :, :b.actions.size(2)]
@@ -320,15 +320,7 @@ def _train(cfg, folder, updates, resume, weights, max_hours, stopping,
     critic.cuda()
     learner = Learner(actor, critic, **cfg.learner())
     replay = TerminalReplay(cfg.replay_capacity, stride=cfg.replay_stride, seed=cfg.seed)
-    league = League(cfg.seed, cfg.envs_per_chip, deck_pool=cfg.pool, deck=cfg.deck,
-                    history_every=cfg.snapshot_every, exclude7=cfg.exclude7, exclude8=cfg.exclude8,
-                    self_play_frac=cfg.self_play_frac, pfsp_prior_pairs=cfg.pfsp_prior_pairs,
-                    pfsp_score_decay=cfg.pfsp_score_decay, pfsp_matchup_decay=cfg.pfsp_matchup_decay,
-                    pfsp_reuse_pairs=cfg.pfsp_reuse_pairs, history_limit=cfg.history_limit,
-                    milestone_limit=cfg.milestone_limit, milestone_every_updates=cfg.milestone_every_updates,
-                    max_pending_pairs_per_queue=cfg.max_pending_pairs_per_queue,
-                    pair_by_slot=cfg.pair_by_slot,
-                    max_pair_age_updates=cfg.max_pair_age_updates)
+    league = cfg.make_league()
     col = dict(clocks=[0, 0])
     health = Health(folder)
     if resume:
