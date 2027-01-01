@@ -220,7 +220,7 @@ def save(report, output):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     (output/'results.json').write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)+'\n')
-    lines = ['# CRRLv2 evaluation', '',
+    lines = ['# CRRL evaluation', '',
              f"Seed {report['seed']} · {report['pool']} · {len(report['results'])} games", '',
              '| ID | Policy | BT Elo | Nash | PRD |', '|---|---|---:|---:|---:|']
     for i, p in enumerate(report['policies']):

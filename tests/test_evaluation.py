@@ -2,10 +2,10 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.evaluation import evaluate, summarize
-from crrlv2.models import registry
-from crrlv2.publication import policy, publish
-from crrlv2.solvers import (bradley_terry_elo, solve_projected_replicator_dynamics,
+from crrl.evaluation import evaluate, summarize
+from crrl.models import registry
+from crrl.publication import policy, publish
+from crrl.solvers import (bradley_terry_elo, solve_projected_replicator_dynamics,
                              solve_symmetric_nash)
 
 
@@ -64,7 +64,7 @@ def test_distinct_weights(tmp_path):
 
 
 def test_cohort_policy_limit_and_pair_integrity():
-    from crrlv2.evaluation import _clusters, COHORT_MAX_POLICIES, MODEL_CACHE_SIZE
+    from crrl.evaluation import _clusters, COHORT_MAX_POLICIES, MODEL_CACHE_SIZE
     jobs = [dict(actors=(a,b),index=k) for k,(a,b) in enumerate(
         (pair for i in range(65) for pair in ((i,(i+1)%65),((i+1)%65,i))))]
     np.random.default_rng(8).shuffle(jobs)
