@@ -6,11 +6,11 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.env.schema import ROOT
-from crrlv2.profiles import load_profile
-from crrlv2.provenance import effective_config, manifest_config, matches_planned_config
-from crrlv2.training.ppg_window import Window
-from crrlv2.training.sequences import microbatches
+from crrl.env.schema import ROOT
+from crrl.profiles import load_profile
+from crrl.provenance import effective_config, manifest_config, matches_planned_config
+from crrl.training.ppg_window import Window
+from crrl.training.sequences import microbatches
 
 
 def test_control_and_treatment():
