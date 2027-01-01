@@ -5,18 +5,18 @@ from itertools import permutations
 import pytest
 import torch
 
-from crrlv2.env.schema import ROOT
-from crrlv2.models import registry
-from crrlv2.models.astra import STATE
-from crrlv2.models.astra.memory import Memory, Timeline
-from crrlv2.models.astra.policy import internal_weights
-from crrlv2.models.symmetry import even_hands, mirror_tiles
-from crrlv2.policy import distribution
-from crrlv2.profiles import load_profile
-from crrlv2.publication import publish, policy
-from crrlv2.training import live
-from crrlv2.training.graphs import ActorGraphs
-from crrlv2.training.trainer import _policy_weights, shared_actor_weights
+from crrl.env.schema import ROOT
+from crrl.models import registry
+from crrl.models.astra import STATE
+from crrl.models.astra.memory import Memory, Timeline
+from crrl.models.astra.policy import internal_weights
+from crrl.models.symmetry import even_hands, mirror_tiles
+from crrl.policy import distribution
+from crrl.profiles import load_profile
+from crrl.publication import publish, policy
+from crrl.training import live
+from crrl.training.graphs import ActorGraphs
+from crrl.training.trainer import _policy_weights, shared_actor_weights
 from test_board_tf_v2 import threats, small_cpu_batches, _run, _decode
 
 
