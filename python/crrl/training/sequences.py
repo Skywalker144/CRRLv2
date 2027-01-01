@@ -12,6 +12,7 @@ class SequenceRollout:
     def __init__(self, cfg, device):
         self.length = cfg.bptt_steps
         self.envs = getattr(cfg,'envs_per_chip',None)
+        self.adaptive = getattr(cfg, 'pfsp_adaptive', False)
         shape = (4,cfg.ticks,cfg.learners)
         self.reset_before = torch.empty(shape, device=device, dtype=torch.bool)
         self.prev_actions = torch.empty((*shape,registry.ACTION_HISTORY_WIDTH), device=device, dtype=torch.int32)
@@ -41,6 +42,24 @@ class SeatShard:
     first: int
     seats: torch.Tensor
     index: tuple
+
+
+def compact_shards(shards, valid, micro):
+    """Drop whole non-learner sequences while retaining fixed CUDA graph shapes."""
+    used = torch.stack([valid[q.index].any(1) for q in shards]).cpu().numpy()
+    result = []
+    for q, keep in zip(shards, used):
+        chip, time, row = q.index
+        width = micro // len(time)
+        empty = np.flatnonzero(~keep)
+        drop = min(len(empty)//width * width, len(keep)-width)
+        if drop <= 0:
+            result.append(q)
+            continue
+        keep[empty[drop:]] = True
+        ix = torch.as_tensor(np.flatnonzero(keep), device=valid.device)
+        result.append(SeatShard(q.first, q.seats[ix], (chip[ix], time, row[ix])))
+    return result
 
 
 def _shards(ticks, macro, length, rng, tape):
