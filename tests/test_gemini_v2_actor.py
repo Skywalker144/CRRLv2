@@ -8,18 +8,18 @@ import pytest
 import torch
 from torch import nn
 
-from crrlv2.env._tables import load_schema_v2
-from crrlv2.env.decks import fixed
-from crrlv2.env.engine import OpeningReaction, vector
-from crrlv2.models.board_input import BoardFrames, Marks
-from crrlv2.models.board_player import BoardOutput, BoardPlayer, _directions
-from crrlv2.models.gemini_v2 import STATE, Actor
-from crrlv2.models.gemini_v2.lattice import causal_ema_scan
-from crrlv2.models.gemini_v2.memory import _prev_delta_vec
-from crrlv2.models.primitives import FP32
-from crrlv2.models.recurrent_state import choose, mirror_echo
-from crrlv2.models.symmetry import even_hands, mirror_tiles
-from crrlv2.policy import distribution
+from crrl.env._tables import load_schema_v2
+from crrl.env.decks import fixed
+from crrl.env.engine import OpeningReaction, vector
+from crrl.models.board_input import BoardFrames, Marks
+from crrl.models.board_player import BoardOutput, BoardPlayer, _directions
+from crrl.models.gemini_v2 import STATE, Actor
+from crrl.models.gemini_v2.lattice import causal_ema_scan
+from crrl.models.gemini_v2.memory import _prev_delta_vec
+from crrl.models.primitives import FP32
+from crrl.models.recurrent_state import choose, mirror_echo
+from crrl.models.symmetry import even_hands, mirror_tiles
+from crrl.policy import distribution
 
 ALL_AUX = ('value', 'opp_deck', 'opp_cycle', 'opp_elixir', 'self_cycle')
 TRAIN_AUX = ('value', 'opp_deck', 'opp_cycle', 'opp_elixir')
