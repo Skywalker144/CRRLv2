@@ -3,13 +3,13 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.env.engine import CrSimVecEnvV2
-from crrlv2.env.decks import fixed
-from crrlv2.models import DualLaneCritic, registry
-from crrlv2.models._parameters import AUX_DIMS, AUX_KEYS
-from crrlv2.models.distribution import hl_targets
-from crrlv2.policy import distribution,legal_masks
-from crrlv2.training.learner import AdamW
+from crrl.env.engine import CrSimVecEnvV2
+from crrl.env.decks import fixed
+from crrl.models import DualLaneCritic, registry
+from crrl.models._parameters import AUX_DIMS, AUX_KEYS
+from crrl.models.distribution import hl_targets
+from crrl.policy import distribution,legal_masks
+from crrl.training.learner import AdamW
 
 
 @pytest.fixture(scope="module")
