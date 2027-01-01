@@ -4,13 +4,13 @@ from dataclasses import replace
 import pytest
 import torch
 
-from crrlv2.env.schema import ROOT
-from crrlv2.models import registry
-from crrlv2.models.primitives import BF16, FP32, rms
-from crrlv2.models.recurrent_state import mirror_echo, mirror_state
-from crrlv2.models.symmetry import even_hands, mirror_public, mirror_tiles
-from crrlv2.profiles import load_profile
-from crrlv2.training import live
+from crrl.env.schema import ROOT
+from crrl.models import registry
+from crrl.models.primitives import BF16, FP32, rms
+from crrl.models.recurrent_state import mirror_echo, mirror_state
+from crrl.models.symmetry import even_hands, mirror_public, mirror_tiles
+from crrl.profiles import load_profile
+from crrl.training import live
 from test_legacy_v2_actor import _scene, _trace
 
 
@@ -20,6 +20,15 @@ def single_thread():
     torch.set_num_threads(1)
     yield
     torch.set_num_threads(previous)
+
+
+def test_v2_value_dynamics_ablation():
+    control = load_profile(ROOT/'configs/actor_compare/memento_v2/rtx5090.cfg')
+    assert (control.actor_value_weight, control.dynamics_weight) == (.0015, .04)
+    for arm, value, dynamics in [('A', .05, .04), ('B', .0015, 0.), ('C', .05, 0.)]:
+        cfg = load_profile(ROOT/'configs/memento_v2_value_dynamics'/f'{arm}.cfg')
+        assert cfg == replace(control, actor_value_weight=value, dynamics_weight=dynamics)
+        assert cfg.predict_dynamics == bool(dynamics)
 
 
 def test_same_ppo_recipe_and_shared_initialization():
