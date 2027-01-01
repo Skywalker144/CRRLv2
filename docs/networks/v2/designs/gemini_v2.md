@@ -122,11 +122,11 @@ BoardPlayer (公共延迟包 t-5, D20, 5-tick, 同槽去重, 规范方向 direct
 - **实际写入路径**：
   - 设计文档：[docs/networks/v2/designs/gemini_v2.md](gemini_v2.md)
   - 候选包：
-    - [python/crrlv2/models/gemini_v2/__init__.py](../../../../python/crrlv2/models/gemini_v2/__init__.py)（入口导出 `STATE`、`Actor`）
-    - [python/crrlv2/models/gemini_v2/objects.py](../../../../python/crrlv2/models/gemini_v2/objects.py)
-    - [python/crrlv2/models/gemini_v2/lattice.py](../../../../python/crrlv2/models/gemini_v2/lattice.py)
-    - [python/crrlv2/models/gemini_v2/memory.py](../../../../python/crrlv2/models/gemini_v2/memory.py)
-    - [python/crrlv2/models/gemini_v2/planner.py](../../../../python/crrlv2/models/gemini_v2/planner.py)
+    - [python/crrl/models/gemini_v2/__init__.py](../../../../python/crrl/models/gemini_v2/__init__.py)（入口导出 `STATE`、`Actor`）
+    - [python/crrl/models/gemini_v2/objects.py](../../../../python/crrl/models/gemini_v2/objects.py)
+    - [python/crrl/models/gemini_v2/lattice.py](../../../../python/crrl/models/gemini_v2/lattice.py)
+    - [python/crrl/models/gemini_v2/memory.py](../../../../python/crrl/models/gemini_v2/memory.py)
+    - [python/crrl/models/gemini_v2/planner.py](../../../../python/crrl/models/gemini_v2/planner.py)
   - 独立测试：[tests/test_gemini_v2_actor.py](../../../../tests/test_gemini_v2_actor.py)
   - 临时目录：`data/tmp/gemini_v2/`
 - **接口、状态、辅助头与导出**：
@@ -154,6 +154,6 @@ BoardPlayer (公共延迟包 t-5, D20, 5-tick, 同槽去重, 规范方向 direct
 - **未测项与共享接入待办**：
   - **未测项**：GPU（RTX 5090 / 5080）实际吞吐、峰值显存、CUDA BF16 确定性梯度、`ActorGraphs` 捕获（含 `argsort(stable=True)` 与 float `attn_mask` SDPA）、冻结对手小批图命中率、端到端发布/网页/续训与实际训练棋力。
   - **共享层待接入项**（交集成负责人串行处理，本轮未改公共文件）：
-    1. 将 `'gemini_v2'` 加入 `python/crrlv2/models/recurrent_state.py` 的 `VARIANTS` 列表（`BoardPlayer`、`registry`、`state_schema`、`zero_state` 均按 `VARIANTS` 自动接管）；
+    1. 将 `'gemini_v2'` 加入 `python/crrl/models/recurrent_state.py` 的 `VARIANTS` 列表（`BoardPlayer`、`registry`、`state_schema`、`zero_state` 均按 `VARIANTS` 自动接管）；
     2. 为 `gemini_v2` 新增 5090 / 5080 并行与微批配置（建议先测 `actor_microbatch_size=512`、`frozen_graph_rows=256`、`frozen_graph_budget_rows=1024`）；
     3. 跑全仓协议门禁与 GPU CUDA Graph / 续训 / 导出冒烟验证，确认后由用户决定开训。
