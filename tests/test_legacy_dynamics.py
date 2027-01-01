@@ -6,16 +6,16 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.env.decks import fixed
-from crrlv2.env.engine import OpeningReaction, vector
-from crrlv2.env.schema import ROOT
-from crrlv2.models import registry
-from crrlv2.models.recurrent_state import mirror_echo
-from crrlv2.models.symmetry import mirror_public
-from crrlv2.profiles import load_profile
-from crrlv2.provenance import effective_config, manifest_config, matches_planned_config
-from crrlv2.publication import policy, publish
-from crrlv2.training import dynamics, ppo, sequences
+from crrl.env.decks import fixed
+from crrl.env.engine import OpeningReaction, vector
+from crrl.env.schema import ROOT
+from crrl.models import registry
+from crrl.models.recurrent_state import mirror_echo
+from crrl.models.symmetry import mirror_public
+from crrl.profiles import load_profile
+from crrl.provenance import effective_config, manifest_config, matches_planned_config
+from crrl.publication import policy, publish
+from crrl.training import dynamics, ppo, sequences
 from test_legacy_v2_actor import _trace
 
 
