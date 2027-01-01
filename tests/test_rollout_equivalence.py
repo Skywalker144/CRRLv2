@@ -5,12 +5,12 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.env.schema import ROOT, OPENING_TICKS
-from crrlv2.models import DualLaneCritic, registry
-from crrlv2.profiles import load_profile
-from crrlv2.training import Collector, League, TerminalReplay
-from crrlv2.training.returns import prepare_targets
-from crrlv2.training.trainer import _policy_weights
+from crrl.env.schema import ROOT, OPENING_TICKS
+from crrl.models import DualLaneCritic, registry
+from crrl.profiles import load_profile
+from crrl.training import Collector, League, TerminalReplay
+from crrl.training.returns import prepare_targets
+from crrl.training.trainer import _policy_weights
 
 
 @pytest.fixture(scope="module")
@@ -126,6 +126,42 @@ def test_pipelined_rollout_and_frozen_switches(cfg):
     for a, b in zip(ref, run, strict=True):
         _same(a, b, split_values=True)
     _same_states(prev, curr)
+
+
+@torch.no_grad()
+def test_classic6_parallel_and_adaptive_seats_match_serial(cfg):
+    config = replace(load_profile(ROOT/'configs/baseline_202612312137'), envs_per_chip=16,
+                     bptt_steps=4, rollout_steps_per_env=4, ppo_minibatches=2,
+                     critic_minibatches=2, actor_microbatch_size=32, env_workers_per_bank=2)
+    actor = registry.build(config.profile, seed=425, enabled_aux=config.enabled_aux).cuda()
+    critic = DualLaneCritic(seed=10).cuda()
+    opponents = [_policy_weights(registry.build(config.profile, seed=i)) for i in range(6)]
+
+    def play(adaptive, graphs):
+        settings = replace(config, pfsp_adaptive=adaptive, frozen_graph_rows=graphs)
+        league = settings.make_league()
+        for i, model in enumerate(opponents):
+            league.register(model, i*50)
+        with Collector(actor, critic, settings.rollout(), league=league) as col:
+            result = col.collect()
+            if graphs:
+                assert len(col.frozen_graph.streams) > 1 and not col.metrics['frozen_eager_calls']
+            return result, [bank.learner_state for bank in col.banks], [bank.frozen_state for bank in col.banks]
+
+    baseline, live, frozen = play(False, 0)
+    parallel, actual, other = play(False, 64)
+    _same(baseline, parallel)
+    _same_states(live, actual)
+    _same_states(frozen, other)
+    adaptive, combined, _ = play(True, 64)
+    for key in ('both_actions', 'opponent_slots', 'accepted', 'dones', 'packed', 'v'):
+        assert torch.equal(getattr(baseline, key), getattr(adaptive, key)), key
+    for key in ('actions', 'old_logp', 'learner_valid', 'free', 'prev_actions', 'obs_belief'):
+        assert torch.equal(getattr(baseline, key), getattr(adaptive, key)[:, :, :28]), key
+    for a, b, pair in zip(live, frozen, combined):
+        for key in pair:
+            expected = torch.cat((a[key].unflatten(0, (4, 28)), b[key].unflatten(0, (4, 4))), 1)
+            assert torch.equal(pair[key], expected.flatten(0, 1)), key
 
 
 @torch.no_grad()
