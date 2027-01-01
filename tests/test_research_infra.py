@@ -13,16 +13,16 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2 import autoelo, eval_suite, snapshot
-from crrlv2.config import TrainConfig
-from crrlv2.env.schema import ROOT
-from crrlv2.models import registry
-from crrlv2.models.apex import ActorOutput
-from crrlv2.policy import distribution
-from crrlv2.profiles import load_profile
-from crrlv2.provenance import effective_config, manifest_config, matches_planned_config
-from crrlv2.training import ppo
-from crrlv2.training.schedules import training_schedule
+from crrl import autoelo, eval_suite, snapshot
+from crrl.config import TrainConfig
+from crrl.env.schema import ROOT
+from crrl.models import registry
+from crrl.models.apex import ActorOutput
+from crrl.policy import distribution
+from crrl.profiles import load_profile
+from crrl.provenance import effective_config, manifest_config, matches_planned_config
+from crrl.training import ppo
+from crrl.training.schedules import training_schedule
 
 
 @pytest.fixture
@@ -31,6 +31,22 @@ def folder():
     parent.mkdir(exist_ok=True, parents=True)
     with TemporaryDirectory(dir=parent) as tmp:
         yield Path(tmp)
+
+
+def test_archived_package_imports():
+    # Start with a historical script's imports, before the new package is loaded.
+    code = """
+from crrlv2.env.schema import Observation
+from crrlv2.models import registry
+import crrlv2.training.checkpoint as checkpoint
+import crrl.env.schema, crrl.models.registry, crrl.training.checkpoint
+assert Observation is crrl.env.schema.Observation
+assert registry is crrl.models.registry
+assert checkpoint is crrl.training.checkpoint
+assert registry.__spec__.name == 'crrl.models.registry'
+"""
+    subprocess.run([sys.executable, '-c', code], cwd=ROOT,
+                   env=dict(os.environ, PYTHONPATH='python'), check=True)
 
 
 def test_snapshot(folder, monkeypatch, caplog):
@@ -51,9 +67,10 @@ def test_snapshot(folder, monkeypatch, caplog):
     assert json.loads((dest/'invocation.json').read_bytes()) == ['test']
     env = json.loads((dest/'environment.json').read_bytes())
     assert len(env['libcrsim_v2_sha256']) == len(env['tables_sha256']) == 64
-    cmd = [sys.executable, '-m', 'crrlv2.snapshot', '--verify-dir', folder]
-    assert subprocess.check_output(cmd, cwd=ROOT, env=dict(os.environ, PYTHONPATH='python'),
-                                   text=True).strip() == manifest['source_sha256']
+    for module in ('crrl.snapshot', 'crrlv2.snapshot'):
+        cmd = [sys.executable, '-m', module, '--verify-dir', folder]
+        assert subprocess.check_output(cmd, cwd=ROOT, env=dict(os.environ, PYTHONPATH='python'),
+                                       text=True).strip() == manifest['source_sha256']
     monkeypatch.setattr(snapshot, 'source_digest', lambda:'0'*64)
     snapshot.record_resume(folder)
     assert 'Source changed' in caplog.text
