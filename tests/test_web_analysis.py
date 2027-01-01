@@ -6,12 +6,12 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.env.engine import Engine
-from crrlv2.env.schema import STRIDE_U32, OPENING_TICKS
-from crrlv2.models import registry
-from crrlv2.models._parameters import AUX_KEYS
-from crrlv2.models.apex_deploy import PRESETS
-from crrlv2.publication import policy, publish
+from crrl.env.engine import Engine
+from crrl.env.schema import STRIDE_U32, OPENING_TICKS
+from crrl.models import registry
+from crrl.models._parameters import AUX_KEYS
+from crrl.models.apex_deploy import PRESETS
+from crrl.publication import policy, publish
 from web.cr.analysis import load_heads, placements, predictions
 from web.cr.play_server import BadRequest, Match, PlayableMatch
 

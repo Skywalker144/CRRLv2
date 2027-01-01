@@ -6,12 +6,12 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from crrlv2.models._parameters import AUX_KEYS
-from crrlv2.models.apex_deploy import GREEDY, apply_eval_temp_7way, extract_legal_masks
-from crrlv2.models.distribution import expectation
-from crrlv2.models import registry
-from crrlv2.models.export import HEAD_FORMAT
-from crrlv2.publication import load_tensors
+from crrl.models._parameters import AUX_KEYS
+from crrl.models.apex_deploy import GREEDY, apply_eval_temp_7way, extract_legal_masks
+from crrl.models.distribution import expectation
+from crrl.models import registry
+from crrl.models.export import HEAD_FORMAT
+from crrl.publication import load_tensors
 
 
 def load_heads(path, actor):
