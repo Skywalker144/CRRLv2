@@ -3,9 +3,9 @@ from dataclasses import replace
 
 import pytest
 
-from crrlv2.config import TrainConfig
-from crrlv2.training.device_plan import elapsed_seconds, resolve
-from crrlv2.provenance import identity, validate_identity
+from crrl.config import TrainConfig
+from crrl.training.device_plan import elapsed_seconds, resolve
+from crrl.provenance import identity, validate_identity
 
 
 def test_cross_gpu_identity(tmp_path):
