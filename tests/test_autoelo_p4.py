@@ -9,15 +9,15 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2 import autoelo, evaluation
-from crrlv2.env.decks import CLASSIC6, fixed
-from crrlv2.env.schema import ROOT, Observation
-from crrlv2.models import registry
-from crrlv2.models.apex_deploy import _splitmix64, apply_eval_temp_7way, GREEDY, init_seat_rng
-from crrlv2.profiles import load_profile
-from crrlv2.provenance import identity
-from crrlv2.publication import publish
-from crrlv2.training import checkpoint as cp
+from crrl import autoelo, evaluation
+from crrl.env.decks import CLASSIC6, fixed
+from crrl.env.schema import ROOT, Observation
+from crrl.models import registry
+from crrl.models.apex_deploy import _splitmix64, apply_eval_temp_7way, GREEDY, init_seat_rng
+from crrl.profiles import load_profile
+from crrl.provenance import identity
+from crrl.publication import publish
+from crrl.training import checkpoint as cp
 
 
 @pytest.fixture
@@ -141,8 +141,8 @@ def test_cross_pool_weight_residency_and_eviction(folder,monkeypatch):
             for i in range(0,36,2)]
     real_bank,model = evaluation._bank,evaluation.InferencePool._model
     seen = set()
-    def short_bank(*args):
-        bank = real_bank(*args)
+    def short_bank(*args, **kwargs):
+        bank = real_bank(*args, **kwargs)
         state = next(bank)
         for _ in range(32):
             state = bank.send((yield state))
