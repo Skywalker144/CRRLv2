@@ -9,7 +9,7 @@ from torch.nn import functional as F
 from ..env.schema import WEIGHTS, CONTRACT, Observation
 from ._parameters import _actor_parameters
 from .apex_deploy import _geo, _xy, EVEN_OK, load_static_table
-from .primitives import attention, even_pool_2d, rms, smooth_tanh, sym_sum_576
+from .primitives import attention, even_pool_2d, rms, smooth_tanh, swiglu, sym_sum_576
 
 
 @dataclass
@@ -76,8 +76,8 @@ class ActorBackbone(nn.Module):
             dec = dec + 0.5 * lin(attention(*qkv, dv, cfg.plan_heads, mode), k + "so")
             q = lin(rms(dec, p[k + "n2"]), k + "cq")
             dec = dec + 0.5 * lin(attention(q, *kv, valid, cfg.plan_heads, mode), k + "co")
-            gate, up = lin(rms(dec, p[k + "n3"]), k + "gate_up").chunk(2, -1)
-            dec = (dec + 0.5 * lin(F.silu(gate) * up, k + "down")) * dv[..., None]
+            hidden = swiglu(lin(rms(dec, p[k + "n3"]), k + "gate_up"))
+            dec = (dec + 0.5 * lin(hidden, k + "down")) * dv[..., None]
         dec = rms(dec, p["3_plan/final_n"])
 
         return dec
