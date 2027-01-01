@@ -12,10 +12,10 @@ from urllib.request import Request, urlopen
 import pytest
 from playwright.sync_api import sync_playwright
 
-from crrlv2.env.decks import CLASSIC6
-from crrlv2.env.schema import ROOT
-from crrlv2.models import registry
-from crrlv2.publication import policy, publish
+from crrl.env.decks import CLASSIC6
+from crrl.env.schema import ROOT
+from crrl.models import registry
+from crrl.publication import policy, publish
 
 
 @pytest.fixture
@@ -139,7 +139,7 @@ def test_arena(server):
 def test_custom_cards(tmp_path):
     import numpy as np
     import torch
-    from crrlv2.env.engine import Engine
+    from crrl.env.engine import Engine
     from web.cr.play_server import Match, BadRequest
 
     torch.set_num_threads(1)

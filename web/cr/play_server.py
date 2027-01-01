@@ -18,15 +18,15 @@ from uuid import uuid4
 import numpy as np
 import torch
 
-from crrlv2.env.coordinates import tile_and_world, ui_mask
-from crrlv2.env.decks import CLASSIC6, LABELS, fixed
-from crrlv2.env.engine import Battle, Engine, OpeningReaction
-from crrlv2.env.schema import STRIDE_U32, WEIGHTS, OPENING_TICKS
-from crrlv2.env.reaction import legal_intents
-from crrlv2.models import registry
-from crrlv2.models.apex_deploy import PRESETS, init_seat_rng, sample_logits
-from crrlv2.models.primitives import COMPENSATED
-from crrlv2.publication import observation_from_manifest, policy
+from crrl.env.coordinates import tile_and_world, ui_mask
+from crrl.env.decks import CLASSIC6, LABELS, fixed
+from crrl.env.engine import Battle, Engine, OpeningReaction
+from crrl.env.schema import STRIDE_U32, WEIGHTS, OPENING_TICKS
+from crrl.env.reaction import legal_intents
+from crrl.models import registry
+from crrl.models.apex_deploy import PRESETS, init_seat_rng, sample_logits
+from crrl.models.primitives import COMPENSATED
+from crrl.publication import observation_from_manifest, policy
 from .analysis import load_heads, placements, predictions
 
 HTML = Path(__file__).with_name('play.html')

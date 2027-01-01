@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>皇室战争 · CRRLv2</title>
+<title>皇室战争 · CRRL</title>
 <style>
 :root{
   color-scheme:dark;
@@ -541,7 +541,7 @@ function applyState(data) {
       }));
     }
     $('mirror-title').textContent = data.deck_title;
-    document.title = `${data.deck_title} · CRRLv2`;
+    document.title = `${data.deck_title} · CRRL`;
     feedbackUntil = 0;
   } else if (data.ended || (selected !== null && state.human.hand[selected] !== data.human.hand[selected])) {
     cancelDrag(true);
