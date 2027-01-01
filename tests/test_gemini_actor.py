@@ -8,17 +8,17 @@ import pytest
 import torch
 from torch import nn
 
-from crrlv2.env._tables import load_schema_v2
-from crrlv2.env.decks import fixed
-from crrlv2.env.engine import OpeningReaction, vector
-from crrlv2.models import registry
-from crrlv2.models.board_input import BoardFrames
-from crrlv2.models.board_player import BoardPlayer
-from crrlv2.models.gemini import STATE, Actor
-from crrlv2.models.primitives import FP32
-from crrlv2.models.recurrent_state import mirror_state, zero_state
-from crrlv2.models.symmetry import even_hands, mirror_tiles
-from crrlv2.policy import distribution
+from crrl.env._tables import load_schema_v2
+from crrl.env.decks import fixed
+from crrl.env.engine import OpeningReaction, vector
+from crrl.models import registry
+from crrl.models.board_input import BoardFrames
+from crrl.models.board_player import BoardPlayer
+from crrl.models.gemini import STATE, Actor
+from crrl.models.primitives import FP32
+from crrl.models.recurrent_state import mirror_state, zero_state
+from crrl.models.symmetry import even_hands, mirror_tiles
+from crrl.policy import distribution
 
 ALL_AUX = ('value', 'opp_deck', 'opp_cycle', 'opp_elixir', 'self_cycle')
 TRAIN_AUX = ('value', 'opp_deck', 'opp_cycle', 'opp_elixir')
