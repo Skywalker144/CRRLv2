@@ -22,8 +22,8 @@
 
 | 环节 | 入口 |
 |---|---|
-| 模拟器与观测 | [实体打包](../sim/src/pack_v4.hpp) · [棋盘打包](../sim/src/pack_board.hpp) · [引擎接口](../python/crrlv2/env/engine.py) · [协议测试](../tests/test_human_protocol_gatekeeper.py) |
-| 网络与学习 | [模型注册](../python/crrlv2/models/registry.py) · [对手联赛](../python/crrlv2/training/league.py) · [采集](../python/crrlv2/training/collector.py) · [优化](../python/crrlv2/training/learner.py) · [配置](../configs/) |
-| 对战与复查 | [对战](../python/crrlv2/evaluation.py) · [联合 Elo](../python/crrlv2/joint_elo.py) · [绘图](../python/crrlv2/plotting.py) · [试玩](../web/cr/play_server.py) |
+| 模拟器与观测 | [实体打包](../sim/src/pack_v4.hpp) · [棋盘打包](../sim/src/pack_board.hpp) · [引擎接口](../python/crrl/env/engine.py) · [协议测试](../tests/test_human_protocol_gatekeeper.py) |
+| 网络与学习 | [模型注册](../python/crrl/models/registry.py) · [对手联赛](../python/crrl/training/league.py) · [采集](../python/crrl/training/collector.py) · [优化](../python/crrl/training/learner.py) · [配置](../configs/) |
+| 对战与复查 | [对战](../python/crrl/evaluation.py) · [联合 Elo](../python/crrl/joint_elo.py) · [绘图](../python/crrl/plotting.py) · [试玩](../web/cr/play_server.py) |
 
 [历史研究](archive/README.md)保留当时的假设、失败记录和旧协议。协作与运行权限见 [AGENTS.md](../AGENTS.md)，来源与许可见[第三方声明](../THIRD_PARTY_NOTICES.md)。

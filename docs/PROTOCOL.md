@@ -46,8 +46,8 @@
 
 ## 训练时如何使用隐藏信息
 
-实战只靠[延迟画面](../python/crrlv2/env/engine.py)、自己的动作历史和记忆决策。网页分析和回溯也不能给策略递送额外信息。
+实战只靠[延迟画面](../python/crrl/env/engine.py)、自己的动作历史和记忆决策。网页分析和回溯也不能给策略递送额外信息。
 
-当前训练允许把隐藏信息用作答案。在提交时刻 t，[记牌和算费标签](../python/crrlv2/training/auxiliary.py)与玩家看到的画面一起对齐到 t−5。Critic 可以读取 t 时刻双方的特权状态。Actor 价值和 Critic 主价值的在线目标都对应 t。训练标签与 Critic 输出不进入 Actor 输入。报告实验时分别说明是否使用人工动作先验、隐藏信息监督和特权 Critic。
+当前训练允许把隐藏信息用作答案。在提交时刻 t，[记牌和算费标签](../python/crrl/training/auxiliary.py)与玩家看到的画面一起对齐到 t−5。Critic 可以读取 t 时刻双方的特权状态。Actor 价值和 Critic 主价值的在线目标都对应 t。训练标签与 Critic 输出不进入 Actor 输入。报告实验时分别说明是否使用人工动作先验、隐藏信息监督和特权 Critic。
 
-[协议定义](../python/crrlv2/env/schema.py)和[协议门禁](../tests/test_human_protocol_gatekeeper.py)约束这条边界。具体网络和训练监督见[实验记录](experiments/README.md)。
+[协议定义](../python/crrl/env/schema.py)和[协议门禁](../tests/test_human_protocol_gatekeeper.py)约束这条边界。具体网络和训练监督见[实验记录](experiments/README.md)。

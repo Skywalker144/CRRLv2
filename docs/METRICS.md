@@ -1,6 +1,6 @@
-# 怎么读 CRRLv2 的训练图
+# 怎么读 CRRL 的训练图
 
-先看能不能打赢，再看输在哪。[绘图程序](../python/crrlv2/plotting.py)从已落盘的记录生成图表。比较多次训练时，从[实验记录](experiments/README.md)查当次联合天梯、校时时钟和评测覆盖范围。单次训练的 `strength.png` 可能只接入自己的历史权重。
+先看能不能打赢，再看输在哪。[绘图程序](../python/crrl/plotting.py)从已落盘的记录生成图表。比较多次训练时，从[实验记录](experiments/README.md)查当次联合天梯、校时时钟和评测覆盖范围。单次训练的 `strength.png` 可能只接入自己的历史权重。
 
 | 我想知道 | 先看哪张 | 最容易误读的地方 |
 |---|---|---|
@@ -91,7 +91,7 @@
 
 **怎样读 Own order。** 假设未显示的三张牌按基础 ID 升序为 A、B、C。牌序头输出六个分数，依次对应 `ABC、ACB、BAC、BCA、CAB、CBA`。A、B、C 由己方八张牌、四张手牌和预告牌确定。假设刚刚依次打出 A、B 并补齐，队尾两张就是 A、B，此时正确答案是 CAB。不同版本可以从 GRU 或决策层读取特征，关闭该头的旧配方没有此成绩。
 
-[标签](../python/crrlv2/training/auxiliary.py)按玩家看到的时刻计算。出牌未执行、被拒或使用技能都不会推进循环。缺牌、重复、牌组不符和开局未补齐两次的样本不进入损失。训练看 `learn.ppo.self_cycle_accuracy` 和 `sample_counts.valid_self_cycles`，固定探针看 `self_cycle_accuracy` 和 `self_cycle_decisions`。无样本时准确率留空。准确率按有效样本数加权，训练损失则按优化器步取平均。没有有效牌序的步对该项损失贡献为零。长时间不换牌可能让同一个顺序被重复计分，不能把每拍都当独立测验。
+[标签](../python/crrl/training/auxiliary.py)按玩家看到的时刻计算。出牌未执行、被拒或使用技能都不会推进循环。缺牌、重复、牌组不符和开局未补齐两次的样本不进入损失。训练看 `learn.ppo.self_cycle_accuracy` 和 `sample_counts.valid_self_cycles`，固定探针看 `self_cycle_accuracy` 和 `self_cycle_decisions`。无样本时准确率留空。准确率按有效样本数加权，训练损失则按优化器步取平均。没有有效牌序的步对该项损失贡献为零。长时间不换牌可能让同一个顺序被重复计分，不能把每拍都当独立测验。
 
 ## value.png　价值和终局得分
 
@@ -108,7 +108,7 @@ PPO steps 对照计划和保留步数。Dropped 是因回滚丢掉的当前步�
 
 **Card KL、Card H、Tile H 是探索权重。** 图中只显示当次记录中有非零值的项。Memento 新配方用 Card KL 和 Tile H，两者都是 0.002，画在同一高度。旧配方用 Card H 0.006 与衰减的 Tile H。Card H 权重为 0 时仍可在行为图看到选牌熵。上排用来判断回滚的 KL 比较更新前后的策略与采集策略，用途不同。
 
-**辅助梯度怎么看？** [诊断代码](../python/crrlv2/training/learner.py)在有选择的一个微批上，分别求各任务对共享参数的梯度。单项相对强度等于该项系数乘范数，再除以 `policy_norm`。`combined.ratio` 先合并加权梯度向量再求范数，各项可能互相抵消。它们衡量更新前的局部训练信号，无法直接换算成棋力贡献。
+**辅助梯度怎么看？** [诊断代码](../python/crrl/training/learner.py)在有选择的一个微批上，分别求各任务对共享参数的梯度。单项相对强度等于该项系数乘范数，再除以 `policy_norm`。`combined.ratio` 先合并加权梯度向量再求范数，各项可能互相抵消。它们衡量更新前的局部训练信号，无法直接换算成棋力贡献。
 
 ## dynamics.png 与 ppg.png　可选训练任务
 
@@ -121,7 +121,7 @@ PPO steps 对照计划和保留步数。Dropped 是因回滚丢掉的当前步�
 - 看每轮各阶段秒数与显存峰值。PPO、Critic 独立计时，未执行 PPG 时为 0。Allocated 是 PyTorch 分配峰值，Reserved 包含分配器缓存。显存峰值的统计窗口以采集器和训练循环为准。
 - 历史对手池增大时，检查每轮冻结推理总行数、调用次数、平均每批行数与 CUDA Graph 命中率。对手版本多时同样多的玩家可能分成更多小批。图命中低还可能是批量超过缓存上限。
 - **Faults and dropped pairs** 中 Timeout 是超过配对轮龄，Overflow 是换边队列已满时淘汰了最早的待领局，Fault pairs 另记故障。图上画每轮新增。日志的 `league.expired_pairs` 是累计数，可以按原因拆为超龄和溢出，也可以按对局来源拆为自博弈和历史对手。两组不能再相加。过期只作废配对得分，已采的有效 PPO 样本仍可训练。它和单个指令的 `stale_rejected` 是两件事。
-- [健康检查](../python/crrlv2/training/health.py)将最近至多 16 轮汇总在 `health.json` 的 `window`。显存保留超过 28 GiB、非有限回滚、初始 KL 缺失或超过 0.0001、窗口内引擎故障多于 1 次且超过 0.1% 均触发保护。过期意图另计。
+- [健康检查](../python/crrl/training/health.py)将最近至多 16 轮汇总在 `health.json` 的 `window`。显存保留超过 28 GiB、非有限回滚、初始 KL 缺失或超过 0.0001、窗口内引擎故障多于 1 次且超过 0.1% 均触发保护。过期意图另计。
 
 ## 回滚究竟损失了多少
 
