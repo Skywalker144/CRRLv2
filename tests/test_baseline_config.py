@@ -3,11 +3,11 @@ from dataclasses import asdict, fields, replace
 
 import pytest
 
-from crrlv2.arena_report import _purity
-from crrlv2.env.schema import ROOT, Observation
-from crrlv2.models import registry
-from crrlv2.profiles import SECTIONS, load_profile
-from crrlv2.training.schedules import training_schedule
+from crrl.arena_report import _purity
+from crrl.env.schema import ROOT, Observation
+from crrl.models import registry
+from crrl.profiles import SECTIONS, load_profile
+from crrl.training.schedules import training_schedule
 
 BASE = ROOT / 'configs/baseline'
 
@@ -129,8 +129,8 @@ def test_inactive_heads_absent_and_ppg_independent(head):
 
 
 def test_actor_value_weight_routing():
-    from crrlv2.models import DualLaneCritic
-    from crrlv2.training import Learner
+    from crrl.models import DualLaneCritic
+    from crrl.training import Learner
     cfg = replace(load_profile(BASE), cuda_graphs=False, ppg_every=2,
                   actor_value_weight=.07, ppg_actor_value_weight=.8, ppg_opp_elixir_weight=0.)
     actor = registry.build(cfg.profile, enabled_aux=cfg.enabled_aux)
@@ -142,7 +142,7 @@ def test_actor_value_weight_routing():
 
 
 def test_archived_value_keys_are_only_read_by_reports():
-    from crrlv2.arena_report import _recorded_config
+    from crrl.arena_report import _recorded_config
     saved = dict(ppo_value_weight=0., ppg_value_weight=1., ppg_every=0,
                  max_pending_pairs_per_slot=8, card_entropy_weight=.006)
     archive = _recorded_config(saved)

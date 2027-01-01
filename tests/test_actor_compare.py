@@ -8,15 +8,15 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.env.schema import ROOT
-from crrlv2.models import DualLaneCritic, registry
-from crrlv2.profiles import load_profile
-from crrlv2.training import live, ppo, sequences
-from crrlv2.training.collector import Collector, RolloutConfig
-from crrlv2.training.learner import Learner
-from crrlv2.training.replay import TerminalReplay
-from crrlv2.training.returns import prepare_targets
-from crrlv2.training.schedules import training_schedule
+from crrl.env.schema import ROOT
+from crrl.models import DualLaneCritic, registry
+from crrl.profiles import load_profile
+from crrl.training import live, ppo, sequences
+from crrl.training.collector import Collector, RolloutConfig
+from crrl.training.learner import Learner
+from crrl.training.replay import TerminalReplay
+from crrl.training.returns import prepare_targets
+from crrl.training.schedules import training_schedule
 
 
 @pytest.mark.parametrize('name', ('legacy_tf', 'legacy_v2', 'astra_v2', 'claude_v2', 'gemini_v2',

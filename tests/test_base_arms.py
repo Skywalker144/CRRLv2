@@ -10,17 +10,17 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2 import heuristic_bot
-from crrlv2.env.decks import fixed
-from crrlv2.env.engine import Battle, Engine, vector
-from crrlv2.env.reaction import Reaction, legal_intents
-from crrlv2.env.schema import ROOT
-from crrlv2.models import registry
-from crrlv2.models.recurrent_actor import _enemy_context
-from crrlv2.profiles import load_profile
-from crrlv2.provenance import effective_config
-from crrlv2.training import checkpoint, ppo, sequences
-from crrlv2.training.learner import _macro
+from crrl import heuristic_bot
+from crrl.env.decks import fixed
+from crrl.env.engine import Battle, Engine, vector
+from crrl.env.reaction import Reaction, legal_intents
+from crrl.env.schema import ROOT
+from crrl.models import registry
+from crrl.models.recurrent_actor import _enemy_context
+from crrl.profiles import load_profile
+from crrl.provenance import effective_config
+from crrl.training import checkpoint, ppo, sequences
+from crrl.training.learner import _macro
 from web.cr.play_server import View
 
 BASE = ROOT/'configs/baseline'
@@ -130,7 +130,7 @@ def test_shards_cover_full_update_and_macro_denominators(length):
 
 
 def test_web_strict_packet_parity_and_bot():
-    from crrlv2.env.schema import OPENING_TICKS
+    from crrl.env.schema import OPENING_TICKS
     decks = fixed('xbow'),fixed('hog-cycle')
     with Engine(web=True) as engine, vector(1,workers=1) as env:
         view,battle = View(engine),Battle(engine)
@@ -199,9 +199,9 @@ def test_cuda_base_resume_twins(folder,extra_heads):
 
 @pytest.mark.cuda
 def test_cuda_gru_bptt64_training():
-    from crrlv2.training import Collector, Learner, TerminalReplay
-    from crrlv2.models import DualLaneCritic
-    from crrlv2.training.returns import prepare_targets
+    from crrl.training import Collector, Learner, TerminalReplay
+    from crrl.models import DualLaneCritic
+    from crrl.training.returns import prepare_targets
     cfg = replace(load_profile(CLASSIC),envs_per_chip=16,bptt_steps=64,ppg_every=1,critic_minibatches=4,
                   critic_inference_batch_size=32,frozen_graph_rows=32,opp_deck_weight=0.,opp_elixir_weight=0.,
                   self_cycle_weight=0.,ppg_self_cycle_weight=0.,
@@ -223,9 +223,9 @@ def test_cuda_gru_bptt64_training():
 
 @pytest.mark.cuda
 def test_cuda_training_anchors(folder):
-    from crrlv2.training import trainer
-    from crrlv2.publication import publish
-    from crrlv2.plotting import _evaluation_data
+    from crrl.training import trainer
+    from crrl.publication import publish
+    from crrl.plotting import _evaluation_data
     other = publish(folder,registry.build('rs_3m_gru',seed=7),0)
     sha = checkpoint.digest(other)
     cfg = replace(load_profile(CLASSIC),eval_pairs=1,eval_opponent=str(other),elo_ladder='',probe_games=0)
@@ -263,8 +263,8 @@ def test_delayed_bot_independent_rows():
 
 @pytest.mark.cuda
 def test_cuda_compact_vs_split_arena(folder,monkeypatch):
-    from crrlv2 import autoelo, evaluation, eval_suite
-    from crrlv2.publication import publish
+    from crrl import autoelo, evaluation, eval_suite
+    from crrl.publication import publish
     paths = [publish(folder,registry.build(name,observation=registry.A1),i)
              for i,name in enumerate(('rs_3m_gru','rs_10m_gru'))]
     entries = list(eval_suite._entries(paths).values())
@@ -273,8 +273,8 @@ def test_cuda_compact_vs_split_arena(folder,monkeypatch):
                  decks=(fixed('hog-cycle'),fixed('xbow'))) for i in range(8)]
     original = evaluation._bank
     trace = {}
-    def observe(env,group,*args):
-        bank = original(env,group,*args)
+    def observe(env,group,*args,**kwargs):
+        bank = original(env,group,*args,**kwargs)
         state = next(bank)
         for t in range(40):
             wire = yield state
