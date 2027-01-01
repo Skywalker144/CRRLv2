@@ -5,10 +5,10 @@ import json
 import numpy as np
 import pytest
 
-from crrlv2 import global_elo as elo
-from crrlv2.env.schema import ROOT
-from crrlv2.profiles import load_profile
-from crrlv2.training import checkpoint as cp
+from crrl import global_elo as elo
+from crrl.env.schema import ROOT
+from crrl.profiles import load_profile
+from crrl.training import checkpoint as cp
 
 
 def test_sparse_ladder_and_common_draws():
@@ -53,7 +53,7 @@ def test_isolation_and_digest(tmp_path):
 
 
 def test_holdout_guard(monkeypatch):
-    from crrlv2 import eval_suite
+    from crrl import eval_suite
     cfg = load_profile(ROOT/'configs/baseline')
     monkeypatch.setattr(eval_suite,'HOLDOUT_SEEDS',(3201,4201))
     for field in ('elo_seed','eval_seed'):
@@ -64,7 +64,7 @@ def test_holdout_guard(monkeypatch):
 
 
 def test_training_axis_and_ladder_isolation(tmp_path,monkeypatch):
-    from crrlv2 import plotting
+    from crrl import plotting
     events = [dict(update=u,pool='fixed',global_elo=dict(ladder_id='same',rating=1000+u,
                    ci95=[970,1040])) for u in (1,3)]
     def write(name, rows):
@@ -87,8 +87,8 @@ def test_training_axis_and_ladder_isolation(tmp_path,monkeypatch):
 
 def test_joint_ladder_excludes_self_and_pins_previous(tmp_path, monkeypatch):
     """Exercise real manifests, deck strata and caches with deterministic paired results."""
-    from crrlv2.models import registry
-    from crrlv2.publication import publish
+    from crrl.models import registry
+    from crrl.publication import publish
 
     def fixture(entries, jobs, cfg, complete, stopping):
         for i, job in enumerate(jobs):
@@ -122,7 +122,7 @@ def test_joint_ladder_excludes_self_and_pins_previous(tmp_path, monkeypatch):
 
 
 def test_joint_fit_variable_budgets_shared_bootstrap_and_connectivity():
-    from crrlv2.joint_elo import _fit
+    from crrl.joint_elo import _fit
 
     edges = [dict(left='b',right='a',pair_scores=[0.,1.,.75,.75]),
              dict(left='c',right='b',pair_scores=[0.,1.,.75,.75]),
@@ -147,7 +147,7 @@ def test_joint_fit_variable_budgets_shared_bootstrap_and_connectivity():
 
 
 def test_joint_pair_schedule():
-    from crrlv2.joint_elo import _schedule
+    from crrl.joint_elo import _schedule
     cfg = load_profile(ROOT/'configs/baseline')
     nodes = [dict(update=u,sha256=str(u)) for u in range(0,401,50)]
     def schedule(i):
@@ -162,8 +162,8 @@ def test_joint_pair_schedule():
 
 @pytest.fixture
 def joint_run(tmp_path,monkeypatch):
-    from crrlv2.models import registry
-    from crrlv2.publication import publish
+    from crrl.models import registry
+    from crrl.publication import publish
     cfg = replace(load_profile(ROOT/'configs/baseline_classic6'),elo_ladder='joint',
                   elo_pairs=6,elo_skip_pairs=3,elo_bootstrap=40,elo_reference_every=2,probe_games=4)
     calls = []
@@ -246,8 +246,8 @@ def test_joint_reference_origin_and_isolation(tmp_path,joint_run):
 
 
 def test_joint_no_self_games_or_seed_overlap(tmp_path,joint_run):
-    from crrlv2.models import registry
-    from crrlv2.publication import publish
+    from crrl.models import registry
+    from crrl.publication import publish
 
     cfg,make,calls,_ = joint_run
     run = tmp_path/'repeated'
