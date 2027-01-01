@@ -3,8 +3,8 @@ import numpy as np
 import pytest
 import torch
 from types import SimpleNamespace
-from crrlv2.training import ppo
-from crrlv2.policy import centered_soft_cap
+from crrl.training import ppo
+from crrl.policy import centered_soft_cap
 
 
 def _entropy_case(device):
@@ -83,7 +83,7 @@ def test_uniform_kl_exact_value_sign_and_gradient_isolation():
 @pytest.mark.cuda
 @pytest.mark.parametrize('uniform',[False,True])
 def test_cuda_chain_graph_exact(uniform):
-    from crrlv2.training.graphs import _Graph
+    from crrl.training.graphs import _Graph
     packed,raw = _entropy_case('cuda')
     def step(b):
         x = b['raw'].detach().requires_grad_()

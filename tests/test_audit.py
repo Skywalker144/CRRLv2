@@ -10,13 +10,13 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2 import autoelo, evaluation, experiment
-from crrlv2.env.schema import ACTOR, ROOT
-from crrlv2.profiles import load_profile
-from crrlv2.provenance import reconcile
-from crrlv2.training import checkpoint as cp, trainer
-from crrlv2.training.league import League
-from crrlv2.training.health import analyze
+from crrl import autoelo, evaluation, experiment
+from crrl.env.schema import ACTOR, ROOT
+from crrl.profiles import load_profile
+from crrl.provenance import reconcile
+from crrl.training import checkpoint as cp, trainer
+from crrl.training.league import League
+from crrl.training.health import analyze
 
 
 @pytest.fixture

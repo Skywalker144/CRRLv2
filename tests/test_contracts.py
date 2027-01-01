@@ -2,12 +2,12 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.env.coordinates import from_world, mirror, mirror_world, tile_and_world, to_world, ui_mask
-from crrlv2.env.decks import (CLASSIC6, POOLS, assert_generated_deck, classic_core_80, fixed,
+from crrl.env.coordinates import from_world, mirror, mirror_world, tile_and_world, to_world, ui_mask
+from crrl.env.decks import (CLASSIC6, POOLS, assert_generated_deck, classic_core_80, fixed,
                               load_decks, sample_pair)
-from crrlv2.env.engine import Battle, Engine
-from crrlv2.models.apex_deploy import (apply_eval_temp_7way, extract_legal_masks, temperatures)
-from crrlv2.env.schema import verify_files, Observation
+from crrl.env.engine import Battle, Engine
+from crrl.models.apex_deploy import (apply_eval_temp_7way, extract_legal_masks, temperatures)
+from crrl.env.schema import verify_files, Observation
 from web.cr.play_server import View
 
 
