@@ -10,7 +10,7 @@ from ..env.schema import WEIGHTS, CONTRACT
 from ._parameters import ApexConfig, init_critic
 from .apex_deploy import _xy, load_static_table
 from .distribution import expectation
-from .primitives import BF16, attention, precision, project, rms
+from .primitives import BF16, attention, precision, project, rms, swiglu
 
 
 @dataclass
@@ -111,8 +111,8 @@ class DualLaneCritic(nn.Module):
             k = f'1_enc/{i}/'
             qkv = lin(rms(x, p[k+'n1']), k+'qkv').chunk(3, -1)
             x = x + .5*lin(attention(*qkv, vm, self.cfg.crit_heads, mode), k+'o')
-            gate, up = lin(rms(x, p[k+'n2']), k+'gate_up').chunk(2, -1)
-            x = (x + .5*lin(F.silu(gate)*up, k+'down'))*vm[..., None]
+            hidden = swiglu(lin(rms(x, p[k+'n2']), k+'gate_up'))
+            x = (x + .5*lin(hidden, k+'down'))*vm[..., None]
         x = rms(x, p['1_enc/final_n'])
         pool = x.sum(1)/vm.sum(1, keepdim=True).clamp_min(1)
         a, c, d, e = project(q, x, mode).unbind(1)
