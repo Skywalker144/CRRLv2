@@ -8,6 +8,9 @@ from .models.registry import ACTION_FORECAST, profile_name
 from .training.auxiliary import AUX_WEIGHT_KEYS
 from .training.rollout import RolloutConfig
 
+KL_KEYS = ('ppo_kl_target ppo_kl_tolerance ppo_kl_interval ppo_kl_beta_init '
+           'ppo_kl_beta_min ppo_kl_beta_max ppo_kl_factor')
+
 
 @dataclass(frozen=True)
 class TrainConfig:
@@ -86,6 +89,13 @@ class TrainConfig:
     ppo_joint_kl_limit: float = .025
     ppo_action_kl_limit: float = .025
     ppo_tile_kl_limit: float = .090
+    ppo_kl_target: float = 0.
+    ppo_kl_tolerance: float = .2
+    ppo_kl_interval: int = 10
+    ppo_kl_beta_init: float = .25
+    ppo_kl_beta_min: float = .01
+    ppo_kl_beta_max: float = 2.
+    ppo_kl_factor: float = 1.25
     ppo_z_weight: float = .001
     actor_value_weight: float = .02
     self_cycle_weight: float = .01
@@ -230,6 +240,12 @@ class TrainConfig:
                 or not 0 <= self.slow_emagnet_decay < 1
                 or min(self.opp_elixir_sigma, self.opp_deck_pos_weight) <= 0):
             raise ValueError('Invalid PPO or auxiliary settings')
+        if (self.ppo_kl_target < 0 or not 0 <= self.ppo_kl_tolerance < 1
+                or self.ppo_kl_interval < 1 or self.ppo_kl_factor <= 1
+                or not 0 < self.ppo_kl_beta_min <= self.ppo_kl_beta_init <= self.ppo_kl_beta_max
+                or (self.ppo_kl_target and
+                    self.ppo_kl_target * (1 + self.ppo_kl_tolerance) >= self.ppo_joint_kl_limit)):
+            raise ValueError('Invalid adaptive PPO KL target, interval or penalty bounds')
         if (not all(0 <= p <= 1 for p in self.elixir_play_probs)
                 or not 0 <= self.full_elixir_threshold <= 10
                 or not 0 <= self.elixir_prior_kl_floor <= self.elixir_prior_kl_weight
@@ -343,6 +359,7 @@ class TrainConfig:
         return dict(
             macro_ticks=2 * self.rollout_steps_per_env // self.ppo_minibatches,
             actor_micro=self.actor_microbatch_size, critic_micro=self.critic_microbatch_size,
+            kl_options=self._options(KL_KEYS) if self.ppo_kl_target else None,
             **self._options('seed bptt_steps total_frames lr_scale critic_epochs critic_minibatches ppg_every ppg_window ppg_dynamics_weight '
                             'critic_lr_mult emagnet_weight emagnet_decay slow_emagnet_weight slow_emagnet_decay '
                             'aux_grad_every opp_elixir_sigma idm_weight dynamics_weight '
