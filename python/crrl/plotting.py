@@ -256,7 +256,9 @@ def _training_data(folder):
               'dyn_count_2 dyn_count_4 dyn_count_5 dynamics_gain_6 dynamics_gain_8 dyn_count_6 dyn_count_8 '
               'dynamics_gain_wait dynamics_gain_play dyn_count_wait dyn_count_play '
               'non_wait_action_entropy card_entropy legal_card_tile_entropy chosen_card_tile_entropy '
-              'weighted_tile_entropy weighted_card_entropy weighted_card_uniform_kl emagnet_kl slow_emagnet_kl z_loss grad_norm clip_fraction gradient_clip_fraction '
+              'weighted_tile_entropy weighted_card_entropy weighted_card_uniform_kl emagnet_kl slow_emagnet_kl '
+              'old_policy_kl weighted_emagnet_kl weighted_slow_emagnet_kl weighted_old_policy_kl '
+              'wait_clip_fraction card_clip_fraction tile_clip_fraction z_loss grad_norm clip_fraction gradient_clip_fraction '
               'opp_deck opp_cycle opp_elixir self_cycle deck_recall cycle_accuracy self_cycle_accuracy elixir_mae', 'ppo.')
         group(learn.get('critic') or {}, 'loss main win_loss critic_value_explained_variance grad_norm '
               'gradient_clip_fraction online_main replay_main replay_win_loss '
@@ -264,6 +266,10 @@ def _training_data(folder):
         for name,diag in (learn.get('aux_grad') or {}).items():
             if isinstance(diag,dict):
                 group(diag, 'norm cosine ratio', name+'.')
+        group(learn.get('target_kl') or {}, 'target beta next_beta final_kl window_median', 'control.')
+        for name, diag in (learn.get('regularization_grad') or {}).items():
+            if isinstance(diag, dict):
+                group(diag, 'norm cosine ratio', 'reg.'+name+'.')
         for key in ('initial_policy_kl', 'peak_policy_kl'):
             for i,v in enumerate(learn.get(key) or []):
                 _append(data, f'{key}.{i}', u, v)
@@ -284,6 +290,20 @@ def _training_data(folder):
             for i, v in enumerate(learn.get('ppg_kl_heads') or []):
                 _append(data, f'kl.{i}', u, v)
         league = row.get('league') or {}
+        adaptive = league.get('adaptive_pfsp') or {}
+        group(adaptive, 'fraction target score pairs expected_hard_score', 'pfsp.')
+        for mode, stats in (adaptive.get('modes') or {}).items():
+            group(stats, 'score pairs', 'pfsp.'+mode+'.')
+        group(collector, 'history_fraction history_learner_fraction')
+        draws = (league.get('new_versions') or {}) if adaptive else {}
+        total_draws = sum(draws.values())
+        if total_draws:
+            ages = [0, 0, 0]
+            for version, count in draws.items():
+                age = u - 1 - int(version)
+                ages[0 if age < 100 else 1 if age < 500 else 2] += count
+            for i, count in enumerate(ages):
+                _append(data, f'pfsp.age{i}', u, count/total_draws)
         group(league, 'arch_gap pool_size max_fifo_len oldest_pair_age recent2_completed_share '
               'old_completed_share completed_frozen_pairs normal_pairs')
         for name, value in (league.get('deck_wr') or {}).items():
@@ -875,7 +895,8 @@ def _value(train, data, probe, status):
 
 
 def _optimization(data, status, cfg):
-    fig,a = _canvas(3,3,'Optimization and safeguards',status,5.3,3.15)
+    split = any(data.get(f'ppo.{k}_clip_fraction') for k in ('wait','card','tile'))
+    fig,a = _canvas(4 if split else 3,3,'Optimization and safeguards',status,5.3,3.15)
     for i,name in enumerate(('joint','action','tile')):
         limit = cfg.get(f'ppo_{name}_kl_limit')
         _panel(a[i],name.title()+' KL  ·  minibatch peaks',data,
@@ -883,8 +904,15 @@ def _optimization(data, status, cfg):
                refs=[limit] if limit else [],smooth=False)
     _panel(a[3],'PPO steps and dropped tail',data,[('ppo_planned_steps','Planned'),('actor_steps','Kept')],
            right=[('ppo_rollback_fraction','Dropped')],fmt=',.0f',rfmt='.1%',smooth=False)
-    _panel(a[4],'Clipping frequency',data,[('ppo.clip_fraction','Ratio'),
-           ('ppo.gradient_clip_fraction','Actor grad'),('critic.gradient_clip_fraction','Critic grad')],fmt='.1%')
+    gradients = [('ppo.gradient_clip_fraction','Actor grad'),('critic.gradient_clip_fraction','Critic grad')]
+    if split:
+        _panel(a[4],'Gradient clipping  ·  optimizer steps',data,gradients,fmt='.1%')
+        _panel(a[9],'Joint ratio outside clip range',data,[('ppo.clip_fraction','All free'),
+               ('ppo.wait_clip_fraction','WAIT')],fmt='.2%')
+        _panel(a[10],'Card plays  ·  joint ratio',data,[('ppo.card_clip_fraction','Card + tile')],fmt='.2%')
+        _panel(a[11],'Card plays  ·  conditional tile ratio',data,[('ppo.tile_clip_fraction','Tile')],fmt='.2%')
+    else:
+        _panel(a[4],'Clipping frequency',data,[('ppo.clip_fraction','Ratio'), *gradients],fmt='.1%')
     _panel(a[5],'Gradient norm before clipping',data,[('ppo.grad_norm','Actor'),('critic.grad_norm','Critic')],
            refs=[cfg['max_grad_norm']] if cfg.get('max_grad_norm') else [])
     exploration = [('card_uniform_kl_weight','Card KL'), ('card_entropy_weight','Card H'),
@@ -900,6 +928,72 @@ def _optimization(data, status, cfg):
     else:
         _panel(a[8],'Rollbacks  ·  cumulative',data,[('rollback.ppo','PPO'),('rollback.ppg','PPG'),
                ('rollback.critic','Critic'),('rollback.nonfinite','Nonfinite')],fmt=',.0f',smooth=False)
+    return fig
+
+
+def _regularization(data, status, cfg):
+    terms = [('fast','emagnet_kl','Fast EMA'), ('slow','slow_emagnet_kl','Slow EMA'),
+             ('old','old_policy_kl','Rollout')]
+    if not data.get('control.beta'):
+        fig, a = _canvas(1, 2, 'EMAgnet regularization', status, 6.5, 3.65)
+        for _, key, _ in terms[:2]:
+            weight = cfg.get(key.removesuffix('_kl')+'_weight')
+            if weight and data.get('ppo.'+key):
+                for x, y in zip(*_xy(data,'ppo.'+key)):
+                    _append(data,'ppo.weighted_'+key,float(x),float(y*weight))
+        _panel(a[0], 'EMA to policy  ·  pre-step KL', data,
+               [('ppo.'+k, label) for _, k, label in terms[:2]], fmt='.2e')
+        _panel(a[1], 'Weighted KL losses', data,
+               [('ppo.weighted_'+k, label) for _, k, label in terms[:2]], fmt='.2e')
+        return fig
+    fig, a = _canvas(3, 3, 'Policy regularization', status, 5.3, 3.15)
+    for i, (_, key, name) in enumerate(terms):
+        _panel(a[i], name+' to policy  ·  pre-step KL', data, [('ppo.'+key, 'Mean')], fmt='.2e')
+    _panel(a[3], 'Weighted KL losses', data,
+           [('ppo.weighted_'+k, label) for _, k, label in terms], fmt='.2e')
+    for index, key, title in ((4,'norm','Weighted gradient norm'),(5,'cosine','Gradient cosine vs policy'),
+                              (8,'ratio','Gradient norm relative to policy')):
+        _panel(a[index], title+'  ·  post-PPO', data,
+               [('reg.'+name+'.'+key, label) for name, _, label in terms],
+               refs=[0] if key=='cosine' else [], smooth=False, fmt='.2%' if key=='ratio' else '.3g')
+    target, tolerance = cfg.get('ppo_kl_target',0), cfg.get('ppo_kl_tolerance',0)
+    if target:
+        a[6].axhspan(target*(1-tolerance), target*(1+tolerance), color=COLORS[1], alpha=.16)
+    _panel(a[6],'Joint KL  ·  final minibatch',data,
+           [('control.final_kl','Post-step'), ('control.window_median','Median'), ('control.target','Target')],
+           fmt='.2e', styles=('-','-','--'), smooth=False)
+    _panel(a[7],'Rollout KL coefficient',data,[('control.beta','Beta used')],smooth=False)
+    return fig
+
+
+def _pfsp(data, latest, status, cfg):
+    fig, a = _canvas(3, 3, 'Adaptive PFSP', status, 5.5, 3.35)
+    _panel(a[0],'History share  ·  environment slots',data,
+           [('pfsp.target','Target'),('pfsp.fraction','Set'),('history_fraction','Actual')],
+           refs=[cfg[k] for k in ('pfsp_min_frac','pfsp_max_frac') if k in cfg],
+           fmt='.1%', smooth=False, styles=(':','--','-'))
+    _panel(a[1],'History share  ·  learner decisions',data,[('history_learner_fraction','Actual')],
+           fmt='.1%', smooth=False)
+    _panel(a[2],'Available opponents',data,[('pool_size','Pool')],fmt=',.0f',smooth=False)
+    _panel(a[3],'Completed pairs  ·  last 100 updates',data,[('pfsp.score','Score')],
+           right=[('pfsp.pairs','Pairs')],fmt='.1%',rfmt=',.0f',refs=[.5],smooth=False)
+    _panel(a[4],'Score by selection mode  ·  last 100',data,
+           [('pfsp.'+k+'.score',k.title()) for k in ('uniform','hard','balanced')],
+           fmt='.1%',refs=[.5],smooth=False)
+    _panel(a[5],'Hard opponents  ·  score',data,
+           [('pfsp.expected_hard_score','Expected now'),('pfsp.hard.score','Last 100')],
+           fmt='.1%',refs=[.5],smooth=False)
+    _panel(a[6],'Opponent age at draw  ·  updates',data,
+           [(f'pfsp.age{i}',k) for i,k in enumerate(('< 100','100–499','500+'))],fmt='.1%')
+    versions = ((latest.get('league') or {}).get('pfsp_opponents') or {})
+    scores = defaultdict(lambda: array('d'))
+    for v in sorted(versions,key=int):
+        if versions[v].get('mass'):
+            _append(scores, 'score', int(v), versions[v].get('score'))
+    _panel(a[7],'Current estimates by opponent',scores,[('score','Score')],
+           xlabel='Snapshot update',fmt='.1%',refs=[.5],smooth=False)
+    _panel(a[8],'Score by deck  ·  decayed',data,[('deck.'+k,v) for k,v in DECK_LABELS.items()],
+           fmt='.1%',refs=[.5],smooth=False)
     return fig
 
 
@@ -990,6 +1084,10 @@ def plot_run(run_dir, *, output_dir=None, joint_fit=None):
             (_performance,(data,evaluation,probes,status)))]
         if any(data.get('casts.'+k) for k in SPELL_GROUPS):
             outputs.append(_save(_spells(data, status), output, 'spells.png'))
+        if data.get('control.beta') or data.get('ppo.emagnet_kl') or data.get('ppo.slow_emagnet_kl'):
+            outputs.append(_save(_regularization(data, status, cfg), output, 'regularization.png'))
+        if data.get('pfsp.fraction'):
+            outputs.append(_save(_pfsp(data, latest, status, cfg), output, 'pfsp.png'))
         if data.get('ppg_steps'):
             outputs.append(_save(_ppg(data, status), output, 'ppg.png'))
         if data.get('ppo.dynamics') or data.get('ppg.dynamics'):
