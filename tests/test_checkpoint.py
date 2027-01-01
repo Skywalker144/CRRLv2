@@ -9,11 +9,11 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import pytest
 
-from crrlv2.env.schema import ACTOR, ROOT
-from crrlv2.models.export import AUX_KEYS
-from crrlv2.profiles import load_profile
-from crrlv2.provenance import lease, reconcile
-from crrlv2.training import checkpoint as cp
+from crrl.env.schema import ACTOR, ROOT
+from crrl.models.export import AUX_KEYS
+from crrl.profiles import load_profile
+from crrl.provenance import lease, reconcile
+from crrl.training import checkpoint as cp
 
 
 @pytest.fixture
