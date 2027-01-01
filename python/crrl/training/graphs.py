@@ -79,7 +79,6 @@ class ActorGraphs:
         inputs = _inputs(b,_OBS+keys)
         inputs['counts'] = counts
         if phase=='ppo':
-            # Shape is part of the graph signature. Only scheduled PPO adds slot 2.
             inputs['betas'] = betas
         else:
             inputs['ref_act'],inputs['ref_tile'] = anchor
