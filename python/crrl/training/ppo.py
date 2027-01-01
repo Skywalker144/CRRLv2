@@ -166,7 +166,8 @@ def ev_sums(logits, targets, mask):
     return torch.stack((mask.float().sum(), y.sum(), y.square().sum(), error.sum(), error.square().sum()))
 
 
-def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0., clip_ratio=.2, ppo_log_ratio_limit=15.,
+def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0., slow_ema=None, slow_alpha=0.,
+             clip_ratio=.2, ppo_log_ratio_limit=15.,
              full_elixir_leak_weight=0., full_elixir_threshold=9.5, elixir_play_probs=MANA_PLAY_PROBS,
              ppo_z_weight=.001, wait_entropy_weight=0., card_entropy_weight=0., card_uniform_kl_weight=.002):
     opt, tile = actor_masks(b)
@@ -209,6 +210,9 @@ def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0., clip_ratio
     if ema is not None:
         terms['magnet'] = emagnet_fwd(ema, lp, free, n[FREE])
         loss = loss+alpha*terms['magnet']
+    if slow_ema is not None:
+        terms['slow_magnet'] = emagnet_fwd(slow_ema, lp, free, n[FREE])
+        loss = loss + slow_alpha * terms['slow_magnet']
     with torch.no_grad():
         wait = lp[0][..., 0].exp().clamp(1.e-7, 1.-1.e-7)
         gate = -(wait*wait.log()+(1-wait)*(1-wait).log())/math.log(2.)

@@ -5,11 +5,11 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.models.critic import ValueOutput
-from crrlv2.training import ppo,ppg
-from crrlv2.training.learner import normalize_advantages
-from crrlv2.training.returns import gae,compute_returns
-from crrlv2.training.schedules import training_schedule
+from crrl.models.critic import ValueOutput
+from crrl.training import ppo,ppg
+from crrl.training.learner import normalize_advantages
+from crrl.training.returns import gae,compute_returns
+from crrl.training.schedules import training_schedule
 
 
 def test_gae_and_masks():
@@ -96,6 +96,41 @@ def test_joint_and_tile_chain():
     assert t.grad[:3].abs().max() > 0
 
 
+def test_dual_emagnet_direction_and_gradients():
+    u = torch.zeros(2, 3712, device='cuda', dtype=torch.int32)
+    u[:, 1] = 65537
+    u[:, 176] = 1
+    u[:, 104] = 3
+    masks = ppo.legal_masks(u)
+    def output(x):
+        z = torch.zeros(2, 7, device='cuda')
+        t = torch.zeros(2, 4, 576, device='cuda')
+        z[:, 0] = x
+        t[:, 0, 1] = -x
+        return SimpleNamespace(act=z.requires_grad_(), tile=t.requires_grad_())
+    out = output(.2)
+    lp = ppo.logps(out, *masks)
+    actions = u.new_tensor([[1, 0], [1, 1]])
+    b = dict(packed=u, actions=actions, adv=torch.zeros(2, device='cuda'),
+             old_logp=ppo.selected(lp, actions).detach(), valid=u.new_ones(2).bool())
+    with torch.no_grad():
+        fast, slow = [ppo.logps(output(x), *masks) for x in (-.8, 1.1)]
+    loss, parts = ppo.ppo_loss(out, b, ppo.actor_counts(b), 0., 0., ema=fast, alpha=.01,
+                               slow_ema=slow, slow_alpha=.001, ppo_z_weight=0., card_uniform_kl_weight=0.)
+    def joint(pair):
+        a, t = pair
+        return torch.cat((a[:, :1], a[:, 1:2]+t[:, 0, :2]), 1)
+    ref = 0.
+    for name, w, anchor in [('magnet', .01, fast), ('slow_magnet', .001, slow)]:
+        expected = (joint(anchor).exp()*(joint(anchor)-joint(lp))).sum(1).mean()
+        torch.testing.assert_close(parts[name], expected)
+        ref = ref + w*expected
+    torch.testing.assert_close(loss, ref)
+    params = (out.act, out.tile)
+    torch.testing.assert_close(torch.autograd.grad(loss, params, retain_graph=True),
+                               torch.autograd.grad(ref, params))
+
+
 def test_ppg_exact_conditional_denominator():
     # One state with two playable cards and one with a single legal tile.
     u = torch.zeros(3, 3712, device='cuda', dtype=torch.int32)
@@ -120,7 +155,7 @@ def test_ppg_exact_conditional_denominator():
 
 
 def test_weighted_diagnostics():
-    from crrlv2.training.learner import _records
+    from crrl.training.learner import _records
     rows = [dict(h_gate=.1, counts=[1], loss=.2, ev_sums=[1, 1, 1, 0, 0]),
             dict(h_gate=.9, counts=[3], loss=.6, ev_sums=[3, -1, 1, 0, .5])]
     result = _records(rows)
