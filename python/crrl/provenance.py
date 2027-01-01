@@ -22,13 +22,21 @@ def effective_config(cfg):
     return asdict(cfg)
 
 
-_OPTIONAL_DEFAULTS = dict(dynamics_weight=0., ppg_window=1, ppg_dynamics_weight=0.)
+_OPTIONAL_DEFAULTS = dict(dynamics_weight=0., ppg_window=1, ppg_dynamics_weight=0.,
+                          pfsp_mode='legacy', pfsp_uniform_weight=0, pfsp_hard_weight=0,
+                          pfsp_balanced_weight=0, pfsp_half_life_updates=0,
+                          pfsp_adaptive=False, pfsp_min_frac=.1, pfsp_max_frac=.5,
+                          slow_emagnet_weight=0., slow_emagnet_decay=.9995)
 
 
 def manifest_config(cfg):
     """Keep pre-existing run identities when newer opt-in features are disabled."""
     config = effective_config(cfg)
     for name, default in _OPTIONAL_DEFAULTS.items():
+        if name == 'slow_emagnet_decay' and cfg.slow_emagnet_weight:
+            continue
+        if name in ('pfsp_min_frac', 'pfsp_max_frac') and cfg.pfsp_adaptive:
+            continue
         if config.get(name) == default:
             config.pop(name)
     if not config.get('pair_by_slot'):
@@ -53,7 +61,7 @@ def fingerprints(cfg=None):
     if cfg is not None:
         from .models.registry import layout_digest
         versions['policy_layout'] = layout_digest(cfg.profile)
-        if cfg.emagnet_weight:
+        if cfg.emagnet_weight or cfg.slow_emagnet_weight:
             versions['emagnet_clock'] = 'post-ppo-epoch-v1'
     if cfg is not None and cfg.eval_every and cfg.elo_ladder:
         from .global_elo import load_ladder, joint_fingerprint
@@ -83,7 +91,7 @@ def validate_identity(path, cfg, hashes):
 def lease(directory):
     directory = Path(directory).resolve()
     if not directory.is_relative_to(ROOT):
-        raise ValueError('Run directory must be inside CRRLv2')
+        raise ValueError('Run directory must be inside CRRL')
     directory.mkdir(parents=True, exist_ok=True)
     with (directory/'.lock').open('a') as f:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
