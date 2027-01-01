@@ -5,15 +5,15 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.models import registry
-from crrlv2.models.apex_deploy import _xy
-from crrlv2.models.legacy_v3 import Actor, cards, field, public_shapes
-from crrlv2.models.primitives import BF16, COMPENSATED, FP32
-from crrlv2.models.recurrent_state import mirror_echo, mirror_state
-from crrlv2.models.spatial import splat_weights
-from crrlv2.models.symmetry import even_hands, mirror_public, mirror_tiles
-from crrlv2.policy import legal_masks
-from crrlv2.publication import policy, publish
+from crrl.models import registry
+from crrl.models.apex_deploy import _xy
+from crrl.models.legacy_v3 import Actor, cards, field, public_shapes
+from crrl.models.primitives import BF16, COMPENSATED, FP32
+from crrl.models.recurrent_state import mirror_echo, mirror_state
+from crrl.models.spatial import splat_weights
+from crrl.models.symmetry import even_hands, mirror_public, mirror_tiles
+from crrl.policy import legal_masks
+from crrl.publication import policy, publish
 from test_legacy_v2_actor import AUX, _blank, _dyn, _scene, _trace
 
 
