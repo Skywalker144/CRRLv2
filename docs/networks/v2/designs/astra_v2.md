@@ -36,13 +36,13 @@
   下一拍状态   h[256]、occupancy[32,18,8]、ready + 公共 echo、orientation
 ```
 
-**信息边界。** 使用[方案 A](../CONTRACT.md)，沿用[公共解码](../../../../python/crrlv2/models/board_player.py)、开局快进 80 tick、每拍 5 tick、反应延迟 5 tick、D20。上一步点击是意图。没有新增字段、查询引擎或即时回执。公共层在重置前清除旧点击和判向，内核在读取该拍前截断 GRU 和差分。八卡全无效视为空帧，内核清零三项状态，外层只允许 WAIT。上一拍点击不再额外屏蔽。训练标签和 Critic 都不进入网络。
+**信息边界。** 使用[方案 A](../CONTRACT.md)，沿用[公共解码](../../../../python/crrl/models/board_player.py)、开局快进 80 tick、每拍 5 tick、反应延迟 5 tick、D20。上一步点击是意图。没有新增字段、查询引擎或即时回执。公共层在重置前清除旧点击和判向，内核在读取该拍前截断 GRU 和差分。八卡全无效视为空帧，内核清零三项状态，外层只允许 WAIT。上一拍点击不再额外屏蔽。训练标签和 Critic 都不进入网络。
 
-**场面和时间。** [记录与卷积](../../../../python/crrlv2/models/astra_v2/arena.py)按类型、图层、公开属性、阵营和真实位置编码。用半格站点加回相对偏移，单位、过程、痕迹和可定位的操作双线性分摊到相邻格心，边缘合并贡献。区域使用同一张公开覆盖表在格心的切片。保留 8 路当前密度及其一阶差，差分两端都转 BF16，跨段不会因一端精度较低引入假运动。
+**场面和时间。** [记录与卷积](../../../../python/crrl/models/astra_v2/arena.py)按类型、图层、公开属性、阵营和真实位置编码。用半格站点加回相对偏移，单位、过程、痕迹和可定位的操作双线性分摊到相邻格心，边缘合并贡献。区域使用同一张公开覆盖表在格心的切片。保留 8 路当前密度及其一阶差，差分两端都转 BF16，跨段不会因一端精度较低引入假运动。
 
 双方各分为当前、最近出现、最近结束三组，组内求和除以数量平方根，空组置零。最近出现依据画面上已知的年龄，过程和区域小于 5 tick，单位用量化年龄 ≤ 5/600 近似。该组可与当前组重叠，绝不把出现直接当作出牌。GRU 保留门偏置从 0 到 4 均匀初始化，允许不同通道从短到长保留证据。只有隐状态更新串行，其余按 N 并行。每席各自持有状态，不写入传入张量。
 
-**选位置与选牌。** [动作头](../../../../python/crrlv2/models/astra_v2/decision.py)以 32 通道格心为普通锚点，以可训练的 2×2 卷积生成 31×17 个偶数占地交点，在首行首列补零。两者都按 `18*y+x` 排列。每张牌用两个 32 维查询与对应锚点做缩放点积。一路直接输出原始落点分数。另一路在 `obs.tile_mask()` 内归一化，取加权位置特征及其与合法格均值之差，空集读零。行动损失可以训练共享锚点和第二个查询，不能直接调整第一个查询的权重。
+**选位置与选牌。** [动作头](../../../../python/crrl/models/astra_v2/decision.py)以 32 通道格心为普通锚点，以可训练的 2×2 卷积生成 31×17 个偶数占地交点，在首行首列补零。两者都按 `18*y+x` 排列。每张牌用两个 32 维查询与对应锚点做缩放点积。一路直接输出原始落点分数。另一路在 `obs.tile_mask()` 内归一化，取加权位置特征及其与合法格均值之差，空集读零。行动损失可以训练共享锚点和第二个查询，不能直接调整第一个查询的权重。
 
 每个行动 i 都与其余可见手牌、技能和预告 j 比较，包括眼下费用不足的牌。令 f 为延迟画面可用费，c 为显示费用，e 为上次点击费用，均除以 10，WAIT 费用为零。给共享网络输入两种差额及其绝对值。
 
@@ -53,7 +53,7 @@ d₁(i,j) = f − cᵢ − cⱼ − e
 
 这两个静态算式忽略将来回费和执行时机，表示上次点击未扣费或已扣费两种可能。差额可负，不做预演、扣费或重选。每对的数值投影与行动、另一选项的表示共同控制 64 维特征，再按可见项聚合。最后只用 WAIT、合法手牌和有效技能求比较均值，共用一个无偏置打分器。没有费用档位、特定牌加分或目标等待率。
 
-八卡和四手牌分别按基础 ID 排序以固定归约顺序，镜像牌与被复制牌可以同时存在。输出恢复显示槽序，仍用规范方向。[包装器与公共策略](../../../../python/crrlv2/policy.py)恢复物理坐标，普通格反射列为 17−x，偶数交点为 18−x，首列无效。完全对称的历史在外层平均镜像概率。内核始终返回有限 FP32 原始 logits，最终合法性、居中软限幅和采样交给公共层。
+八卡和四手牌分别按基础 ID 排序以固定归约顺序，镜像牌与被复制牌可以同时存在。输出恢复显示槽序，仍用规范方向。[包装器与公共策略](../../../../python/crrl/policy.py)恢复物理坐标，普通格反射列为 17−x，偶数交点为 18−x，首列无效。完全对称的历史在外层平均镜像概率。内核始终返回有限 FP32 原始 logits，最终合法性、居中软限幅和采样交给公共层。
 
 ## 代价
 
@@ -80,10 +80,10 @@ PPO 侧主要风险是卷积反传、确定性 `index_add_` 和逐时刻 GRU 隐
 
 ## 交接
 
-- 本说明为 `docs/networks/v2/designs/astra_v2.md`。实现仅在 [`__init__.py`](../../../../python/crrlv2/models/astra_v2/__init__.py)、[arena.py](../../../../python/crrlv2/models/astra_v2/arena.py)、[decision.py](../../../../python/crrlv2/models/astra_v2/decision.py)，测试为 [test_astra_v2_actor.py](../../../../tests/test_astra_v2_actor.py)。
-- 入口 `from crrlv2.models.astra_v2 import Actor, STATE`。构造 `Actor(enabled_aux=())`，调用 `actor(obs, state, reset_before, enabled_aux=())`。要求原生 Board v2 的规范方向 `BoardFrames`，包含独立 areas 和 cover，重置掩码为 `[B,T]`。返回 `ActorOutput` 和三项状态。单席 `h` 为 FP32 [256]，`occupancy` 为 BF16 [32,18,8]，`ready` 为 bool 标量。均由包装层按批置零，echo 与 orientation 也由包装层持有。
+- 本说明为 `docs/networks/v2/designs/astra_v2.md`。实现仅在 [`__init__.py`](../../../../python/crrl/models/astra_v2/__init__.py)、[arena.py](../../../../python/crrl/models/astra_v2/arena.py)、[decision.py](../../../../python/crrl/models/astra_v2/decision.py)，测试为 [test_astra_v2_actor.py](../../../../tests/test_astra_v2_actor.py)。
+- 入口 `from crrl.models.astra_v2 import Actor, STATE`。构造 `Actor(enabled_aux=())`，调用 `actor(obs, state, reset_before, enabled_aux=())`。要求原生 Board v2 的规范方向 `BoardFrames`，包含独立 areas 和 cover，重置掩码为 `[B,T]`。返回 `ActorOutput` 和三项状态。单席 `h` 为 FP32 [256]，`occupancy` 为 BF16 [32,18,8]，`ready` 为 bool 标量。均由包装层按批置零，echo 与 orientation 也由包装层持有。
 - 仅构造启用的 `aux.*`。对手三头从 GRU 读出 `opp_deck[124]`、`opp_cycle[124,5]`、`opp_elixir[21]`。全局 token 与 GRU 拼接供 `value[51]` 和可选的 `self_cycle[6]` 使用。旧配方关闭 self_cycle。部署时从 `core.named_parameters()` 排除所有以 `aux.` 开头的条目，其余参数以原键名和 FP32 值直接载入无辅助头的内核。角色、图层和排除自身的布尔表都是构造时重建的非持久 buffer。静态卡表和牌组成沿用 Board v2。
-- **尚未注册。** 集成人需将独立的 `astra_v2` 纳入 [recurrent_state.py](../../../../python/crrlv2/models/recurrent_state.py) 的 Board 变体、核对 [registry.py](../../../../python/crrlv2/models/registry.py) 的 profile、状态类型、参数映射和布局摘要，新建独立配置并保留旧 `astra` 的快照身份。之后再验协议门禁、原生注册路径、发布与重载、断点续训、网页、冻结图、CUDA BF16 梯度与整轮吞吐和显存。未做以上集成、训练或互打。
+- **尚未注册。** 集成人需将独立的 `astra_v2` 纳入 [recurrent_state.py](../../../../python/crrl/models/recurrent_state.py) 的 Board 变体、核对 [registry.py](../../../../python/crrl/models/registry.py) 的 profile、状态类型、参数映射和布局摘要，新建独立配置并保留旧 `astra` 的快照身份。之后再验协议门禁、原生注册路径、发布与重载、断点续训、网页、冻结图、CUDA BF16 梯度与整轮吞吐和显存。未做以上集成、训练或互打。
 
 ### CPU 自测
 
