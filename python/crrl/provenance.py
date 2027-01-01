@@ -10,6 +10,7 @@ from pathlib import Path
 
 import torch
 
+from .config import KL_KEYS, TrainConfig
 from .env.engine import Engine
 from .env.schema import ROOT, CONTRACT, Observation
 from .env.decks import ASSET, ASSET_SHA256
@@ -26,13 +27,16 @@ _OPTIONAL_DEFAULTS = dict(dynamics_weight=0., ppg_window=1, ppg_dynamics_weight=
                           pfsp_mode='legacy', pfsp_uniform_weight=0, pfsp_hard_weight=0,
                           pfsp_balanced_weight=0, pfsp_half_life_updates=0,
                           pfsp_adaptive=False, pfsp_min_frac=.1, pfsp_max_frac=.5,
-                          slow_emagnet_weight=0., slow_emagnet_decay=.9995)
+                          slow_emagnet_weight=0., slow_emagnet_decay=.9995,
+                          **{k: getattr(TrainConfig, k) for k in KL_KEYS.split()})
 
 
 def manifest_config(cfg):
     """Keep pre-existing run identities when newer opt-in features are disabled."""
     config = effective_config(cfg)
     for name, default in _OPTIONAL_DEFAULTS.items():
+        if name.startswith('ppo_kl_') and cfg.ppo_kl_target:
+            continue
         if name == 'slow_emagnet_decay' and cfg.slow_emagnet_weight:
             continue
         if name in ('pfsp_min_frac', 'pfsp_max_frac') and cfg.pfsp_adaptive:
@@ -47,6 +51,8 @@ def manifest_config(cfg):
 def matches_planned_config(stored, planned):
     """Tolerate only the disabled defaults omitted by manifest_config."""
     for name, default in _OPTIONAL_DEFAULTS.items():
+        if name.startswith('ppo_kl_') and planned.get('ppo_kl_target'):
+            continue
         if name not in stored and planned.get(name) == default:
             stored = {**stored, name: default}
     if 'pair_by_slot' not in stored and planned.get('pair_by_slot') is False:
@@ -63,6 +69,8 @@ def fingerprints(cfg=None):
         versions['policy_layout'] = layout_digest(cfg.profile)
         if cfg.emagnet_weight or cfg.slow_emagnet_weight:
             versions['emagnet_clock'] = 'post-ppo-epoch-v1'
+        if cfg.ppo_kl_target:
+            versions['ppo_kl_control'] = 'joint-k3-final-minibatch-median-v1'
     if cfg is not None and cfg.eval_every and cfg.elo_ladder:
         from .global_elo import load_ladder, joint_fingerprint
         versions['elo_ladder'] = (joint_fingerprint(cfg) if cfg.elo_ladder == 'joint'
