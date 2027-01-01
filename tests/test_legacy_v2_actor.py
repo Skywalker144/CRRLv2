@@ -5,21 +5,21 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.env.decks import fixed
-from crrlv2.env.engine import DEFAULT_LIB_V2_PATH, OpeningReaction, vector
-from crrlv2.env.reaction import legal_intents, stale_rejections
-from crrlv2.models import ActorOutput, registry
-from crrlv2.models.apex_deploy import extract_legal_masks
-from crrlv2.models.export import _archive
-from crrlv2.models.legacy_v2 import Actor, STATE, public_shapes
-from crrlv2.models.primitives import BF16, COMPENSATED, FP32
-from crrlv2.models.recurrent_state import (
+from crrl.env.decks import fixed
+from crrl.env.engine import DEFAULT_LIB_V2_PATH, OpeningReaction, vector
+from crrl.env.reaction import legal_intents, stale_rejections
+from crrl.models import ActorOutput, registry
+from crrl.models.apex_deploy import extract_legal_masks
+from crrl.models.export import _archive
+from crrl.models.legacy_v2 import Actor, STATE, public_shapes
+from crrl.models.primitives import BF16, COMPENSATED, FP32
+from crrl.models.recurrent_state import (
     action_echo, mirror_echo, mirror_state, record_action, reset_rows,
 )
-from crrlv2.models.symmetry import even_hands, mirror_public, mirror_tiles, sanitize_public_obs
-from crrlv2.policy import distribution, legal_masks
-from crrlv2.training import sequences
-from crrlv2.training.learner import AdamW
+from crrl.models.symmetry import even_hands, mirror_public, mirror_tiles, sanitize_public_obs
+from crrl.policy import distribution, legal_masks
+from crrl.training import sequences
+from crrl.training.learner import AdamW
 
 AUX = ("value", "opp_deck", "opp_cycle", "opp_elixir")
 VALID = 1 << 16
