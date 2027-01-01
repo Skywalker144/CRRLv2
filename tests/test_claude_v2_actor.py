@@ -6,15 +6,15 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.env._tables import load_schema_v2
-from crrlv2.env.decks import fixed
-from crrlv2.env.engine import OpeningReaction, vector
-from crrlv2.models._parameters import AUX_DIMS
-from crrlv2.models.board_player import BoardPlayer
-from crrlv2.models.claude_v2 import STATE, Actor
-from crrlv2.models.primitives import FP32
-from crrlv2.models.symmetry import even_hands, mirror_tiles
-from crrlv2.policy import distribution
+from crrl.env._tables import load_schema_v2
+from crrl.env.decks import fixed
+from crrl.env.engine import OpeningReaction, vector
+from crrl.models._parameters import AUX_DIMS
+from crrl.models.board_player import BoardPlayer
+from crrl.models.claude_v2 import STATE, Actor
+from crrl.models.primitives import FP32
+from crrl.models.symmetry import even_hands, mirror_tiles
+from crrl.policy import distribution
 
 AUX = tuple(AUX_DIMS)
 FIELDS = ('action_logits', 'tile_logits') + tuple(k + '_logits' for k in AUX)
@@ -340,7 +340,7 @@ def test_trace_alone_reaches_memory(threats, decoder):
 
 
 def test_splat_is_bilinear_and_mass_one():
-    from crrlv2.models.claude_v2.encode import splat
+    from crrl.models.claude_v2.encode import splat
     pos = torch.tensor([[[3.5, 10.5], [3.75, 10.5], [0.0, 0.0], [18.0, 32.0], [9.0, 16.25]]])
     live = torch.tensor([[True, True, True, True, False]])
     w = splat(pos, live, torch.float32)
