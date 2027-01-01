@@ -256,7 +256,7 @@ def _training_data(folder):
               'dyn_count_2 dyn_count_4 dyn_count_5 dynamics_gain_6 dynamics_gain_8 dyn_count_6 dyn_count_8 '
               'dynamics_gain_wait dynamics_gain_play dyn_count_wait dyn_count_play '
               'non_wait_action_entropy card_entropy legal_card_tile_entropy chosen_card_tile_entropy '
-              'weighted_tile_entropy weighted_card_entropy weighted_card_uniform_kl emagnet_kl z_loss grad_norm clip_fraction gradient_clip_fraction '
+              'weighted_tile_entropy weighted_card_entropy weighted_card_uniform_kl emagnet_kl slow_emagnet_kl z_loss grad_norm clip_fraction gradient_clip_fraction '
               'opp_deck opp_cycle opp_elixir self_cycle deck_recall cycle_accuracy self_cycle_accuracy elixir_mae', 'ppo.')
         group(learn.get('critic') or {}, 'loss main win_loss critic_value_explained_variance grad_norm '
               'gradient_clip_fraction online_main replay_main replay_win_loss '
@@ -455,7 +455,7 @@ def _output(run_dir):
     folder = Path(run_dir).resolve()
     if not folder.is_relative_to(ROOT) or any(folder.is_relative_to(ROOT/'data'/name)
             for name in ('baseline_v1_classic6', 'official_weights', 'reference')):
-        raise ValueError('Plot output must be inside a writable CRRLv2 directory')
+        raise ValueError('Plot output must be inside a writable CRRL directory')
     return folder
 
 

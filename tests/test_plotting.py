@@ -10,8 +10,8 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from crrlv2 import plotting as plots
-from crrlv2.env.decks import fixed
+from crrl import plotting as plots
+from crrl.env.decks import fixed
 
 
 @pytest.fixture
