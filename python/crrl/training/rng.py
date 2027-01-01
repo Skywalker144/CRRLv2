@@ -34,17 +34,19 @@ def first_sides(e, self_play=None):
     return np.tile(np.where(j < s, 0, (j - s) & 1).astype(np.uint8), 4)
 
 
-def _base(seed, bank, e, purpose, self_play=None):
+def _base(seed, bank, e, purpose, self_play=None, sides=None):
     # [chip, logical side, row]. The random field itself uses physical side.
-    side = first_sides(e,self_play).reshape(4, 1, e) ^ np.arange(2, dtype=_U)[None, :, None]
+    if sides is None:
+        sides = first_sides(e,self_play)
+    side = sides.reshape(4, 1, e) ^ np.arange(2, dtype=_U)[None, :, None]
     return _derive(seed, purpose, bank, np.arange(4)[:, None, None],
                    np.arange(e)[None, None, :], side)
 
 
-def action_keys(seed, bank, episode, decision, self_play=None):
+def action_keys(seed, bank, episode, decision, self_play=None, *, sides=None):
     """[C,2E,3,2] uint32. Each head consumes a distinct Threefry key."""
     e = episode.shape[-1]
-    x = _mix(_base(seed, bank, e, _ACTION,self_play) ^ np.asarray(episode[:, None], _U))
+    x = _mix(_base(seed, bank, e, _ACTION,self_play,sides) ^ np.asarray(episode[:, None], _U))
     x = _mix(x ^ np.asarray(decision[:, None], _U))
     x = _mix(x[..., None] ^ np.arange(3, dtype=_U)).reshape(4, 2 * e, 3)
     return np.stack((x >> _U(32), x), axis=-1).astype(np.uint32)
