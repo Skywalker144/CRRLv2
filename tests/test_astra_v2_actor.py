@@ -6,17 +6,17 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.board_policy import board_distribution
-from crrlv2.env.decks import fixed
-from crrlv2.env.engine import OpeningReaction, vector
-from crrlv2.models.astra_v2 import Actor, STATE
-from crrlv2.models.astra_v2.arena import _splat
-from crrlv2.models.board_input import BoardFrames, Marks
-from crrlv2.models.board_player import BoardPlayer
-from crrlv2.models.primitives import FP32
-from crrlv2.models.recurrent_state import action_echo, mirror_echo
-from crrlv2.models.symmetry import even_hands, mirror_tiles
-from crrlv2.policy import distribution, legal_masks
+from crrl.board_policy import board_distribution
+from crrl.env.decks import fixed
+from crrl.env.engine import OpeningReaction, vector
+from crrl.models.astra_v2 import Actor, STATE
+from crrl.models.astra_v2.arena import _splat
+from crrl.models.board_input import BoardFrames, Marks
+from crrl.models.board_player import BoardPlayer
+from crrl.models.primitives import FP32
+from crrl.models.recurrent_state import action_echo, mirror_echo
+from crrl.models.symmetry import even_hands, mirror_tiles
+from crrl.policy import distribution, legal_masks
 
 
 AUX = ('value', 'opp_deck', 'opp_cycle', 'opp_elixir')
