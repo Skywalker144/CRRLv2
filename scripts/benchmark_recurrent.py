@@ -14,10 +14,10 @@ import torch
 root = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(root/'python'),str(root)]
 
-from crrlv2 import autoelo, eval_suite, evaluation as ev
-from crrlv2.models.registry import PROFILES
-from crrlv2.profiles import output_dir
-from crrlv2.training import checkpoint as cp
+from crrl import autoelo, eval_suite, evaluation as ev
+from crrl.models.registry import PROFILES
+from crrl.profiles import output_dir
+from crrl.training import checkpoint as cp
 
 
 def measure(entries, jobs, settings, enabled):

@@ -1,10 +1,10 @@
 """Replay and live stepping must agree even with hidden input perturbations."""
 import torch
 import numpy as np
-from crrlv2.env.engine import vector
-from crrlv2.models import registry
-from crrlv2.models.recurrent_state import gather_rows, scatter_rows, reset_rows, action_echo
-from crrlv2.models.symmetry import mirror_public, mirror_tiles, even_hands
+from crrl.env.engine import vector
+from crrl.models import registry
+from crrl.models.recurrent_state import gather_rows, scatter_rows, reset_rows, action_echo
+from crrl.models.symmetry import mirror_public, mirror_tiles, even_hands
 
 
 def test_public_history_reset_and_reflection():
