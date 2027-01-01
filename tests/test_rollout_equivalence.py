@@ -138,7 +138,7 @@ def test_classic6_parallel_and_adaptive_seats_match_serial(cfg):
     opponents = [_policy_weights(registry.build(config.profile, seed=i)) for i in range(6)]
 
     def play(adaptive, graphs):
-        settings = replace(config, pfsp_adaptive=adaptive, frozen_graph_rows=graphs)
+        settings = replace(config, pfsp_adaptive=adaptive, frozen_graph_rows=graphs, cuda_graphs=bool(graphs))
         league = settings.make_league()
         for i, model in enumerate(opponents):
             league.register(model, i*50)
@@ -146,6 +146,9 @@ def test_classic6_parallel_and_adaptive_seats_match_serial(cfg):
             result = col.collect()
             if graphs:
                 assert len(col.frozen_graph.streams) > 1 and not col.metrics['frozen_eager_calls']
+                assert col.learner_graph.hits == settings.rollout().ticks
+            else:
+                assert col.learner_graph is None
             return result, [bank.learner_state for bank in col.banks], [bank.frozen_state for bank in col.banks]
 
     baseline, live, frozen = play(False, 0)
