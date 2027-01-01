@@ -5,17 +5,17 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.env.schema import ROOT
-from crrlv2.models import registry
-from crrlv2.profiles import load_profile
-from crrlv2.publication import check_opponent, load_tensors, policy, public_digest, publish
-from crrlv2.training import sequences
-from crrlv2.training.learner import AdamW, host_params
-from crrlv2.training.trainer import _policy_weights, shared_actor_weights
+from crrl.env.schema import ROOT
+from crrl.models import registry
+from crrl.profiles import load_profile
+from crrl.publication import check_opponent, load_tensors, policy, public_digest, publish
+from crrl.training import sequences
+from crrl.training.learner import AdamW, host_params
+from crrl.training.trainer import _policy_weights, shared_actor_weights
 
 
 def test_network_names_and_paired_comparison():
-    from crrlv2.experiment import experiment_plan
+    from crrl.experiment import experiment_plan
     assert registry.layout_digest('legacy_tf') == registry.layout_digest('rs_3m_gru')
     assert registry.build('legacy_tf').cfg.name == 'rs_3m_gru'
     for gpu, seed, micro in (('5090', 642, 256), ('5080', 643, 128)):
