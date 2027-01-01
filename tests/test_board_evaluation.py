@@ -5,16 +5,16 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2 import evaluation as ev, monitoring
-from crrlv2.env.decks import fixed
-from crrlv2.env.engine import Engine, OpeningReaction, vector
-from crrlv2.env.schema import ROOT, STRIDE_U32
-from crrlv2.global_elo import _protocol
-from crrlv2.models import DualLaneCritic, registry
-from crrlv2.models.apex_deploy import GREEDY, init_seat_rng, sample_logits
-from crrlv2.models.board_player import BOARD_VERSION, BoardOutput
-from crrlv2.profiles import load_profile
-from crrlv2.publication import policy, publish
+from crrl import evaluation as ev, monitoring
+from crrl.env.decks import fixed
+from crrl.env.engine import Engine, OpeningReaction, vector
+from crrl.env.schema import ROOT, STRIDE_U32
+from crrl.global_elo import _protocol
+from crrl.models import DualLaneCritic, registry
+from crrl.models.apex_deploy import GREEDY, init_seat_rng, sample_logits
+from crrl.models.board_player import BOARD_VERSION, BoardOutput
+from crrl.profiles import load_profile
+from crrl.publication import policy, publish
 from web.cr.analysis import load_heads, placements
 from web.cr.play_server import PlayableMatch
 
