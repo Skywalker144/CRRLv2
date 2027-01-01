@@ -10,7 +10,7 @@ import torch
 from . import ppo, ppg, sequences, idm, dynamics
 from ..models.registry import parameter_map, load_parameters
 from .auxiliary import AUX_TASKS, AUX_WEIGHT_KEYS
-from .schedules import training_schedule
+from .schedules import TargetKL, training_schedule
 from .ppg_window import Window
 from ..models.primitives import precision, BF16
 
@@ -157,7 +157,7 @@ def _records(rows):
     # Loss terms describe the average optimizer step. Conditional diagnostics
     # are population means and need the corresponding per-step sample counts.
     means = {k: np.mean([s[k] for s in rows], axis=0).tolist() for k in rows[0]
-             if k not in ('ev_sums', 'signal', 'good', 'card_kl_sums')}
+             if k not in ('ev_sums', 'signal', 'good', 'card_kl_sums', 'clip_counts')}
     for k, index in (('clip_fraction',ppo.FREE), ('card_entropy',ppo.MULTI_CARD),
                      ('replay_brier',1), ('h_gate', ppo.FREE), ('h_opt', ppo.MULTI_OPT), ('h_tile', ppo.MULTI_TILE),
                      ('h_chosen', ppo.CHOSEN_MULTI), ('online_main',2), ('replay_main',3),
@@ -197,6 +197,13 @@ def _records(rows):
         critic_labels = ('valid_positions','known_outcomes','online_positions','replay_positions')
         labels = critic_labels if 'online_main' in means else actor_labels
         means['sample_counts'] = dict(zip(labels,counts.tolist()))
+        if 'clip_counts' in rows[0]:
+            waits, wait_hits, card_hits, tile_hits = np.sum([s['clip_counts'] for s in rows], axis=0).astype(int)
+            cards = counts[ppo.CARD]
+            means['sample_counts']['wait_decisions'] = int(waits)
+            for key, hits, total in (('wait', wait_hits, waits), ('card', card_hits, cards),
+                                     ('tile', tile_hits, cards)):
+                means[key + '_clip_fraction'] = float(hits / total) if total else None
         del means['counts']
         if 'online_main' in means:
             if not counts[1]:
@@ -248,11 +255,12 @@ class Learner:
                  lr_scale=1., critic_epochs=1, critic_minibatches=None, ppg_every=0, actor_micro=256, critic_micro=256,
                  emagnet_weight=0., emagnet_decay=.995, compile=False, cuda_graphs=False, fast_embedding=False,
                  slow_emagnet_weight=0., slow_emagnet_decay=.9995,
-                 optimizer_options=None, bptt_steps=32, schedule_options=None, ppo_options=None,
+                 optimizer_options=None, bptt_steps=32, schedule_options=None, ppo_options=None, kl_options=None,
                  ppg_options=None, critic_options=None, ppo_limits=ppo.KL_LIMITS, ppg_limits=ppg.KL_LIMITS,
                  critic_lr_mult=2., aux_grad_every=0, opp_elixir_sigma=.35, opp_deck_pos_weight=1.,
                  idm_weight=0., dynamics_weight=0., ppg_dynamics_weight=0., ppg_window=1):
         self.schedule_options = schedule_options or {}
+        self.kl = TargetKL(**kl_options) if kl_options else None
         self.ppo_limits, self.ppg_limits = ppo_limits, ppg_limits
         self.critic_lr_mult = critic_lr_mult
         self.critic_options = critic_options or {}
@@ -337,9 +345,15 @@ class Learner:
             state['ema'] = host_params(self.ema)
         if self.slow_ema is not None:
             state['slow_ema'] = host_params(self.slow_ema)
+        if self.kl is not None:
+            state['target_kl'] = self.kl.state_dict()
         return state
 
     def load_state_dict(self, state):
+        if ('target_kl' in state) != (self.kl is not None):
+            raise ValueError('PPO KL controller layout mismatch')
+        if self.kl is not None:
+            self.kl.load_state_dict(state['target_kl'])
         if (('ppg_opt' in state) != bool(self.ppg_every) or ('ema' in state) != (self.ema is not None)
                 or ('slow_ema' in state) != (self.slow_ema is not None)):
             raise ValueError('Optimizer or reference layout mismatch')
@@ -393,7 +407,7 @@ class Learner:
         with precision(BF16) if self.compile else nullcontext():
             return self._accumulate(phase, data, q, sch, anchors)
 
-    def _backward(self, phase, b, n, beta_prior, beta_tile, anchor):
+    def _backward(self, phase, b, n, beta_prior, beta_tile, anchor, beta_kl=None):
         if phase == 'critic':
             out = self.train_critic(b['u'])
             loss, terms = ppo.critic_loss(out, b, n, **self.critic_options)
@@ -413,7 +427,7 @@ class Learner:
                 if not self.schedule_options.get('elixir_prior_kl_weight',0.):
                     beta_prior = 0.
                 loss, terms = ppo.ppo_loss(out,b,n,beta_prior,beta_tile,ema=ema,alpha=self.alpha,
-                                           slow_ema=slow_ema, slow_alpha=self.slow_alpha, **options)
+                                           slow_ema=slow_ema, slow_alpha=self.slow_alpha, beta_kl=beta_kl, **options)
                 if self.idm_weight:
                     terms.update(idm.losses(self.actor, b, n[ppo.IDM]))
                     loss = loss + self.idm_weight*terms['idm']
@@ -443,19 +457,20 @@ class Learner:
         if graph is not None and not graph.begin():
             graph = None
         rates = (sch['beta_prior'], sch['beta_tile']) if phase == 'ppo' else (0., 0.)
+        beta_kl = self.kl.beta if phase == 'ppo' and self.kl is not None else None
         if graph is not None:
-            betas = n.new_tensor(rates)
+            betas = n.new_tensor(rates if beta_kl is None else (*rates, beta_kl))
             def captured(batch):
                 anchor = (batch['ref_act'],batch['ref_tile']) if phase=='ppg' else None
-                prior,tile = batch['betas'].unbind() if phase=='ppo' else (0.,0.)
-                return self._backward(phase,batch,batch['counts'],prior,tile,anchor)
+                prior, tile, *kl = batch['betas'].unbind() if phase=='ppo' else (0.,0.)
+                return self._backward(phase,batch,batch['counts'],prior,tile,anchor,*kl)
         for i, b in enumerate(microbatches(data, q, self.micro[phase])):
             anchor = anchors[i] if anchors is not None else None
             result = None
             if graph is not None:
                 result = graph.backward(phase,b,n,betas,anchor,i==0,captured)
             if result is None:
-                result = self._backward(phase,b,n,*rates,anchor)
+                result = self._backward(phase,b,n,*rates,anchor,beta_kl)
             good, values = result
             ok &= good
             for k,x in values.items():
@@ -473,7 +488,7 @@ class Learner:
         result.update(good=bool(result['good']), signal=bool(result['signal']))
         return result
 
-    def _diagnose(self, data, groups):
+    def _diagnose(self, data, groups, *, regularizers=False):
         """Use a microbatch with an actual choice. Opening WAITs have no policy gradient."""
         for group in groups:
             for b in microbatches(data,group,self.micro['ppo']):
@@ -485,21 +500,29 @@ class Learner:
             break
         else:
             return {'policy_norm':0., 'skipped':'no_free_actions'}
-        active = tuple(self.weights['ppo'])
-        out = sequences.forward(self.actor,b,active,return_features=bool(self.dynamics_weight))
-        if self.dynamics_weight:
+        active = () if regularizers else tuple(self.weights['ppo'])
+        dynamics_active = bool(self.dynamics_weight) and not regularizers
+        out = sequences.forward(self.actor,b,active,return_features=dynamics_active)
+        if dynamics_active:
             out, features = out
         masks = ppo.actor_masks(b)
         lp = ppo.logps(out,*masks)
-        joint,_ = ppo.policy_stats(lp,b,masks[0],n)
+        joint,k3 = ppo.policy_stats(lp,b,masks[0],n)
         free = b['valid'] & masks[0].any(-1)
         pg = ppo.mean(ppo.joint_surrogate(joint,b['adv'],self.loss_options.get('clip_ratio',.2),
                                         self.loss_options.get('ppo_log_ratio_limit',15.)),free,n[ppo.FREE])
-        losses = ppo.auxiliary_losses(out,b,n,**self.labels)
-        if self.idm_weight:
+        if regularizers:
+            losses = {'old': self.kl.beta * k3[0]}
+            for name, model, weight in (('fast', self.ema, self.alpha), ('slow', self.slow_ema, self.slow_alpha)):
+                if model is not None:
+                    losses[name] = weight * ppo.emagnet_fwd(self._logp(model, b), lp, free, n[ppo.FREE])
+            active = tuple(losses)
+        else:
+            losses = ppo.auxiliary_losses(out,b,n,**self.labels)
+        if self.idm_weight and not regularizers:
             losses.update(idm.losses(self.actor, b, n[ppo.IDM]))
             active += ('idm',)
-        if self.dynamics_weight:
+        if dynamics_active:
             losses.update(dynamics.losses(self.actor, features, b, n[ppo.DYNAMICS]))
             active += ('dynamics',)
         shared = [p for k,p in parameter_map(self.actor).items() if not k.startswith(('aux/', 'aux.'))]
@@ -512,10 +535,12 @@ class Learner:
         weights = dict(self.weights['ppo'], idm=self.idm_weight, dynamics=self.dynamics_weight)
         for name in active:
             g = grad(losses[name])
-            combined.add_(g, alpha=weights[name])
+            combined.add_(g, alpha=1. if regularizers else weights[name])
             norm = float(g.norm())
             cosine = float(torch.cosine_similarity(g,base,dim=0)) if norm and result['policy_norm'] else None
             result[name] = dict(norm=norm,cosine=cosine)
+            if regularizers:
+                result[name]['ratio'] = norm/result['policy_norm'] if result['policy_norm'] else None
         aux_norm = float(combined.norm())
         result['combined'] = dict(norm=aux_norm,
             ratio=aux_norm/result['policy_norm'] if result['policy_norm'] else None,
@@ -656,7 +681,8 @@ class Learner:
         if self.ppg_dynamics_weight and not self.dynamics_weight:
             actor = {k:v for k,v in actor.items() if k != 'dynamics_horizon'}
         probe = self._score(actor,groups[0])
-        if self.aux_grad_every and (self.update_index+1) % self.aux_grad_every == 0:
+        diagnose = self.aux_grad_every and (self.update_index+1) % self.aux_grad_every == 0
+        if diagnose:
             metrics['aux_grad'] = self._diagnose(actor,groups)
         metrics['initial_policy_kl'] = probe.tolist() if np.isfinite(probe).all() else None
         if metrics['initial_policy_kl'] is None:
@@ -665,6 +691,8 @@ class Learner:
             self.rollbacks['nonfinite'] += 1
         else:
             self._ppo(actor, groups, sch, metrics)
+            if self.kl is not None and diagnose and metrics['actor_steps']:
+                metrics['regularization_grad'] = self._diagnose(actor, groups, regularizers=True)
             # PPO-EMAg, Algorithm 1. All minibatches see the same reference.
             # A rejected tail leaves only the accepted prefix in the Actor.
             if metrics['actor_steps']:
@@ -672,6 +700,17 @@ class Learner:
                     for model, decay in ((self.ema, self.decay), (self.slow_ema, self.slow_decay)):
                         if model is not None:
                             torch._foreach_lerp_(list(model.parameters()), list(self.actor.parameters()), 1-decay)
+        if self.kl is not None:
+            complete = metrics['actor_steps'] == len(groups)
+            final = metrics['policy_kl_after_step'][-1][0] if complete else None
+            metrics['target_kl'] = self.kl.observe(
+                final, warmup=self.update_index < self.schedule_options.get('warmup_updates', 50))
+            if metrics['actor_steps']:
+                terms = metrics['ppo']
+                terms['weighted_old_policy_kl'] = metrics['target_kl']['beta'] * terms['old_policy_kl']
+                for name, weight in (('emagnet_kl', self.alpha), ('slow_emagnet_kl', self.slow_alpha)):
+                    if name in terms:
+                        terms['weighted_' + name] = weight * terms[name]
         torch.cuda.synchronize()
         first = perf_counter()
         if self.window is not None:
