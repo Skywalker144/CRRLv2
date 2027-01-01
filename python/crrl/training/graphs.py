@@ -4,10 +4,14 @@ Only a forward or a single loss+backward is captured. No optimizer, RNG,
 transaction, schedule, environment state or per-update anchor lives in a graph.
 """
 from collections import Counter
+from contextlib import contextmanager
+from copy import deepcopy
+from weakref import ref
 
 import torch
 
 from ..cuda_graph import capture
+from ..models import registry
 
 _OBS = ('packed','reset_before','prev_actions')
 _TARGET = ('valid','actions','old_logp','adv','g')
@@ -96,15 +100,31 @@ class ActorGraphs:
         return self.training.replay(inputs)
 
 
-class FrozenGraph:
-    """Bank-independent frozen policy slot, replayed at exact batch sizes.
+class _FrozenSlot:
+    def __init__(self, model):
+        self.model = deepcopy(model)
+        self.owner = ref(model)
 
-    All inference is serial on the collector stream. Consume the borrowed
-    outputs before the next replay. Per-shape captures keep independent pools.
-    """
-    def __init__(self, rows, budget_rows=0):
+    def select(self, model):
+        if self.owner() is model:
+            return
+        if registry.is_board(model):
+            dst, src = registry.parameter_map(self.model), registry.parameter_map(model)
+            keys = [k for k in dst if not k.startswith('aux.')]
+            torch._foreach_copy_([dst[k] for k in keys], [src[k] for k in keys])
+        else:
+            dst, src = self.model._rollout_weights, model._rollout_weights
+            torch._foreach_copy_(list(dst.values()), [src[k] for k in dst])
+        self.owner = ref(model)
+
+
+class FrozenGraph:
+    """Exact-size captures share a cache budget. Each stream owns its weight addresses."""
+    def __init__(self, rows, budget_rows=0, *, workers=1):
         self.rows, self.budget = rows, budget_rows
-        self.model = self.owner = None
+        self.workers = workers
+        self.slots = {}
+        self.streams = {}
         self.graphs = {}
         self.sizes = Counter()
         self.hits = self.misses = 0
@@ -143,42 +163,28 @@ class FrozenGraph:
         return sum(self.graphs) + n <= self.budget
 
     def step(self, model, packed, state, indices=None):
-        from copy import deepcopy
-        from weakref import ref
-        from ..models import registry
-        from ..models.registry import gather_rows
         n = len(packed) if indices is None else len(indices)
+        lane = n % self.workers
+        slot = self.slots.get(lane)
         # Padding changes GEMM dimensions and can alter recurrent BF16 decisions.
-        compatible = self.model is None or (
-            self.model.cfg == model.cfg and self.model.mode == model.mode)
+        compatible = slot is None or (slot.model.cfg == model.cfg and slot.model.mode == model.mode)
         graph = self.graphs.get(n)
         if compatible and n <= self.rows:
             self.sizes[n] += 1
         if not compatible or n > self.rows or (graph is None and not self._admit(n)):
             self.misses += 1
             if indices is not None:
-                packed, state = packed[indices], gather_rows(state,indices)
+                packed, state = packed[indices], registry.gather_rows(state,indices)
             return registry.step(model,packed,state)
-        if self.model is None:
-            self.model = deepcopy(model)
-            self.owner = ref(model)
-        if self.owner() is not model:
-            # All graphs see the same private weight addresses. Sources stay immutable.
-            if registry.is_board(model):
-                dst, src = registry.parameter_map(self.model), registry.parameter_map(model)
-                # The same policy layout can have different auxiliary heads.
-                keys = [k for k in dst if not k.startswith('aux.')]
-                torch._foreach_copy_([dst[k] for k in keys], [src[k] for k in keys])
-            else:
-                dst, src = self.model._rollout_weights, model._rollout_weights
-                torch._foreach_copy_(list(dst.values()),[src[k] for k in dst])
-            self.owner = ref(model)
+        if slot is None:
+            slot = self.slots[lane] = _FrozenSlot(model)
+        slot.select(model)
         if graph is None:
             x, sub = packed, state
             if indices is not None:
-                x, sub = packed[indices], gather_rows(state,indices)
+                x, sub = packed[indices], registry.gather_rows(state,indices)
             def forward(b):
-                return registry.step(self.model,b['packed'],b['state'])
+                return registry.step(slot.model,b['packed'],b['state'])
             graph = _Graph(forward,_inputs(dict(packed=x,state=sub),('packed',)))
             self.graphs[n] = graph
         self.hits += 1
@@ -189,3 +195,30 @@ class FrozenGraph:
             torch.index_select(x,0,indices,out=graph.slots['state.'+key])
         graph.graph.replay()
         return graph.outputs
+
+
+@contextmanager
+def frozen_groups(graph, groups, step, device):
+    """Run disjoint opponent rows alongside the learner and join before sampling."""
+    if graph is None or graph.workers == 1 or len(groups) < 2:
+        for oid, rows in groups.items():
+            step(oid, rows)
+        yield
+        return
+    parent = torch.cuda.current_stream(device)
+    used = set()
+    try:
+        for oid, rows in groups.items():
+            lane = len(rows) % graph.workers
+            if lane not in graph.streams:
+                graph.streams[lane] = torch.cuda.Stream(device=device)
+            stream = graph.streams[lane]
+            if lane not in used:
+                stream.wait_stream(parent)
+                used.add(lane)
+            with torch.cuda.stream(stream):
+                step(oid, rows)
+        yield
+    finally:
+        for lane in used:
+            parent.wait_stream(graph.streams[lane])
