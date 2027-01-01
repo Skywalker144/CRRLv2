@@ -19,14 +19,14 @@
 
 ## 从哪里开始
 
-1. 核对 [Astra 的分组池化](../../../../python/crrlv2/models/astra_v2/arena.py)、[GRU 和预测头](../../../../python/crrlv2/models/astra_v2/__init__.py)、[决策头](../../../../python/crrlv2/models/astra_v2/decision.py)。把记忆写入、跨拍更新、预测读取、策略利用分别画出来。指出哪些信息能进入策略、哪些能到达 `opp_cycle`。检查原[设计预期](../../v2/designs/astra_v2.md)与实现的差别。
-2. 研究 [Legacy 的实体上下文](../../../../python/crrlv2/models/legacy_v2/__init__.py)、[敌方与部署池化](../../../../python/crrlv2/models/recurrent_actor.py)、[Planner 后的预测头](../../../../python/crrlv2/models/apex.py)。说明最值得移植的机制，以及直接照搬会产生的代价。部署圈、新对象、攻击弹道和召唤物都只能当公开证据。
+1. 核对 [Astra 的分组池化](../../../../python/crrl/models/astra_v2/arena.py)、[GRU 和预测头](../../../../python/crrl/models/astra_v2/__init__.py)、[决策头](../../../../python/crrl/models/astra_v2/decision.py)。把记忆写入、跨拍更新、预测读取、策略利用分别画出来。指出哪些信息能进入策略、哪些能到达 `opp_cycle`。检查原[设计预期](../../v2/designs/astra_v2.md)与实现的差别。
+2. 研究 [Legacy 的实体上下文](../../../../python/crrl/models/legacy_v2/__init__.py)、[敌方与部署池化](../../../../python/crrl/models/recurrent_actor.py)、[Planner 后的预测头](../../../../python/crrl/models/apex.py)。说明最值得移植的机制，以及直接照搬会产生的代价。部署圈、新对象、攻击弹道和召唤物都只能当公开证据。
 3. 提出一个区分“状态里已有信息但读不出”和“更新时已经损失信息”的低成本对照。例如冻结主干，用相同容量的探针分别读 GRU 和融合后特征，按完整对局划分拟合和验证。若改变辅助头接入点，解释梯度如何影响策略，并说明如何验证实战收益。可以提出更好的检验。
 
 ## 设计自由度与交付
 
-以 [Board v2 公开输入](../../../../python/crrlv2/models/board_input.py) 和 Astra v2 的低成本采样为起点。记忆类型、状态组织、对象交流、空间读写和策略头均开放。若选用可学习的记忆槽，说明更新信号从哪里来、如何避免同时出现的多条记录重复更新、如何跨重置和短片段训练。不要用真实出牌事件推动队列。
+以 [Board v2 公开输入](../../../../python/crrl/models/board_input.py) 和 Astra v2 的低成本采样为起点。记忆类型、状态组织、对象交流、空间读写和策略头均开放。若选用可学习的记忆槽，说明更新信号从哪里来、如何避免同时出现的多条记录重复更新、如何跨重置和短片段训练。不要用真实出牌事件推动队列。
 
-写出单拍和 BPTT 32 的张量、状态及成本，提出一个可关掉的关键变化。若保留 Board 接口，按 [BoardPlayer.forward](../../../../python/crrlv2/models/board_player.py) 交接 `STATE` 和 `Actor`，公共层保留方向和点击处理。获准实现时只写自己的 `python/crrlv2/models/astra_v3/`、`tests/test_astra_v3_actor.py`、设计稿及 `data/tmp/astra_v3/`。
+写出单拍和 BPTT 32 的张量、状态及成本，提出一个可关掉的关键变化。若保留 Board 接口，按 [BoardPlayer.forward](../../../../python/crrl/models/board_player.py) 交接 `STATE` 和 `Actor`，公共层保留方向和点击处理。获准实现时只写自己的 `python/crrl/models/astra_v3/`、`tests/test_astra_v3_actor.py`、设计稿及 `data/tmp/astra_v3/`。
 
 最后说明怎样发现“记牌指标提高，等时棋力反而下降”。至少考虑有效帧减少、策略未利用信息和少数卡组主导平均分这三种风险。
