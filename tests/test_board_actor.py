@@ -6,11 +6,11 @@ from itertools import permutations
 import pytest
 import torch
 
-from crrlv2.board_policy import board_distribution
-from crrlv2.models.apex import ActorOutput
-from crrlv2.models.board_actor import BoardActor
-from crrlv2.models.board_input import Marks, motion
-from crrlv2.models.symmetry import mirror_tiles
+from crrl.board_policy import board_distribution
+from crrl.models.apex import ActorOutput
+from crrl.models.board_actor import BoardActor
+from crrl.models.board_input import Marks, motion
+from crrl.models.symmetry import mirror_tiles
 from scripts.benchmark_board_actor import AUX, example_frames
 
 
@@ -193,7 +193,7 @@ def test_echo_and_future_isolation(actor):
 
 @torch.no_grad()
 def test_anchor_readout_before_slot_selection():
-    from crrlv2.models.board_actor import PlacementHead
+    from crrl.models.board_actor import PlacementHead
     head = PlacementHead()
     coarse = torch.randn(1, 32, 18, 192)
     fine = torch.randn(1, 65, 37, 48)
@@ -209,9 +209,9 @@ def test_anchor_readout_before_slot_selection():
 
 
 def test_patch_coverage_motion_order_and_child_offsets():
-    from crrlv2.models.board_actor import _unpatch, PlacementHead
-    from crrlv2.models.board_input import _patches
-    from crrlv2.models.board_trunks import _BoardRoPE
+    from crrl.models.board_actor import _unpatch, PlacementHead
+    from crrl.models.board_input import _patches
+    from crrl.models.board_trunks import _BoardRoPE
     points = torch.arange(65*37.).view(1, 65, 37, 1).requires_grad_()
     delta = torch.arange(576.).view(1, 32, 18, 1).expand(-1, -1, -1, 8)
     packed = _patches(points, delta)

@@ -9,10 +9,10 @@ import time
 
 import torch
 
-from crrlv2.board_policy import board_distribution
-from crrlv2.models._parameters import AUX_DIMS
-from crrlv2.models.board_actor import BoardActor
-from crrlv2.models.board_input import BoardFrames, Marks
+from crrl.board_policy import board_distribution
+from crrl.models._parameters import AUX_DIMS
+from crrl.models.board_actor import BoardActor
+from crrl.models.board_input import BoardFrames, Marks
 
 AUX = tuple(AUX_DIMS)
 
