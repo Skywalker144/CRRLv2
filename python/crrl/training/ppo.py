@@ -113,8 +113,8 @@ def policy_stats(lp, b, opt, n):
     a, t = torch.where(free, diff[..., 0], 0.), torch.where(card, diff[..., 1], 0.)
     joint = a+t
     k3 = torch.stack([mean(d.expm1()-d, m, den) for d, m, den in
-                      ((joint, free, n[FREE]), (a, free, n[FREE]), (t, card, n[CARD]))])
-    return joint, k3.detach()
+                      ((joint, free, n[FREE]), (a.detach(), free, n[FREE]), (t.detach(), card, n[CARD]))])
+    return joint, k3
 
 
 def exact_kl(anchor, current):
@@ -166,7 +166,7 @@ def ev_sums(logits, targets, mask):
     return torch.stack((mask.float().sum(), y.sum(), y.square().sum(), error.sum(), error.square().sum()))
 
 
-def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0., slow_ema=None, slow_alpha=0.,
+def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0., slow_ema=None, slow_alpha=0., beta_kl=None,
              clip_ratio=.2, ppo_log_ratio_limit=15.,
              full_elixir_leak_weight=0., full_elixir_threshold=9.5, elixir_play_probs=MANA_PLAY_PROBS,
              ppo_z_weight=.001, wait_entropy_weight=0., card_entropy_weight=0., card_uniform_kl_weight=.002):
@@ -213,6 +213,9 @@ def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0., slow_ema=N
     if slow_ema is not None:
         terms['slow_magnet'] = emagnet_fwd(slow_ema, lp, free, n[FREE])
         loss = loss + slow_alpha * terms['slow_magnet']
+    if beta_kl is not None:
+        terms['old_policy_kl'] = k3[0]
+        loss = loss + beta_kl * k3[0]
     with torch.no_grad():
         wait = lp[0][..., 0].exp().clamp(1.e-7, 1.-1.e-7)
         gate = -(wait*wait.log()+(1-wait)*(1-wait).log())/math.log(2.)
@@ -231,15 +234,20 @@ def ppo_loss(out, b, n, beta_prior, beta_tile, *, ema=None, alpha=0., slow_ema=N
                             cost[...,None] == torch.arange(0,11,device=ids.device)), -1)
         groups = groups & card[...,None]
         tile_delta = selected(lp, b['actions'])[...,1]-b['old_logp'][...,1]
+        clipped = (ratio - 1).abs() > clip_ratio
+        tile_ratio = tile_delta.clamp(-ppo_log_ratio_limit, ppo_log_ratio_limit).exp()
+        wait_choice = free & ~play
+        terms['clip_counts'] = counts(wait_choice, clipped & wait_choice, clipped & card,
+                                      ((tile_ratio - 1).abs() > clip_ratio) & card)
         terms['card_kl_sums'] = torch.stack((groups.float().sum(0),
             torch.where(groups,(tile_delta.expm1()-tile_delta)[...,None],0.).sum(0)))
-        terms.update(clip_fraction=mean((ratio-1).abs().gt(clip_ratio).float(), free, n[FREE]),
+        terms.update(clip_fraction=mean(clipped.float(), free, n[FREE]),
                      card_entropy=mean(card_entropy, free & (cards.sum(-1)>=2), n[MULTI_CARD]),
                      h_gate=mean(gate, free, n[FREE]),
                      h_opt=mean(options, play & (opt.sum(-1) >= 2), n[MULTI_OPT]),
                      h_tile=mean(ht, free[..., None] & multi, n[MULTI_TILE]),
                      h_chosen=mean(gather(ht, hand), card & gather(multi, hand), n[CHOSEN_MULTI]))
-    return loss, dict(terms, k3=k3)
+    return loss, dict(terms, k3=k3.detach())
 
 
 def elixir_targets(elixir, sigma=.35):
