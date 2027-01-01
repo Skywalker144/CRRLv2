@@ -1,15 +1,57 @@
 """Differentiable CR-Clean operations, FP32 master weights and reductions."""
 from contextlib import contextmanager
+from contextvars import ContextVar
+from importlib.util import find_spec
 
 import torch
 from torch.nn import functional as F
 
+_kernels = ContextVar('training_kernels', default=None)
+
+
+@contextmanager
+def training_kernels(enabled):
+    """Other toolchains retain native reduction and activation semantics."""
+    kernels = None
+    if (enabled and torch.__version__.startswith('2.12.') and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (12, 0) and find_spec('triton') is not None):
+        import triton
+        if triton.__version__.startswith('3.7.'):
+            from . import _training_kernels as kernels
+    token = _kernels.set(kernels)
+    try:
+        yield kernels
+    finally:
+        _kernels.reset(token)
+
+
+def _fused(x):
+    if not torch.compiler.is_compiling() and x.is_cuda and x.dtype == torch.float32 and x.is_contiguous():
+        return _kernels.get()
+
+
 def rms(x: torch.Tensor, scale: torch.Tensor | None = None) -> torch.Tensor:
-    y = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1.0e-5)
+    kernels = _fused(x)
+    if (kernels is not None and x.size(-1) in (16, 32, 64, 128, 192, 256)
+            and x.numel() >= 65536 and x.numel() % (8 * x.size(-1)) == 0):
+        y = kernels.normalize(x)
+    else:
+        y = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1.0e-5)
     return y if scale is None else y * scale
 
 
+def swiglu(x):
+    kernels = _fused(x)
+    if kernels is not None and x.size(-1) % 2 == 0 and x.numel() >= 65536 and x.numel() % 2048 == 0:
+        return kernels.SwiGLU.apply(x)
+    gate, up = x.chunk(2, -1)
+    return F.silu(gate) * up
+
+
 def even_pool_2d(x: torch.Tensor) -> torch.Tensor:
+    kernels = _fused(x)
+    if kernels is not None and x.shape[1:] == (32, 18, 32) and len(x):
+        return kernels.EvenPool.apply(x)
     h = (x[:, :, :-1] + x[:, :, 1:]) * 0.5
     return F.pad(torch.cat((h[:, :1], (h[:, :-1] + h[:, 1:]) * 0.5), 1), (0, 0, 1, 0))
 
