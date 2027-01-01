@@ -19,11 +19,11 @@
 
 ## 2. 模块结构与张量流
 
-代码位于 `python/crrlv2/models/gemini/`：
-- [`__init__.py`](../../../../python/crrlv2/models/gemini/__init__.py)：导出 `STATE` 与 `Actor`，负责部署主干与 `self.aux` 顺序装配及数据流编排。
-- [`spatial.py`](../../../../python/crrlv2/models/gemini/spatial.py)：连续双线性 splat、`65×37 → 33×19 → 17×10 → 9×5` 精确 $Z_2$ 对称 ConvNeXt 编码器、多尺度 EMA 扫描、FiLM 对称 U-Net 解码器与双相读出，以及兼容 BF16 autocast 融合内核的 `RMSNorm`。
-- [`memory.py`](../../../../python/crrlv2/models/gemini/memory.py)：16 语义 token 编码、零规则分路纯类型集合差分 `u_t / Δu_t`、4-Query 空间池化与 Chrono-Init FP32 GRU（`D=384`）。
-- [`policy_head.py`](../../../../python/crrlv2/models/gemini/policy_head.py)：63-token 全场联合 Transformer（2 层，`d=192`，6 头，QK-Norm，SwiGLU `384`）与 FiLM 落点 + 两阶段门控动作头。
+代码位于 `python/crrl/models/gemini/`：
+- [`__init__.py`](../../../../python/crrl/models/gemini/__init__.py)：导出 `STATE` 与 `Actor`，负责部署主干与 `self.aux` 顺序装配及数据流编排。
+- [`spatial.py`](../../../../python/crrl/models/gemini/spatial.py)：连续双线性 splat、`65×37 → 33×19 → 17×10 → 9×5` 精确 $Z_2$ 对称 ConvNeXt 编码器、多尺度 EMA 扫描、FiLM 对称 U-Net 解码器与双相读出，以及兼容 BF16 autocast 融合内核的 `RMSNorm`。
+- [`memory.py`](../../../../python/crrl/models/gemini/memory.py)：16 语义 token 编码、零规则分路纯类型集合差分 `u_t / Δu_t`、4-Query 空间池化与 Chrono-Init FP32 GRU（`D=384`）。
+- [`policy_head.py`](../../../../python/crrl/models/gemini/policy_head.py)：63-token 全场联合 Transformer（2 层，`d=192`，6 头，QK-Norm，SwiGLU `384`）与 FiLM 落点 + 两阶段门控动作头。
 
 数据流概览：
 

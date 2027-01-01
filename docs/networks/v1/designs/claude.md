@@ -43,7 +43,7 @@ flowchart TD
     ST --> HD
 ```
 
-这个顺序与 legacy 的 [`_native`](../../../../python/crrlv2/models/recurrent_actor.py) 相同：先跑实体与网格，再更新记忆，然后由决策 Token 查询，最后进输出头。记忆不回写空间主干，所以除 GRU 外全部可以按 `B×T` 并行。
+这个顺序与 legacy 的 [`_native`](../../../../python/crrl/models/recurrent_actor.py) 相同：先跑实体与网格，再更新记忆，然后由决策 Token 查询，最后进输出头。记忆不回写空间主干，所以除 GRU 外全部可以按 `B×T` 并行。
 
 ## 模块细节
 
@@ -51,8 +51,8 @@ flowchart TD
 
 ### 1. 输入：复用 board-public 解码
 
-- 直接复用 [`BoardPlayer.decode`](../../../../python/crrlv2/models/board_player.py)，包括判方向和规范化、上一拍点击屏蔽、借位前的真实坐标 `pos`，以及八通道运动密度。协议边界不变。
-- 16 个语义行复用 V2 的 [`BoardEncoder._tokens`](../../../../python/crrlv2/models/board_input.py)，没有绝对槽号。八张牌按 `card_id` 排成规范顺序，与 V2 相同，保证归约结果与显示顺序无关。
+- 直接复用 [`BoardPlayer.decode`](../../../../python/crrl/models/board_player.py)，包括判方向和规范化、上一拍点击屏蔽、借位前的真实坐标 `pos`，以及八通道运动密度。协议边界不变。
+- 16 个语义行复用 V2 的 [`BoardEncoder._tokens`](../../../../python/crrl/models/board_input.py)，没有绝对槽号。八张牌按 `card_id` 排成规范顺序，与 V2 相同，保证归约结果与显示顺序无关。
 
 ### 2. 实体流
 
@@ -98,7 +98,7 @@ GRU 的输入按"对象优先、不加窄瓶颈"的原则拼接，全部是公�
 ### 6. 输出头：保持不变，以便归因
 
 - **落点**：手牌的卡牌行生成 FiLM 参数和 32 维查询。每个格点的键由两部分融合：32×18 网格特征的投影，加上细特征 `F` 在格心 `(2y+1, 2x+1)` 的取样。偶数建筑改用 V2 `_Placement.anchors` 的交点取样，与相邻网格平均融合。
-- **选牌与等待**：直接复用现有的 [`ComparisonHead`](../../../../python/crrlv2/models/board_actor.py)，包括停梯度的落点证据、按合法格数归一化的统计、经济特征，以及七选一比较和 `wait_bias`。legacy 与 V2 用的是同一套算法。
+- **选牌与等待**：直接复用现有的 [`ComparisonHead`](../../../../python/crrl/models/board_actor.py)，包括停梯度的落点证据、按合法格数归一化的统计、经济特征，以及七选一比较和 `wait_bias`。legacy 与 V2 用的是同一套算法。
 - **辅助头**：价值、对手卡组、对手循环、对手圣水都从决策向量线性读出；己方循环用 `CycleHead`。推理时全部移除。
 - **左右对称**：沿用现有的规范化方向和策略层平均。网络本身不做任何折叠，也不绑定权重。
 
@@ -173,9 +173,9 @@ GRU 的输入按"对象优先、不加窄瓶颈"的原则拼接，全部是公�
 
 | 文件 | 内容 |
 |---|---|
-| [`models/claude/__init__.py`](../../../../python/crrlv2/models/claude/__init__.py) | `STATE`、`Actor`，前向流程 |
-| [`models/claude/parts.py`](../../../../python/crrlv2/models/claude/parts.py) | 语义行、记录编码与细画布、双线性写入、实体注意力、32×18 网格、GRU、规划器 |
-| [`models/claude/head.py`](../../../../python/crrlv2/models/claude/head.py) | 落点头与比较头 |
+| [`models/claude/__init__.py`](../../../../python/crrl/models/claude/__init__.py) | `STATE`、`Actor`，前向流程 |
+| [`models/claude/parts.py`](../../../../python/crrl/models/claude/parts.py) | 语义行、记录编码与细画布、双线性写入、实体注意力、32×18 网格、GRU、规划器 |
+| [`models/claude/head.py`](../../../../python/crrl/models/claude/head.py) | 落点头与比较头 |
 | [`tests/test_claude_actor.py`](../../../../tests/test_claude_actor.py) | 10 项 CPU 测试 |
 | `data/tmp/claude/` | `flops.py`、`breakdown.py` 和 pytest 临时目录 |
 
