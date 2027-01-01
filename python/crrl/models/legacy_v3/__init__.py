@@ -14,7 +14,7 @@ from ...policy import legal_masks
 from .._parameters import AUX_DIMS
 from ..apex import ActorBackbone, ActorOutput
 from ..apex_deploy import _geo, _pair, _xy, load_static_table
-from ..primitives import BF16, COMPENSATED, FP32, attention, precision, project, rms
+from ..primitives import BF16, COMPENSATED, FP32, attention, precision, project, rms, swiglu
 from ..recurrent_actor import _cell, _cpu_projection
 from ..recurrent_state import MEMENTO_V2
 from ..recurrent_symmetry import canonical_history, restore_history
@@ -76,8 +76,8 @@ class Actor(ActorBackbone):
             qkv = lin(rms(e, p[k+'n1']), k+'qkv').chunk(3, -1)
             y = attention(*qkv, valid, 4, self.mode, bias[i])
             e = (e + .5 * lin(y, k+'o')).masked_fill(~valid[..., None], 0)
-            gate, up = lin(rms(e, p[k+'n2']), k+'gate_up').chunk(2, -1)
-            e = (e + .5 * lin(F.silu(gate) * up, k+'down')).masked_fill(~valid[..., None], 0)
+            hidden = swiglu(lin(rms(e, p[k+'n2']), k+'gate_up'))
+            e = (e + .5 * lin(hidden, k+'down')).masked_fill(~valid[..., None], 0)
         return rms(e, p['1_entity/final_n'])
 
     @staticmethod
