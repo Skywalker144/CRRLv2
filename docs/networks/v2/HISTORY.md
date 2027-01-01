@@ -65,7 +65,7 @@ Classic6，自博弈种子 642，旧联合 PPO 配方，初始 WAIT 偏置、圣
 - **上次点击和服务器回执不同。** 5090 的 A748 对 L875 共 9,108 次 Astra 尝试，连续同槽 0 次。连续点击不同槽 324 次，其中 202 次在第二拍实际可用费不足，被拒绝。另取 1,331 个上一拍点击过、仍有可选动作的决策，固定合法掩码后将网络内点击语义替换为 WAIT，平均出手率 3.49% → 3.64%。不能据此断言记忆完全没学会。
 - **速度可以改变排序。** 旧快照 5090 后期短测吞吐提升约 Astra 19.3%、Claude 9.2%、Legacy 4.9%。这些比例只反映特定阶段，不能直接改写整条 Elo 曲线。之后应分别校准每个候选和对照。
 
-[圣水干预](../../../data/tmp/parallel_1227/mana.log) · [点击干预](../../../data/tmp/parallel_1227/shadow.log) · [训练指标定义](../../../python/crrlv2/training/health.py) · [并行短测与投影](../../../data/tmp/parallel_1227/projection.json) · [Legacy 原始](../../../data/tmp/parallel_1227/lbase.log) / [调优](../../../data/tmp/parallel_1227/lfast.log)
+[圣水干预](../../../data/tmp/parallel_1227/mana.log) · [点击干预](../../../data/tmp/parallel_1227/shadow.log) · [训练指标定义](../../../python/crrl/training/health.py) · [并行短测与投影](../../../data/tmp/parallel_1227/projection.json) · [Legacy 原始](../../../data/tmp/parallel_1227/lbase.log) / [调优](../../../data/tmp/parallel_1227/lfast.log)
 
 ## 4. Legacy 已经是本地改造过的模型
 

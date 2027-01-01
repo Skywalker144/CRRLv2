@@ -16,7 +16,7 @@
 
 [configs/actor_compare](../../../configs/actor_compare/) 下每个同名目录的 `run.cfg` 都继承 Classic6 共同配方。只指定目录会加载这个默认文件。按卡调优时，显式指定文件，例如 `--config configs/actor_compare/astra_v2/rtx5090.cfg` 或 `--config configs/actor_compare/astra_v2/rtx5080.cfg`。这两个文件只调整微批和冻结对手的 CUDA Graph 缓存。模型每轮仍使用 98,304 个学习席决策，BPTT 长度为 32。
 
-同一条训练的断点续训会[核对完整配置](../../../python/crrlv2/provenance.py)。两卡独立开局可各用自己的配置。若跨卡接力，从第一段起就要选两卡都能运行的同一份配置，并用该配置分别测两卡整轮速度。
+同一条训练的断点续训会[核对完整配置](../../../python/crrl/provenance.py)。两卡独立开局可各用自己的配置。若跨卡接力，从第一段起就要选两卡都能运行的同一份配置，并用该配置分别测两卡整轮速度。
 
 ## 设计阶段的原始任务
 
@@ -29,31 +29,31 @@
 把网页稿放到 `docs/networks/v2/designs/legacy_v2_web.md`，也可直接贴进本地对话。下面四段分别发给对应的本地对话。它们授权各自在专属目录里设计、实现候选 Actor 和做 CPU 测试。若只想先比较设计稿，改用这一句并替换 `<name>`。
 
 ```text
-在 /home/sky/RL/CRRLv2 阅读 AGENTS.md 和 docs/networks/v2/tasks/<name>.md。请直接把设计稿写进 docs/networks/v2/designs/<name>.md。这轮只写设计，暂不实现或运行实验。
+在 /home/sky/RL/CRRL 阅读 AGENTS.md 和 docs/networks/v2/tasks/<name>.md。请直接把设计稿写进 docs/networks/v2/designs/<name>.md。这轮只写设计，暂不实现或运行实验。
 ```
 
 **本地 GPT · Legacy V2**
 
 ```text
-在 /home/sky/RL/CRRLv2 阅读 AGENTS.md 和 docs/networks/v2/tasks/legacy_v2.md。请设计并实现 legacy_v2，整合网页 GPT 的意见。只写你负责的文件，做 CPU 自测，保留原基线，不改共享代码、协议，不开训或提交。
+在 /home/sky/RL/CRRL 阅读 AGENTS.md 和 docs/networks/v2/tasks/legacy_v2.md。请设计并实现 legacy_v2，整合网页 GPT 的意见。只写你负责的文件，做 CPU 自测，保留原基线，不改共享代码、协议，不开训或提交。
 ```
 
 **新 Codex · Astra V2**
 
 ```text
-在 /home/sky/RL/CRRLv2 阅读 AGENTS.md 和 docs/networks/v2/tasks/astra_v2.md。请独立设计并实现 astra_v2，可以从头设计。只写你负责的文件，做 CPU 自测，不改共享代码、协议，不开训或提交。
+在 /home/sky/RL/CRRL 阅读 AGENTS.md 和 docs/networks/v2/tasks/astra_v2.md。请独立设计并实现 astra_v2，可以从头设计。只写你负责的文件，做 CPU 自测，不改共享代码、协议，不开训或提交。
 ```
 
 **Claude · Claude V2**
 
 ```text
-上一轮 claude 已完成训练和联合评测。在 /home/sky/RL/CRRLv2 阅读 AGENTS.md 和 docs/networks/v2/tasks/claude_v2.md。请独立设计并实现 claude_v2，可以从头设计。只写你负责的文件，做 CPU 自测，不改共享代码、协议，不开训或提交。
+上一轮 claude 已完成训练和联合评测。在 /home/sky/RL/CRRL 阅读 AGENTS.md 和 docs/networks/v2/tasks/claude_v2.md。请独立设计并实现 claude_v2，可以从头设计。只写你负责的文件，做 CPU 自测，不改共享代码、协议，不开训或提交。
 ```
 
 **Gemini · Gemini V2**
 
 ```text
-上一轮 gemini 已完成训练和联合评测。在 /home/sky/RL/CRRLv2 阅读 AGENTS.md 和 docs/networks/v2/tasks/gemini_v2.md。请独立设计并实现 gemini_v2，可以从头设计。只写你负责的文件，做 CPU 自测，不改共享代码、协议，不开训或提交。
+上一轮 gemini 已完成训练和联合评测。在 /home/sky/RL/CRRL 阅读 AGENTS.md 和 docs/networks/v2/tasks/gemini_v2.md。请独立设计并实现 gemini_v2，可以从头设计。只写你负责的文件，做 CPU 自测，不改共享代码、协议，不开训或提交。
 ```
 
 ## 共同材料
@@ -69,7 +69,7 @@
 在 5090 的 VSCode 终端运行。默认对手为 Astra。两个 Legacy 快照分别用于对照相近帧数和相近算力。打开终端打印的回环地址，模型菜单切换对手。尽量固定种子、双方卡组、座位和采样方式，换模型后重开。按 `Z` 回溯五秒并暂停，空格继续。试玩只提供观察线索。
 
 ```bash
-cd /home/sky/RL/CRRLv2
+cd /home/sky/RL/CRRL
 bash scripts/run.sh web --port 0 \
   --policy "Astra-u748=data/tmp/relay_1226/lab/data/astra/policies/actor_u000748.npz" \
   --policy "Legacy-u750=data/exp_3m_classic6_joint_9h_20261224/policies/actor_u000750.npz" \
