@@ -19,6 +19,7 @@ from ..models.registry import gather_rows, reset_rows
 from .rng import action_keys, first_sides, sample
 from .rollout import RolloutBatch, RolloutBuffer, RolloutConfig
 from .auxiliary import BELIEFS, BeliefDelay
+from .graphs import frozen_groups
 from . import live
 
 
@@ -54,9 +55,11 @@ class _Bank:
         self.pending = self.spare = None
         self.commands = deque()
         self.decision = np.zeros((4, collector.e), np.int32)
+        self.sides = None
         self._columns()
         self.learner_state = registry.initial_state(collector.actor, 4*collector.l, collector.device)
-        self.frozen_state = registry.initial_state(collector.actor, 4*(collector.e-collector.sp), collector.device)
+        self.frozen_state = ({} if collector.cfg.pfsp_adaptive else
+                             registry.initial_state(collector.actor, 4*(collector.e-collector.sp), collector.device))
         self.reset_before = torch.ones(4*collector.l, device=collector.device, dtype=torch.bool)
         if saved is None:
             self.current = env.pack_v4(**self.options())
@@ -94,19 +97,33 @@ class _Bank:
         return s
 
     def _columns(self):
+        e = self.owner.e
+        if self.owner.league is None:
+            sides = first_sides(e, self.owner.sp)
+        else:
+            sides = np.fromiter((x.p for x in self.active), dtype=np.uint8)
+        if not np.array_equal(sides, self.sides):
+            self.sides = sides
+            indices = np.arange(8*e).reshape(4, 2, e).transpose(0, 2, 1).reshape(-1, 2)
+            self.physical = np.where(sides[:, None], indices[:, ::-1], indices).ravel()
+            self.flip = torch.from_numpy(sides.reshape(4, 1, e, 1).astype(bool)).to(self.owner.device)
         self.episodes = np.array([x.episode_id if self.owner.league else 2*x.pair+x.leg for x in self.active], np.int64).reshape(4, -1)
         self.ids = np.array([x.oid for x in self.active], np.int64).reshape(4, -1)
         self.groups = {}
-        ids = self.ids[:, self.owner.sp:].ravel()
+        if self.owner.cfg.pfsp_adaptive:
+            ids = np.concatenate((np.full_like(self.ids, -1), self.ids), axis=1).ravel()
+            self.learner_rows = torch.from_numpy(np.flatnonzero(ids == -1)).to(self.owner.device)
+        else:
+            ids = self.ids[:, self.owner.sp:].ravel()
         # The same frozen snapshot is evaluated once for all its physical rows.
-        for oid in np.unique(ids):
+        for oid in np.unique(ids[ids >= 0]):
             self.groups[int(oid)] = torch.from_numpy(np.flatnonzero(ids == oid)).to(self.owner.device)
 
     def options(self):
-        return dict(layout=2, n_chip=4, first_side=self.owner.sides, include_privileged=True)
+        return dict(layout=2, n_chip=4, first_side=self.sides, include_privileged=True)
 
     def pack_public(self):
-        return self.env.pack_v4(layout=2, n_chip=4, first_side=self.owner.sides,
+        return self.env.pack_v4(layout=2, n_chip=4, first_side=self.sides,
                                 board=self.owner.board, visible_age=self.owner.visible_age, out=self.public)
 
     def _prepare(self):
@@ -125,7 +142,7 @@ class _Bank:
             self.public_ready, self.prepared = True, None
         t, self.pending = self.pending, None
         m, host = new.meta, buffer.host
-        p = self.owner.sides.astype(bool)
+        p = self.sides.astype(bool)
         acc = new.accepted
         host['accepted'][:, t] = np.where(p[:, None], acc[:, ::-1], acc).reshape(4, -1, 2)
         missing = (self.current.packed[:, 0] == 0).reshape(4, 2, -1).any(1).ravel()
@@ -146,7 +163,7 @@ class _Bank:
         clean = (host['faults'][:, t].ravel() == 0) & (acc == 1).all(1)
         blue, red = m['blue_wasted_elixir'], m['red_wasted_elixir']
         # Self-play contributes both seats, PFSP only the learner's physical seat.
-        sp = np.arange(len(p)) % self.owner.e < self.owner.sp
+        sp = self.ids.ravel() == -1
         # Native metadata is already in elixir units, not raw 1/10000 units.
         for wasted, learner in ((blue, sp | ~p), (red, sp | p)):
             mask = clean & learner
@@ -165,6 +182,14 @@ class _Bank:
             if done.any():
                 self.decision.ravel()[done] = 0
                 self._columns()
+                # Auto-reset packed the next opening using the outgoing game's seats.
+                changed = np.flatnonzero(self.sides != p)
+                if changed.size:
+                    first, second = self.physical.reshape(-1, 2)[changed].T
+                    for packet in (new, self.public if self.public_ready else None):
+                        if packet is not None:
+                            x = packet.packed
+                            x[first], x[second] = x[second], x[first]
         elif done.any():
             for i in np.flatnonzero(done):
                 self.active[i] = self.staged[i]
@@ -197,13 +222,11 @@ class Collector:
             if opponent.observation != actor.observation or registry.layout_digest(opponent) != registry.layout_digest(actor):
                 raise ValueError('Frozen policies need the same layout and protocol as the learner')
         self.e, self.l = cfg.envs_per_chip, cfg.learners
-        self.sp = cfg.self_play
-        if league is not None and league.self_play != self.sp:
+        self.sp = self.l-self.e
+        if cfg.pfsp_adaptive != bool(league is not None and league.adaptive):
+            raise ValueError('League and rollout disagree on adaptive history')
+        if league is not None and league.self_play != cfg.self_play:
             raise ValueError('League and rollout disagree on self-play rows')
-        self.sides = first_sides(self.e,self.sp)
-        indices = np.arange(8*self.e).reshape(4, 2, self.e).transpose(0, 2, 1).reshape(-1, 2)
-        self.physical = np.where(self.sides[:, None], indices[:, ::-1], indices).ravel()
-        self.flip = torch.from_numpy(self.sides.reshape(4, 1, self.e, 1).astype(bool)).to(self.device)
         self.rng = np.random.default_rng(np.random.SeedSequence([cfg.seed, 0x4352]))
         self.next_pair = 1
         # Frozen IDs are immutable. Snapshot on registration, cache only active weights on GPU.
@@ -229,7 +252,9 @@ class Collector:
             if cfg.frozen_graph_rows or self.board and cfg.cuda_graphs:
                 from .graphs import FrozenGraph
                 if cfg.frozen_graph_rows:
-                    self.frozen_graph = FrozenGraph(cfg.frozen_graph_rows, cfg.frozen_graph_budget_rows)
+                    parallel = league is not None and league.sampler is not None and cfg.frozen_graph_budget_rows
+                    self.frozen_graph = FrozenGraph(cfg.frozen_graph_rows, cfg.frozen_graph_budget_rows,
+                                                    workers=8 if parallel else 1)
                 if self.board and cfg.cuda_graphs:
                     self.learner_graph = FrozenGraph(4 * self.l)
         except BaseException:
@@ -247,17 +272,16 @@ class Collector:
         active = {oid for b in self.banks for oid in b.groups}
         for oid in self.cache.keys()-active:
             del self.cache[oid]
-        learner_u = u[:, :self.l].flatten(0, 1)
-        if self.learner_graph is None:
-            alive, bank.learner_state = registry.step(policy, learner_u, bank.learner_state)
+        adaptive = self.l == u.size(1)
+        if adaptive:
+            # One state per seat. BPTT retains the input across all replays.
+            frozen_u, frozen_prev = u.flatten(0, 1), bank.learner_state
+            frozen_next = {k: torch.empty_like(x) for k, x in frozen_prev.items()}
         else:
-            alive, nxt = self.learner_graph.step(policy, learner_u, bank.learner_state)
-            # Another bank reuses the capture immediately. The state and the
-            # sequence-start tape must retain their own copies across replays.
-            bank.learner_state = {k: v.clone() for k, v in nxt.items()}
-        frozen_u = u[:, self.l:].flatten(0, 1)
-        act = alive.act.new_empty(len(frozen_u), 7)
-        tile = alive.tile.new_empty(len(frozen_u), 4, 576)
+            frozen_prev = frozen_next = bank.frozen_state
+            frozen_u = u[:, self.l:].flatten(0, 1)
+        act = u.new_empty((len(frozen_u), 7), dtype=torch.float32)
+        tile = u.new_empty((len(frozen_u), 4, 576), dtype=torch.float32)
         for oid, rows in bank.groups.items():
             self.frozen_inference_rows += rows.numel()
             self.frozen_inference_calls += 1
@@ -275,16 +299,38 @@ class Collector:
                     frozen = frozen.to(self.device).eval().requires_grad_(False)
                 _cache_expanded(frozen)
                 self.cache[oid] = frozen
+
+        def infer(oid, rows):
             model = self.cache[oid]
             if self.frozen_graph is not None:
-                out, sub = self.frozen_graph.step(model, frozen_u, bank.frozen_state, rows)
+                out, sub = self.frozen_graph.step(model, frozen_u, frozen_prev, rows)
             else:
-                out, sub = registry.step(model, frozen_u[rows], gather_rows(bank.frozen_state, rows))
+                out, sub = registry.step(model, frozen_u[rows], gather_rows(frozen_prev, rows))
             # Frozen rows are disjoint and exclusively owned by this bank.
-            for key, state in bank.frozen_state.items():
+            for key, state in frozen_next.items():
                 state.index_copy_(0, rows, sub[key])
             act.index_copy_(0, rows, out.act)
             tile.index_copy_(0, rows, out.tile)
+
+        with frozen_groups(self.frozen_graph, bank.groups, infer, self.device):
+            learner_u = u[:, :self.l].flatten(0, 1)
+            prev = bank.learner_state
+            if adaptive:
+                learner_u = learner_u[bank.learner_rows]
+                prev = gather_rows(prev, bank.learner_rows)
+            if self.learner_graph is None:
+                alive, nxt = registry.step(policy, learner_u, prev)
+            else:
+                alive, nxt = self.learner_graph.step(policy, learner_u, prev)
+
+        if adaptive:
+            for key, state in frozen_next.items():
+                state.index_copy_(0, bank.learner_rows, nxt[key])
+            bank.learner_state = frozen_next
+            act.index_copy_(0, bank.learner_rows, alive.act)
+            tile.index_copy_(0, bank.learner_rows, alive.tile)
+            return act, tile
+        bank.learner_state = nxt if self.learner_graph is None else {k: v.clone() for k, v in nxt.items()}
 
         def merge(live, other):
             return torch.cat((live.unflatten(0, (4, -1)), other.unflatten(0, (4, -1))), 1).flatten(0, 1)
@@ -300,10 +346,10 @@ class Collector:
         host['decision_index'][:, t] = bank.decision
         host['pair_id'][:, t] = bank.episodes//2
         host['opponent_slots'][:, t] = bank.ids
-        host['first_side'][:, t] = self.sides.reshape(4, e)
+        host['first_side'][:, t] = bank.sides.reshape(4, e)
         if bank.belief is not None:
             bank.belief.push(batch.packed,buffer.obs_belief[:,t].numpy())
-        keys = action_keys(self.cfg.seed, bank.index, bank.episodes, bank.decision,self.sp)
+        keys = action_keys(self.cfg.seed, bank.index, bank.episodes, bank.decision, sides=bank.sides)
         buffer.critic_packed[:, t].copy_(self._upload(batch.packed).view(4, 2*e, -1))
         # Strict selection must run in the engine before entity truncation.
         if not bank.public_ready:
@@ -322,16 +368,17 @@ class Collector:
         # Memory receives sampled intents only, never their acceptance bits.
         bank.learner_state = registry.record_action(bank.learner_state, u[:, :l].flatten(0, 1),
                                                     logical.flatten(1, 2)[:, :l].flatten(0, 1))
-        bank.frozen_state = registry.record_action(bank.frozen_state, u[:, l:].flatten(0, 1),
-                                                   logical.flatten(1, 2)[:, l:].flatten(0, 1))
+        if bank.frozen_state:
+            bank.frozen_state = registry.record_action(bank.frozen_state, u[:, l:].flatten(0, 1),
+                                                       logical.flatten(1, 2)[:, l:].flatten(0, 1))
         buffer.both_actions[:, t].copy_(logical.flatten(1, 2))
         buffer.old_logp[:, t].copy_(lp.view(4, 2*e, 2)[:, :l])
         # This is the only per-step device-to-host transfer. It fences input reuse.
-        wire = torch.where(self.flip, logical.flip(1), logical).reshape(-1, 2).cpu().numpy()
+        wire = torch.where(bank.flip, logical.flip(1), logical).reshape(-1, 2).cpu().numpy()
         wire = wire.reshape(4, 2, e, 2).transpose(1, 3, 0, 2).copy().reshape(4, -1)
         # Reorder only the eligibility bits, with exactly the wire permutation.
         bank.eligible = legal_intents(words, wire[::2].T.ravel(), wire[1::2].T.ravel(),
-                                      rows=self.physical).reshape(-1, 2)
+                                      rows=bank.physical).reshape(-1, 2)
         bank.env.step_async_v4(*wire, **bank.options(), out=bank.spare)
         if self.league is not None:
             bank.commands.append(wire)
@@ -396,7 +443,7 @@ class Collector:
                       done=int(batch.dones.sum()), nonfinite=nonfinite, free=int(batch.free.sum()))
         elapsed, inference = perf_counter()-start, actor_end-start
         n = batch.both_actions.numel()//2
-        learner = batch.actions.numel()//2
+        learner = n - self.frozen_inference_rows
         self.metrics = dict(pool=self.cfg.pool, gpu=torch.cuda.get_device_name(self.device),
                             envs=8*self.e, rollout_steps_per_env=self.cfg.ticks//2,
                             learners=learner, frozen=n-learner,
@@ -416,6 +463,9 @@ class Collector:
             g = self.frozen_graph
             self.metrics.update(frozen_graph_calls=g.hits, frozen_eager_calls=g.misses,
                                 frozen_graph_shapes=len(g.graphs), frozen_graph_cached_rows=sum(g.graphs))
+        if self.cfg.pfsp_adaptive:
+            self.metrics['history_fraction'] = 2*self.frozen_inference_rows/n
+            self.metrics['history_learner_fraction'] = self.frozen_inference_rows/learner
         self.metrics['state_reset_rows'] = int(batch.sequences.reset_before[:, :2].sum())
         self._poisoned = False
         return batch

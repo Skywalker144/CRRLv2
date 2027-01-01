@@ -5,11 +5,11 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.env.schema import OPENING_TICKS
-from crrlv2.models import registry
-from crrlv2.models.critic import DualLaneCritic
-from crrlv2.training.collector import Collector, RolloutConfig, benchmark
-from crrlv2.training.rng import action_keys, first_sides, sample, threefry
+from crrl.env.schema import OPENING_TICKS
+from crrl.models import registry
+from crrl.models.critic import DualLaneCritic
+from crrl.training.collector import Collector, RolloutConfig, benchmark
+from crrl.training.rng import action_keys, first_sides, sample, threefry
 
 
 @pytest.fixture(scope='module')
@@ -73,8 +73,8 @@ def compare_rollouts(x, y):
 
 @torch.no_grad()
 def test_live_resume_mixed_ages_and_terminal_boundary(models):
-    from crrlv2.training.league import League
-    from crrlv2.training.learner import host_params
+    from crrl.training.league import League
+    from crrl.training.learner import host_params
 
     cfg = RolloutConfig(4, 8, workers=2, bptt_steps=4, prepack=True)
     league = League(cfg.seed, 4, deck_pool='classic6')
@@ -109,6 +109,101 @@ def test_live_resume_mixed_ages_and_terminal_boundary(models):
     state['banks'][1]['hashes'][0] ^= np.uint64(1)
     with pytest.raises(ValueError, match='battle state mismatch'):
         reopen()
+
+
+@pytest.mark.parametrize('prepack', [True, False])
+@torch.no_grad()
+def test_pfsp_random_seats_reset_and_resume(models, prepack):
+    from dataclasses import replace
+    from crrl.env.schema import ROOT
+    from crrl.profiles import load_profile
+    from crrl.training.learner import host_params
+
+    cfg = replace(load_profile(ROOT/'configs/baseline_202612312137'), envs_per_chip=16,
+                  actor_microbatch_size=128, bptt_steps=4, rollout_steps_per_env=4,
+                  ppo_minibatches=2, critic_minibatches=2, env_workers_per_bank=2,
+                  prepack=prepack, frozen_graph_rows=0)
+    league = cfg.make_league()
+    league.register(host_params(models[0]))
+    with Collector(*models, cfg.rollout(), league=league) as col:
+        initial = []
+        for bank in col.banks:
+            initial.append(bank.sides.copy())
+            hands = bank.current.packed.reshape(4, 2, 16, -1)[:, :, 12:, 1:6]
+            np.testing.assert_array_equal(hands[:, :, ::2], hands[:, ::-1, 1::2])
+            advance(bank, (6055-OPENING_TICKS)//5 - bank.index)
+        batch = col.collect()
+        assert batch.valid.all() and batch.dones.sum() == 128
+        assert league.metrics()['sp_games'] == 96 and league.metrics()['pfsp_pairs'] == 16
+        for bank, before in zip(col.banks, initial):
+            np.testing.assert_array_equal(batch.first_side[:, bank.index].cpu().numpy().ravel(), before)
+            assert (bank.sides != before).reshape(4, 16)[:, 12:].any()
+            assert np.array_equal(bank.current.packed, bank.env.pack_v4(**bank.options()).packed)
+            if prepack:
+                raw = bank.env.pack_v4(layout=2, n_chip=4, first_side=bank.sides)
+                np.testing.assert_array_equal(bank.public.packed, raw.packed)
+        assert not batch.action_flags[:, 6].any()
+        state, schedule = col.state_dict(), league.state_dict()
+        reference = col.collect()
+    other = cfg.make_league()
+    other.load_state_dict(schedule)
+    with Collector(*models, cfg.rollout(), league=other, clocks=state['clocks'], banks=state['banks']) as restored:
+        compare_rollouts(reference, restored.collect())
+        assert other.metrics() == league.metrics()
+
+
+@torch.no_grad()
+def test_adaptive_history_changes_only_after_staged_games_and_resumes(models):
+    from dataclasses import replace
+    from crrl.env.schema import ROOT
+    from crrl.profiles import load_profile
+    from crrl.training.learner import host_params
+    from crrl.training.replay import TerminalReplay
+    from crrl.training.returns import prepare_targets
+    from crrl.training import sequences
+
+    cfg = replace(load_profile(ROOT/'configs/baseline_202612312137/adaptive.cfg'),
+                  envs_per_chip=16, actor_microbatch_size=32, bptt_steps=4,
+                  rollout_steps_per_env=4, ppo_minibatches=4, critic_minibatches=2,
+                  env_workers_per_bank=2, prepack=False, frozen_graph_rows=64)
+    league = cfg.make_league()
+    for seed in range(4):
+        league.register(host_params(registry.build('rs_3m_gru', seed=seed)), seed*50)
+    with Collector(*models, cfg.rollout(), league=league) as col:
+        league.adaptive.fraction = .50
+        for bank in col.banks:
+            advance(bank, (6055-OPENING_TICKS)//5 - bank.index)
+        initial = col.collect()
+        assert (initial.opponent_slots != -1).sum() == initial.valid.numel()//4
+        for bank in col.banks:
+            assert sum(not s.sp for s in bank.active) == 16
+            assert sum(not s.sp for s in bank.staged) == 32
+            advance(bank, (6060-OPENING_TICKS)//5 - int(bank.decision.max()))
+        batch = col.collect()
+        history = batch.opponent_slots >= 0
+        assert batch.valid.all() and batch.dones.sum() == 128
+        assert history[:, :2].sum() == 32 and history[:, -1].sum() == 32
+        assert not ((history[:, 2:] != history[:, :-2]) & ~batch.dones[:, :-2]).any()
+        assert torch.equal(batch.learner_valid[..., 16:], ~history)
+        assert not (batch.free & ~batch.learner_valid).any()
+        assert col.metrics['frozen_inference_rows'] == history.sum()
+        assert col.metrics['history_fraction'] == history.sum().item()/history.numel()
+        assert len(col.frozen_graph.streams) > 1
+        actor, _, stats = prepare_targets(batch, TerminalReplay(capacity=128), seed=8, replay_mix_frac=0.)
+        assert stats['valid_seats'] == col.metrics['learners'] == batch.learner_valid.sum()
+        assert not (actor['belief_valid'] & ~actor['valid']).any()
+        shards = sequences.groups(8, 2, 4, np.random.default_rng(1), batch.sequences)
+        compact = sequences.compact_shards(shards, actor['valid'], 32)
+        assert sum(len(q.seats) for q in compact) < sum(len(q.seats) for q in shards)
+        assert all(len(q.seats) % 8 == 0 for q in compact)
+        assert sum(int(actor['valid'][q.index].sum()) for q in compact) == stats['valid_seats']
+        state, schedule = col.state_dict(), league.state_dict()
+        reference = col.collect()
+    other = cfg.make_league()
+    other.load_state_dict(schedule)
+    with Collector(*models, cfg.rollout(), league=other, clocks=state['clocks'], banks=state['banks']) as restored:
+        compare_rollouts(reference, restored.collect())
+        assert other.metrics() == league.metrics()
 
 
 @torch.no_grad()
@@ -175,15 +270,17 @@ def test_multiple_opponents_and_reset(models):
 
 
 def test_no_supervision_has_no_belief_storage(models):
-    from crrlv2.training.replay import TerminalReplay
-    from crrlv2.training.returns import prepare_targets
+    from crrl.training.replay import TerminalReplay
+    from crrl.training.returns import prepare_targets
     with Collector(*models, RolloutConfig(4, 4, enabled_aux=frozenset())) as c:
         assert all(bank.belief is None for bank in c.banks)
         batch = c.collect()
         assert batch.obs_belief is None
     replay = TerminalReplay()
     actor, critic, metrics = prepare_targets(batch, replay, seed=7, replay_mix_frac=0.)
-    assert set(actor) == {"packed", "actions", "old_logp", "valid", "g", "adv", "sequences"}
+    assert set(actor) == {"packed", "actions", "action_flags", "old_logp", "valid", "g", "adv", "sequences"}
+    # This GRU uses only the public action mask, even with all auxiliary tasks disabled.
+    assert torch.equal(actor["action_flags"], actor["packed"][..., 176])
     assert not critic["is_replay"].any() and not metrics["need_aux"]
     assert not replay._pending and not replay._data
 
