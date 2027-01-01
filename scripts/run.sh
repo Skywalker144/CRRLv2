@@ -18,6 +18,6 @@ if [[ ${1:-} == run || ${1:-} == experiment ]]; then
     fi
 fi
 if [[ ${CONDA_DEFAULT_ENV:-} == pytorch ]]; then
-    exec "$CONDA_PREFIX/bin/python" -m crrlv2 "$@"
+    exec "$CONDA_PREFIX/bin/python" -m crrl "$@"
 fi
-exec conda run --no-capture-output -n pytorch python -m crrlv2 "$@"
+exec conda run --no-capture-output -n pytorch python -m crrl "$@"

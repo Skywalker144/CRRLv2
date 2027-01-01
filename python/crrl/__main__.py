@@ -1,4 +1,4 @@
-"""CRRLv2 command line."""
+"""CRRL command line."""
 import argparse
 import json
 from pathlib import Path
@@ -9,7 +9,7 @@ from .env.decks import CLASSIC6, POOLS
 
 
 def main():
-    parser = argparse.ArgumentParser(prog='crrlv2')
+    parser = argparse.ArgumentParser(prog='crrl')
     commands = parser.add_subparsers(dest='command', required=True)
     for name in ("run", "check-config"):
         sub = commands.add_parser(name)
@@ -106,9 +106,13 @@ def main():
                     joint_fingerprint(cfg)
                 else:
                     load_ladder(cfg, verify_all=True)
+            rollout = cfg.rollout()
             result = dict(config=asdict(cfg), actor_steps=cfg.ppo_minibatches,
                           critic_steps=cfg.critic_minibatches*cfg.critic_epochs,
-                          learners=2*cfg.rollout_steps_per_env*cfg.rollout().learners*4)
+                          learners=rollout.ticks*4*(rollout.envs_per_chip + rollout.self_play))
+            if cfg.pfsp_adaptive:
+                result['initial_learners'] = result.pop('learners')
+                result['learner_capacity'] = rollout.ticks*4*rollout.learners
         print(json.dumps(result, indent=2))
         return
     if command == 'web':
