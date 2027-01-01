@@ -2,7 +2,7 @@
 import pytest
 import torch
 
-from crrlv2.models.board_trunks import BoardStage, _BoardRoPE, _rotate_qk
+from crrl.models.board_trunks import BoardStage, _BoardRoPE, _rotate_qk
 
 
 @pytest.fixture(params=("cnn", "hybrid"))

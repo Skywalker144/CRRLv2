@@ -13,25 +13,25 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2 import evaluation, monitoring
-from crrlv2.env._tables import load_schema_v2
-from crrlv2.env.decks import fixed
-from crrlv2.env.engine import OpeningReaction, vector
-from crrlv2.env.schema import ROOT
-from crrlv2.global_elo import _protocol
-from crrlv2.models import DualLaneCritic, registry
-from crrlv2.models.board_actor import BoardActor, _placement_stats
-from crrlv2.models.board_input import patch_masks
-from crrlv2.models.primitives import BF16, FP32
-from crrlv2.models.symmetry import even_hands, mirror_tiles
-from crrlv2.policy import distribution
-from crrlv2.profiles import load_profile
-from crrlv2.publication import check_opponent, policy, publish
-from crrlv2.training import checkpoint
-from crrlv2.training.collector import Collector
-from crrlv2.training.graphs import ActorGraphs
-from crrlv2.training.league import League
-from crrlv2.training.trainer import _policy_weights, shared_actor_weights
+from crrl import evaluation, monitoring
+from crrl.env._tables import load_schema_v2
+from crrl.env.decks import fixed
+from crrl.env.engine import OpeningReaction, vector
+from crrl.env.schema import ROOT
+from crrl.global_elo import _protocol
+from crrl.models import DualLaneCritic, registry
+from crrl.models.board_actor import BoardActor, _placement_stats
+from crrl.models.board_input import patch_masks
+from crrl.models.primitives import BF16, FP32
+from crrl.models.symmetry import even_hands, mirror_tiles
+from crrl.policy import distribution
+from crrl.profiles import load_profile
+from crrl.publication import check_opponent, policy, publish
+from crrl.training import checkpoint
+from crrl.training.collector import Collector
+from crrl.training.graphs import ActorGraphs
+from crrl.training.league import League
+from crrl.training.trainer import _policy_weights, shared_actor_weights
 
 NAME = 'board_tf_v2'
 CONFIG = ROOT/'configs/board_v2_ablation'
@@ -370,7 +370,7 @@ def test_frozen_league_preserves_click_and_version(threats, name, version):
 def test_publish_duel_monitor_and_web(tmp_path, monkeypatch):
     from web.cr.analysis import load_heads
     from web.cr.play_server import PlayableMatch
-    from crrlv2.env.engine import Engine
+    from crrl.env.engine import Engine
     cfg = replace(load_profile(CONFIG/'tf_v2_5090'), probe_games=4)
     actor = registry.build(NAME, seed=6, enabled_aux=cfg.enabled_aux)
     path = publish(tmp_path/'policies', actor, 1)
