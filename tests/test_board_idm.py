@@ -6,11 +6,11 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.env.schema import ROOT
-from crrlv2.models import registry
-from crrlv2.profiles import load_profile
-from crrlv2.publication import publish
-from crrlv2.training import idm, ppo
+from crrl.env.schema import ROOT
+from crrl.models import registry
+from crrl.profiles import load_profile
+from crrl.publication import publish
+from crrl.training import idm, ppo
 
 
 def test_accepted_plays_only_inside_one_seat_bank_and_episode():
@@ -106,7 +106,7 @@ def test_no_action_or_visual_shortcut_and_shared_gradients():
 
 @pytest.mark.cuda
 def test_idm_graph_replays_other_plays_and_empty_groups():
-    from crrlv2.training.graphs import ActorGraphs
+    from crrl.training.graphs import ActorGraphs
 
     actor = registry.build('board_tf', idm=True).cuda()
     graph = ActorGraphs(actor)
