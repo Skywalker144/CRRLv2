@@ -249,14 +249,16 @@ class Collector:
             # Registered last, so the executor drains before the banks close.
             self.packer = self._stack.enter_context(ThreadPoolExecutor(1)) if cfg.prepack else None
             self.frozen_graph = self.learner_graph = None
-            if cfg.frozen_graph_rows or self.board and cfg.cuda_graphs:
+            graph_policy = cfg.cuda_graphs and (self.board or registry.profile_name(actor) == 'memento_v2')
+            if cfg.frozen_graph_rows or graph_policy:
                 from .graphs import FrozenGraph
                 if cfg.frozen_graph_rows:
                     parallel = league is not None and league.sampler is not None and cfg.frozen_graph_budget_rows
                     self.frozen_graph = FrozenGraph(cfg.frozen_graph_rows, cfg.frozen_graph_budget_rows,
                                                     workers=8 if parallel else 1)
-                if self.board and cfg.cuda_graphs:
-                    self.learner_graph = FrozenGraph(4 * self.l)
+                if graph_policy:
+                    rows = 4 * self.l
+                    self.learner_graph = FrozenGraph(rows, rows if cfg.pfsp_adaptive and not self.board else 0)
         except BaseException:
             self.close()
             raise
@@ -315,13 +317,14 @@ class Collector:
         with frozen_groups(self.frozen_graph, bank.groups, infer, self.device):
             learner_u = u[:, :self.l].flatten(0, 1)
             prev = bank.learner_state
-            if adaptive:
+            if adaptive and (self.board or self.learner_graph is None):
                 learner_u = learner_u[bank.learner_rows]
                 prev = gather_rows(prev, bank.learner_rows)
             if self.learner_graph is None:
                 alive, nxt = registry.step(policy, learner_u, prev)
             else:
-                alive, nxt = self.learner_graph.step(policy, learner_u, prev)
+                indices = bank.learner_rows if adaptive and not self.board else None
+                alive, nxt = self.learner_graph.step(policy, learner_u, prev, indices)
 
         if adaptive:
             for key, state in frozen_next.items():
@@ -414,6 +417,8 @@ class Collector:
         buf = RolloutBuffer(self.cfg, self.device)
         if self.frozen_graph is not None:
             self.frozen_graph.begin_rollout()
+        if self.learner_graph is not None:
+            self.learner_graph.begin_rollout()
         self.leaks = 0
         self.wasted_elixir = 0.
         self.frozen_inference_rows = self.frozen_inference_calls = 0
