@@ -124,11 +124,11 @@
 
 | 路径 | 内容 |
 |---|---|
-| [`python/crrlv2/models/claude_v2/__init__.py`](../../../../python/crrlv2/models/claude_v2/__init__.py) | `STATE`、`Actor(enabled_aux=(), *, width=128)`、`WIDTH`，以及前向流程 |
-| [`claude_v2/layers.py`](../../../../python/crrlv2/models/claude_v2/layers.py) | 归一化、SwiGLU、SDPA、二维 RoPE、汇总函数 |
-| [`claude_v2/encode.py`](../../../../python/crrlv2/models/claude_v2/encode.py) | 语义行、记录编码、真实坐标、双线性写入、32×18 画布 |
-| [`claude_v2/trunk.py`](../../../../python/crrlv2/models/claude_v2/trunk.py) | 实体注意力（含 sink 和 RoPE）、网格、GRU、规划器 |
-| [`claude_v2/head.py`](../../../../python/crrlv2/models/claude_v2/head.py) | 落点头与比较头 |
+| [`python/crrl/models/claude_v2/__init__.py`](../../../../python/crrl/models/claude_v2/__init__.py) | `STATE`、`Actor(enabled_aux=(), *, width=128)`、`WIDTH`，以及前向流程 |
+| [`claude_v2/layers.py`](../../../../python/crrl/models/claude_v2/layers.py) | 归一化、SwiGLU、SDPA、二维 RoPE、汇总函数 |
+| [`claude_v2/encode.py`](../../../../python/crrl/models/claude_v2/encode.py) | 语义行、记录编码、真实坐标、双线性写入、32×18 画布 |
+| [`claude_v2/trunk.py`](../../../../python/crrl/models/claude_v2/trunk.py) | 实体注意力（含 sink 和 RoPE）、网格、GRU、规划器 |
+| [`claude_v2/head.py`](../../../../python/crrl/models/claude_v2/head.py) | 落点头与比较头 |
 | [`tests/test_claude_v2_actor.py`](../../../../tests/test_claude_v2_actor.py) | 12 项 CPU 测试 |
 | `data/tmp/claude_v2/cost.py` | 代价对比脚本 |
 
@@ -165,7 +165,7 @@ GPU 耗时、显存、CUDA Graph 捕获、GPU 上的 BF16 梯度、整轮吞吐�
 
 ### 共享层后续工作（由集成负责人处理）
 
-1. **注册**：把 `claude_v2` 加进 [recurrent_state.py](../../../../python/crrlv2/models/recurrent_state.py) 的 `VARIANTS` 名单，此后 `BoardPlayer` 的 variant 分支（core、`core_fields`、`_static_features(tf_v2=True)`、spell）可以直接使用，状态布局取包内 `STATE`。另外配一个独立 profile，从 `old_recipe.cfg` 派生。
+1. **注册**：把 `claude_v2` 加进 [recurrent_state.py](../../../../python/crrl/models/recurrent_state.py) 的 `VARIANTS` 名单，此后 `BoardPlayer` 的 variant 分支（core、`core_fields`、`_static_features(tf_v2=True)`、spell）可以直接使用，状态布局取包内 `STATE`。另外配一个独立 profile，从 `old_recipe.cfg` 派生。
 2. **消融 profile**：`width=192` 需要另一个 profile 名，或由集成层把构造参数传进来。当前公共接口只传 `enabled_aux`。
 3. **单位行数分档**：如果 GPU 实测显示实体注意力或写入矩阵是瓶颈，可以在公共层按批内最大单位数分 32、64、96 三档，每档各捕获一张图。模型本身对行数没有假设，任意 K 都能跑。
 
