@@ -3,14 +3,14 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.env.decks import fixed
-from crrlv2.env.engine import OpeningReaction, vector
-from crrlv2.eval_suite import check_seeds
-from crrlv2.models import registry
-from crrlv2.models.apex_deploy import _xy
-from crrlv2.models.memento.v3 import visible_features
-from crrlv2.models.primitives import FP32
-from crrlv2.models.symmetry import VISIBLE_AGE, mirror_public, mirror_tiles, even_hands, sanitize_public_obs
+from crrl.env.decks import fixed
+from crrl.env.engine import OpeningReaction, vector
+from crrl.eval_suite import check_seeds
+from crrl.models import registry
+from crrl.models.apex_deploy import _xy
+from crrl.models.memento.v3 import visible_features
+from crrl.models.primitives import FP32
+from crrl.models.symmetry import VISIBLE_AGE, mirror_public, mirror_tiles, even_hands, sanitize_public_obs
 from test_human_protocol_gatekeeper import launch, probe, ready
 
 
