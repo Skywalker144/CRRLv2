@@ -8,19 +8,19 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2 import arena_report as arena, autoelo, eval_suite, evaluation as ev
-from crrlv2.env.decks import fixed
-from crrlv2.env.engine import vector
-from crrlv2.env.reaction import Reaction
-from crrlv2.env.schema import ROOT
-from crrlv2.models import registry
-from crrlv2.models.apex_deploy import extract_legal_masks, temperatures
-from crrlv2.models.primitives import BF16, COMPENSATED
-from crrlv2.profiles import load_profile
-from crrlv2.provenance import effective_config
-from crrlv2.publication import publish
-from crrlv2.training import TerminalReplay, checkpoint as cp
-from crrlv2.training.returns import compute_returns, prepare_targets
+from crrl import arena_report as arena, autoelo, eval_suite, evaluation as ev
+from crrl.env.decks import fixed
+from crrl.env.engine import vector
+from crrl.env.reaction import Reaction
+from crrl.env.schema import ROOT
+from crrl.models import registry
+from crrl.models.apex_deploy import extract_legal_masks, temperatures
+from crrl.models.primitives import BF16, COMPENSATED
+from crrl.profiles import load_profile
+from crrl.provenance import effective_config
+from crrl.publication import publish
+from crrl.training import TerminalReplay, checkpoint as cp
+from crrl.training.returns import compute_returns, prepare_targets
 
 SMOKE = ROOT/'configs/smoke'
 DEFAULTS = dict(gae_lambda_policy=.99,gae_lambda_value=1.,replay_mix_frac=.05)

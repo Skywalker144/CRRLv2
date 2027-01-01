@@ -10,20 +10,20 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.autoelo import DEFAULTS, run_autoelo, selection
-from crrlv2.env.schema import ROOT
-from crrlv2.env.engine import vector
-from crrlv2.env.decks import fixed
-from crrlv2.evaluation import summary_counts
-from crrlv2.experiment import experiment_plan
-from crrlv2.models import registry
-from crrlv2.profiles import load_profile, output_dir
-from crrlv2.publication import policy, publish
-from crrlv2.solvers import bradley_terry_elo
-from crrlv2.training import checkpoint as cp
-from crrlv2.training.collector import _cache_expanded
-from crrlv2.training.learner import random_state
-from crrlv2.training.trainer import _evaluate
+from crrl.autoelo import DEFAULTS, run_autoelo, selection
+from crrl.env.schema import ROOT
+from crrl.env.engine import vector
+from crrl.env.decks import fixed
+from crrl.evaluation import summary_counts
+from crrl.experiment import experiment_plan
+from crrl.models import registry
+from crrl.profiles import load_profile, output_dir
+from crrl.publication import policy, publish
+from crrl.solvers import bradley_terry_elo
+from crrl.training import checkpoint as cp
+from crrl.training.collector import _cache_expanded
+from crrl.training.learner import random_state
+from crrl.training.trainer import _evaluate
 
 CONFIG = ROOT/'configs'
 
@@ -65,7 +65,7 @@ def test_profiles_and_dry_run(folder):
 
 
 def test_calibration_plan_requires_new_distinct_policies(folder):
-    from crrlv2.global_elo import calibrate
+    from crrl.global_elo import calibrate
     cfg = load_profile(CONFIG/'baseline_classic6')
     paths = [publish(folder/'policies', registry.build(cfg.profile, seed=i), i) for i in (0, 1)]
     options = dict(seed=17301, pairs=48, dry_run=True, work_dir=folder/'ladder')
@@ -83,7 +83,7 @@ def test_calibration_plan_requires_new_distinct_policies(folder):
 
 def test_scheduled_pairs_and_sparse_prior(monkeypatch):
     rows = {'a':[(0,0), (1,1), (2,2), (3,3)], 'b':[(0,0), (1,3), (2,6)]}
-    monkeypatch.setattr('crrlv2.autoelo._history', lambda arm: [
+    monkeypatch.setattr('crrl.autoelo._history', lambda arm: [
         dict(update=u, elapsed=t) for u,t in rows[arm['name']]])
     plan = dict(arms=[dict(name=k) for k in rows])
     entries, edges, finals = selection(plan, dict(DEFAULTS, stride=2, match_by='elapsed'))
@@ -170,7 +170,7 @@ def test_sigint_checkpoint_and_auto_plot(folder):
 
 
 def test_default_experiment_tree_and_legacy_resume(folder,monkeypatch):
-    from crrlv2.env import schema
+    from crrl.env import schema
     monkeypatch.setattr(schema, 'ROOT', folder)
     config = folder/'configs'/'demo'
     config.mkdir(parents=True)
