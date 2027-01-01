@@ -32,9 +32,11 @@ SECTIONS = {
                 'ppg_action_kl_weight ppg_tile_kl_weight ppg_actor_value_weight ppg_z_weight '
                 'ppg_self_cycle_weight ppg_opp_deck_weight ppg_opp_cycle_weight ppg_opp_elixir_weight'),
     'league': ('self_play_frac pfsp_prior_pairs pfsp_score_decay pfsp_matchup_decay pfsp_reuse_pairs '
+               'pfsp_mode pfsp_uniform_weight pfsp_hard_weight pfsp_balanced_weight pfsp_half_life_updates '
+               'pfsp_adaptive pfsp_min_frac pfsp_max_frac '
                'history_limit milestone_limit milestone_every_updates snapshot_every '
                'max_pending_pairs_per_queue max_pair_age_updates pair_by_slot'),
-    'magnet': 'emagnet_weight emagnet_decay',
+    'magnet': 'emagnet_weight emagnet_decay slow_emagnet_weight slow_emagnet_decay',
 }
 
 
@@ -74,7 +76,7 @@ def output_dir(config, explicit=None, filename='run.cfg', *, resume=False):
     output = Path(explicit).resolve()
     if not output.is_relative_to(ROOT) or output in (ROOT, ROOT/'data') or any(
             output.is_relative_to(ROOT/'data'/name) for name in ('baseline_v1_classic6', 'official_weights', 'reference')):
-        raise ValueError('Choose an output subdirectory inside CRRLv2')
+        raise ValueError('Choose an output subdirectory inside CRRL')
     return output
 
 
