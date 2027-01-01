@@ -1,4 +1,45 @@
 import math
+from statistics import median
+
+
+class TargetKL:
+    """Control the next PPO epoch using completed, post-warmup epochs only."""
+
+    def __init__(self, *, ppo_kl_target, ppo_kl_tolerance, ppo_kl_interval, ppo_kl_beta_init,
+                 ppo_kl_beta_min, ppo_kl_beta_max, ppo_kl_factor):
+        self.target = ppo_kl_target
+        self.low = self.target * (1 - ppo_kl_tolerance)
+        self.high = self.target * (1 + ppo_kl_tolerance)
+        self.interval = ppo_kl_interval
+        self.beta = ppo_kl_beta_init
+        self.minimum, self.maximum = ppo_kl_beta_min, ppo_kl_beta_max
+        self.factor = ppo_kl_factor
+        self.window = []
+
+    def observe(self, final_kl, *, warmup):
+        used = self.beta
+        value = None
+        if not warmup and final_kl is not None:
+            self.window.append(final_kl)
+            if len(self.window) == self.interval:
+                value = median(self.window)
+                self.window.clear()
+                if value > self.high and not math.isclose(value, self.high):
+                    self.beta = min(self.beta * self.factor, self.maximum)
+                elif value < self.low and not math.isclose(value, self.low):
+                    self.beta = max(self.beta / self.factor, self.minimum)
+        return dict(target=self.target, beta=used, next_beta=self.beta, final_kl=final_kl,
+                    window_median=value, pending=len(self.window), warmup=warmup)
+
+    def state_dict(self):
+        return dict(beta=self.beta, window=self.window.copy())
+
+    def load_state_dict(self, state):
+        beta, window = state['beta'], state['window']
+        if (not self.minimum <= beta <= self.maximum or len(window) >= self.interval
+                or not all(math.isfinite(v) and v >= 0 for v in window)):
+            raise ValueError('Invalid PPO KL controller state')
+        self.beta, self.window = beta, list(window)
 
 
 def cosine_decay(update, initial, floor, start, end):
