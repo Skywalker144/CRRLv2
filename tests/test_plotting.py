@@ -147,6 +147,26 @@ def test_paired_seats_tempo_and_intervals(folder):
         assert plots._xy(data, name)[1, 0] == pytest.approx(expected)
 
 
+def test_adaptive_diagnostics(folder):
+    cfg = dict(ppo_kl_target=.0015, ppo_kl_tolerance=.2, pfsp_min_frac=.1, pfsp_max_frac=.5)
+    (folder/'config.json').write_text(json.dumps(dict(config=cfg)))
+    _write(folder/'metrics.jsonl', dict(update=600, learn=dict(
+        ppo=dict(clip_fraction=.02, wait_clip_fraction=.01, card_clip_fraction=.06, tile_clip_fraction=.05,
+                 emagnet_kl=.02, slow_emagnet_kl=.5, old_policy_kl=.001, weighted_old_policy_kl=.00025),
+        regularization_grad=dict(fast=dict(norm=.4, cosine=-.4, ratio=.03)),
+        target_kl=dict(target=.0015, beta=.25, next_beta=.3125, window_median=.003, final_kl=.002)),
+        league=dict(adaptive_pfsp=dict(target=.19, fraction=.2, pairs=120, score=.71,
+                    modes=dict(hard=dict(score=.55,pairs=60)),expected_hard_score=.53),
+                    new_versions={'0':1,'200':1,'550':2}, pfsp_opponents={'550':dict(score=.61,mass=7)}),
+        collector=dict(history_fraction=.21, history_learner_fraction=.117)))
+    data, _, _ = plots._training_data(folder)
+    for key, val in [('control.beta',.25),('control.window_median',.003),('reg.fast.cosine',-.4),
+                     ('ppo.tile_clip_fraction',.05),('pfsp.hard.score',.55),('pfsp.age0',.5),
+                     ('pfsp.age1',.25),('pfsp.age2',.25),('history_learner_fraction',.117)]:
+        np.testing.assert_allclose(plots._xy(data,key), [[600],[val]])
+    assert {'regularization.png', 'pfsp.png', 'optimization.png'} <= _pngs(plots.plot_run(folder)).keys()
+
+
 def test_offline_redraw(folder):
     _write(folder/'metrics.jsonl', dict(update=1, learn={'ppo':{'loss':.165}}))
     _write(folder/'eval_metrics.jsonl', dict(update=1, pairs=24, wins=0, score=0, pair_scores=[0]*24))
