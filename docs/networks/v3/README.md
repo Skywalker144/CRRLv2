@@ -8,8 +8,8 @@
 
 | 模型 | 实现及单测 | RTX 5090 | RTX 5080 |
 |---|---|---|---|
-| Astra v3 | [GRU 和有序记忆](../../../python/crrlv2/models/astra_v3/__init__.py) · [测试](../../../tests/test_astra_v3_actor.py) | [配置](../../../configs/actor_compare/astra_v3/rtx5090.cfg) | [配置](../../../configs/actor_compare/astra_v3/rtx5080.cfg) |
-| Legacy v3 | [八卡、实体与一拍差分](../../../python/crrlv2/models/legacy_v3/) · [测试](../../../tests/test_legacy_v3_actor.py) | [配置](../../../configs/actor_compare/legacy_v3/rtx5090.cfg) | [配置](../../../configs/actor_compare/legacy_v3/rtx5080.cfg) |
+| Astra v3 | [GRU 和有序记忆](../../../python/crrl/models/astra_v3/__init__.py) · [测试](../../../tests/test_astra_v3_actor.py) | [配置](../../../configs/actor_compare/astra_v3/rtx5090.cfg) | [配置](../../../configs/actor_compare/astra_v3/rtx5080.cfg) |
+| Legacy v3 | [八卡、实体与一拍差分](../../../python/crrl/models/legacy_v3/) · [测试](../../../tests/test_legacy_v3_actor.py) | [配置](../../../configs/actor_compare/legacy_v3/rtx5090.cfg) | [配置](../../../configs/actor_compare/legacy_v3/rtx5080.cfg) |
 
 两卡按模型分别测了 Actor、Critic 微批、价值推理批和冻结对手图缓存。对照见[双卡调参](../../../data/tmp/tune_v3_1228/pairs.csv)。[早期校时](../../../data/tmp/tune_v3_1228/calibration.json)使用两卡 u2–u7 的相同轮次，每轮取 `wall_s - commit_s`。5080 的纯训练时间乘以同一模型的 5090 总秒数与 5080 总秒数之比，得到等效 5090 时间。正式训练到中期可用同一快照在 5090 回放重新校时，另留 u750 等帧比较。[双机短测](../../../data/tmp/verify_v3_1228/)只用于检查续训和评测兼容性，里面的快照和对局不进入正式天梯。
 
@@ -58,7 +58,7 @@
 
 ## 共同起点
 
-本机的 [Astra v2](../../../python/crrlv2/models/astra_v2/) 和 [Legacy v2](../../../python/crrlv2/models/legacy_v2/) 已跑完 Classic6 单种子实验。下表为同批开局换边的[独立确认赛](../../../data/tmp/night_v2_1227/confirm/direct.csv)，每行 1,296 对、2,592 局。得分率从 Astra 视角计算，和局计半分。括号是按开局对计算的 95% 区间。
+本机的 [Astra v2](../../../python/crrl/models/astra_v2/) 和 [Legacy v2](../../../python/crrl/models/legacy_v2/) 已跑完 Classic6 单种子实验。下表为同批开局换边的[独立确认赛](../../../data/tmp/night_v2_1227/confirm/direct.csv)，每行 1,296 对、2,592 局。得分率从 Astra 视角计算，和局计半分。括号是按开局对计算的 95% 区间。
 
 | 比较方法 | Astra v2 | Legacy v2 | Astra 得分率 |
 |---|---|---|---|
@@ -89,9 +89,9 @@
 | 内容 | 各自的写入范围 |
 |---|---|
 | 网页原稿、设计和自测记录 | `docs/networks/v3/designs/<name>_web.md` 仅用于首次保存原稿，修订写入 `docs/networks/v3/designs/<name>.md` |
-| 获准实现后的候选包 | `python/crrlv2/models/<name>/`，入口 `__init__.py` |
+| 获准实现后的候选包 | `python/crrl/models/<name>/`，入口 `__init__.py` |
 | 独立测试和临时产物 | `tests/test_<name>_actor.py`、`data/tmp/<name>/` |
 
 两路共用的注册、状态分派、训练配置、引擎和公共测试由集成者统一处理。保留 V2、来源头、许可证和他人改动。任务卡本身不授权开训、占用 GPU、变更协议或提交 Git。
 
-实现时参考 [BoardPlayer](../../../python/crrlv2/models/board_player.py)、[V4 Actor](../../../python/crrlv2/models/recurrent_actor.py) 和 [ActorOutput](../../../python/crrlv2/models/apex.py)。支持 T=1 和分段重放，返回有限 FP32 动作分数 `[B,T,7]`、落点分数 `[B,T,4,576]` 和已启用的辅助头。训练与无辅助头部署保持主干一致。列出部署参数、辅助参数、每席状态字节数、主要中间张量和 BF16、CUDA Graph 风险。独立测试覆盖空拍、重置、隔离、未来扰动、逐步与分段一致性、镜像、掩码、梯度和辅助开关。CUDA 和端到端验证另列已测与待测项。
+实现时参考 [BoardPlayer](../../../python/crrl/models/board_player.py)、[V4 Actor](../../../python/crrl/models/recurrent_actor.py) 和 [ActorOutput](../../../python/crrl/models/apex.py)。支持 T=1 和分段重放，返回有限 FP32 动作分数 `[B,T,7]`、落点分数 `[B,T,4,576]` 和已启用的辅助头。训练与无辅助头部署保持主干一致。列出部署参数、辅助参数、每席状态字节数、主要中间张量和 BF16、CUDA Graph 风险。独立测试覆盖空拍、重置、隔离、未来扰动、逐步与分段一致性、镜像、掩码、梯度和辅助开关。CUDA 和端到端验证另列已测与待测项。
