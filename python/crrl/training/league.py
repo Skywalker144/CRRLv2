@@ -1,4 +1,4 @@
-"""Paired swapped-side openings, balanced PFSP and independent deck sampling."""
+"""Match scheduling and frozen policy lifetimes across rollout banks."""
 from __future__ import annotations
 
 from collections import Counter, deque
@@ -11,6 +11,7 @@ from typing import NamedTuple
 import numpy as np
 
 from .rollout import self_play_rows
+from .pfsp import AdaptiveHistory, Classic6Sampler, MODES
 from ..env._spec import DeckSpecV2
 from ..env.decks import CLASSIC6, fixed, STANDARD, classic_core_80, load_decks, draw_mixed
 
@@ -45,6 +46,7 @@ class _PendingPair:
     odd: int | None = None
     invalid: bool = False
     version: int | None = None
+    mode: str | None = None
 
 
 def _snapshot(actor: dict[str, np.ndarray]):
@@ -62,7 +64,7 @@ def _snapshot(actor: dict[str, np.ndarray]):
 
 
 class League:
-    """Each local pair shares an opening and frozen opponent across both legs."""
+    """Both legs of a historical matchup share the opening and frozen opponent."""
 
     def __init__(self, seed: int, envs_per_chip: int = 128, *,
                  deck_pool: str = "core80", history_every: int = 50,
@@ -71,22 +73,32 @@ class League:
                  self_play_frac=.5, pfsp_prior_pairs=8., pfsp_score_decay=.99, pfsp_matchup_decay=.995,
                  pfsp_reuse_pairs=32, history_limit=HISTORY_LIMIT, milestone_limit=MILESTONE_LIMIT,
                  milestone_every_updates=MILESTONE_EVERY,
-                 deck="xbow", exclude7=None, exclude8=None):
+                 deck="xbow", exclude7=None, exclude8=None, sampler: Classic6Sampler | None = None,
+                 pfsp_adaptive=False, pfsp_min_frac=.1, pfsp_max_frac=.5):
         if envs_per_chip < 4 or envs_per_chip % 4 or history_every < 1 or seed < 0:
             raise ValueError("paired play requires E%4=0, positive history_every")
-        if self_play_frac != .5:
+        self.sampler = sampler
+        if pfsp_adaptive and sampler is None:
+            raise ValueError('Adaptive history requires Classic6 PFSP')
+        self.adaptive = (AdaptiveHistory(1-self_play_frac, pfsp_min_frac, pfsp_max_frac)
+                         if pfsp_adaptive else None)
+        if sampler is None and self_play_frac != .5:
             raise ValueError("Balanced PFSP requires equal self-play and history slots")
-        if not (0 <= milestone_limit <= history_limit and history_limit >= 3
+        if sampler is not None and (deck_pool != 'classic6' or exclude7 or exclude8 or pair_by_slot
+                                    or pfsp_reuse_pairs != 1 or max_pair_age_updates != 0):
+            raise ValueError("Classic6 PFSP requires single draws and shared queues without expiry")
+        if not (0 <= self_play_frac < 1 and self_play_rows(envs_per_chip, self_play_frac) < envs_per_chip
+                and 0 <= milestone_limit <= history_limit and history_limit >= 3
                 and min(milestone_every_updates, pfsp_reuse_pairs, pfsp_prior_pairs) > 0
                 and 0 <= pfsp_score_decay <= 1 and 0 <= pfsp_matchup_decay <= 1):
             raise ValueError("Invalid PFSP settings")
-        if min(max_pending_pairs_per_queue, max_pair_age_updates) < 1:
+        if max_pending_pairs_per_queue < 1 or (sampler is None and max_pair_age_updates < 1):
             raise ValueError("Invalid pending pair limits")
         self.max_pending_pairs_per_queue = max_pending_pairs_per_queue
         self.max_pair_age_updates = max_pair_age_updates
         self.envs_per_chip = int(envs_per_chip)
         self.pair_by_slot = pair_by_slot
-        self.queues_per_chip = self.envs_per_chip if pair_by_slot else QUEUES_PER_CHIP
+        self.queues_per_chip = 1 if sampler else (self.envs_per_chip if pair_by_slot else QUEUES_PER_CHIP)
         self.n = N_CHIPS * self.envs_per_chip
         self.seed = int(seed)
         self.deck_pool = str(deck_pool)
@@ -173,7 +185,7 @@ class League:
                     return oid
             if len(self.pool) >= self.history_limit:
                 pins = self._pins()
-                free = [i for i in self.pool if i not in pins]
+                free = self.pool if self.sampler else [i for i in self.pool if i not in pins]
                 if not free:
                     return -1
                 milestones = [i for i in free if self.snapshots[i]["milestone"]]
@@ -181,11 +193,17 @@ class League:
                 candidates = milestones if len(milestones) > self.milestone_limit else regular or free
                 old = self._evict_log_spaced(candidates, update)
                 self.pool.remove(old)
-                del self.snapshots[old], self._stat[old]
+                del self._stat[old]
+                if self.sampler:
+                    self.sampler.retire(old)
+                if old not in pins:
+                    del self.snapshots[old]
             oid = self.next_oid
             self.next_oid += 1
             self.snapshots[oid] = dict(actor=weights, sha256=digest, version=int(update), milestone=milestone)
             self._stat[oid] = np.zeros(2, np.float64)
+            if self.sampler:
+                self.sampler.add(oid)
             self.pool.append(oid)
             return oid
 
@@ -251,6 +269,15 @@ class League:
     def matchmaker(self, bank: int, row: int) -> MatchSpec:
         chip, j = divmod(row, self.envs_per_chip)
         sp = j < self.self_play
+        if self.adaptive:
+            # Spread fractional slots across chips and banks. Already staged games keep their seats.
+            limit = self.adaptive.slots(2 * self.n)
+            rank = (self.envs_per_chip - 1 - j) * 2 * N_CHIPS + 2 * chip + bank
+            sp = rank >= limit
+            if 2 * chip + bank >= limit and self.fifo[bank][chip]:
+                sp = False
+        if self.sampler:
+            return self._classic6_match(bank, chip, sp)
         # first_sides fixes the history learner's seat by row parity. Pool
         # eligible rows, keeping pins local and the two ownership modes separate.
         # The Dec 24 recipe pairs each row only with the adjacent opposite seat.
@@ -285,6 +312,39 @@ class League:
             self.fifo[bank][(queue & ~1) + leg].append(s)
         return ready.popleft()
 
+    def _classic6_match(self, bank, chip, sp):
+        ready = self.fifo[bank][chip]
+        if not sp and ready:
+            return ready.popleft()
+        if not sp and not self.pool:
+            raise RuntimeError("register initial policy before starting")
+        pair_id = self.next_pair_id
+        self.next_pair_id += 1
+        pending = self._pairs[pair_id] = _PendingPair(self.update)
+        oid = -1
+        if not sp:
+            oid, mode = self.sampler.opponent(self.opp_rng, self.pool, self._wr)
+            pending.version = self.snapshots[oid]['version']
+            if self.adaptive:
+                pending.mode = mode
+            self._counts[mode + '_pairs'] += 1
+            self._record_version('new', oid, pending.version)
+            self._in_use[bank][chip][oid] += 2
+        a, b = self.sampler.matchup(self.rng, oid)
+        seed = int(self.rng.bit_generator.random_raw()) or 1
+
+        def leg(k):
+            side = int(self.rng.integers(2))
+            swap = bool(side ^ k)
+            blue, red = (b, a) if swap else (a, b)
+            return MatchSpec(pair_id, 2*pair_id+k, k, seed, sp, side, swap,
+                             self.decks[blue], self.decks[red], oid, arch_a=a, arch_b=b)
+
+        first = leg(0)
+        if not sp:
+            ready.append(leg(1))
+        return first
+
     @staticmethod
     def _install(env, i: int, s: MatchSpec):
         env.set_env_decks(i, s.blue, s.red)
@@ -310,6 +370,8 @@ class League:
             live[s.oid] -= 1
             if live[s.oid] == 0:
                 del live[s.oid]
+                if s.oid not in self._stat and s.oid not in self._pins():
+                    del self.snapshots[s.oid]
 
     def _invalidate(self, pair_id, reason):
         pair = self._pairs.pop(pair_id, None)
@@ -331,8 +393,12 @@ class League:
         p = self._pairs.get(s.pair_id)
         if p is None:
             return
+        if s.sp and self.sampler:
+            del self._pairs[s.pair_id]
+            self._counts['fault_sp_games' if p.invalid else 'sp_games'] += 1
+            return
         if s.leg == 0:
-            p.even = result
+            p.even = result * (1 - 2 * s.p)
         else:
             p.odd = result * (1 - 2 * s.p)
         if p.even is None or p.odd is None:
@@ -347,12 +413,20 @@ class League:
             return
         self._record_version("completed",s.oid,p.version)
         score = 0.5 + 0.25 * (p.even + p.odd)
-        self._stat[s.oid] = self.score_decay * self._stat[s.oid] + (1.0, score)
+        if self.adaptive:
+            self.adaptive.record(p.mode, score)
+        if s.oid in self._stat:
+            self._stat[s.oid] = self.score_decay * self._stat[s.oid] + (1.0, score)
         # Exact per-leg archetype attribution: leg0 learner=arch_a vs arch_b, leg1 learner=arch_b vs arch_a
         s0 = 0.5 + 0.5 * p.even
         s1 = 0.5 + 0.5 * p.odd
-        self._arch_stat[s.arch_a, s.arch_b] = self.matchup_decay * self._arch_stat[s.arch_a, s.arch_b] + (1.0, s0)
-        self._arch_stat[s.arch_b, s.arch_a] = self.matchup_decay * self._arch_stat[s.arch_b, s.arch_a] + (1.0, s1)
+        tables = [self._arch_stat]
+        if self.sampler and s.oid in self._stat:
+            self.sampler.last_score[s.oid] = self.update
+            tables.append(self.sampler.matchups[s.oid])
+        for table in tables:
+            table[s.arch_a, s.arch_b] = self.matchup_decay * table[s.arch_a, s.arch_b] + (1.0, s0)
+            table[s.arch_b, s.arch_a] = self.matchup_decay * table[s.arch_b, s.arch_a] + (1.0, s1)
         self._counts["pfsp_pairs"] += 1
 
     def advance(self, bank: int, env, done, winner, fault, accepted):
@@ -375,17 +449,25 @@ class League:
 
     def commit(self, actor, update: int, frames: int):
         with self.lock:
+            if self.adaptive:
+                self.adaptive.commit(update)
             self._last_traffic = self._freshness()
             self._traffic.clear()
+            if self.sampler:
+                discount = 2. ** ((self.update - update) / self.sampler.half_life)
+                for oid in self.pool:
+                    self._stat[oid] *= discount
+                    self.sampler.matchups[oid] *= discount
             self.update, self.frames = int(update), int(frames)
-            cutoff = self.update - self.max_pair_age_updates
-            for key, pair in list(self._pairs.items()):
-                if pair.created <= cutoff:
-                    self._invalidate(key, 'age')
-            for bank, queues in enumerate(self.fifo):
-                for index, queue in enumerate(queues):
-                    while queue and queue[0].pair_id not in self._pairs:
-                        self._discard_queued(bank, index, 'age')
+            if self.max_pair_age_updates:
+                cutoff = self.update - self.max_pair_age_updates
+                for key, pair in list(self._pairs.items()):
+                    if pair.created <= cutoff:
+                        self._invalidate(key, 'age')
+                for bank, queues in enumerate(self.fifo):
+                    for index, queue in enumerate(queues):
+                        while queue and queue[0].pair_id not in self._pairs:
+                            self._discard_queued(bank, index, 'age')
             if actor is not None and update % self.history_every == 0:
                 self.register(actor, update)
 
@@ -407,10 +489,28 @@ class League:
             else:
                 arch_gap = None
             ms_cnt = sum(1 for i in self.pool if self.snapshots[i].get("milestone"))
+            pending = self._pairs.values()
+            extra = {}
+            if self.sampler:
+                pending = [p for p in pending if p.version is not None]
+                scores = {}
+                for oid in self.pool:
+                    p, mass = self._wr(oid)
+                    last = self.sampler.last_score[oid]
+                    scores[str(self.snapshots[oid]['version'])] = dict(
+                        score=float(p), mass=float(mass), age=self.update-last if last is not None else None)
+                extra = dict(sp_games=self._counts['sp_games'], fault_sp_games=self._counts['fault_sp_games'],
+                             pfsp_mode_pairs={m: self._counts[m+'_pairs'] for m in MODES},
+                             pfsp_opponents=scores, retired_in_use=len(self.snapshots)-len(self.pool))
+                if self.adaptive:
+                    rates = np.array([v['score'] for v in scores.values()])
+                    weights = self.sampler.hard_weights(rates)
+                    estimate = float(np.average(rates, weights=weights)) if weights.sum() else None
+                    extra['adaptive_pfsp'] = dict(self.adaptive.metrics(), expected_hard_score=estimate)
             return dict(
                 max_fifo_len=max(len(q) for queues in self.fifo for q in queues),
-                pending_pairs=len(self._pairs),
-                oldest_pair_age=max((self.update-p.created for p in self._pairs.values()), default=0),
+                pending_pairs=len(pending),
+                oldest_pair_age=max((self.update-p.created for p in pending), default=0),
                 expired_pairs=self._counts["expired_pairs"],
                 expired_sp_pairs=self._counts["expired_sp_pairs"],
                 expired_pfsp_pairs=self._counts["expired_pfsp_pairs"],
@@ -430,7 +530,7 @@ class League:
                         if self.deck_pool=="classic6" else None,
                 deck_pairs={name:float(an[i]) for i,name in enumerate(CLASSIC6)}
                            if self.deck_pool=="classic6" else None,
-                **self._sampling_metrics(),
+                **extra, **self._sampling_metrics(),
             )
 
     def state_dict(self) -> dict:
@@ -447,11 +547,13 @@ class League:
             live = dict(active=[[encode(s) for s in bank] for bank in self.active],
                         next=[[encode(s) for s in bank] for bank in self.next],
                         fifo=[[[encode(s) for s in q] for q in bank] for bank in self.fifo],
-                        pairs={k: astuple(v) for k, v in self._pairs.items()},
+                        pairs={k: astuple(v) if self.adaptive else astuple(v)[:-1] for k, v in self._pairs.items()},
                         pins=[[dict(c) for c in bank] for bank in self._in_use])
             live['decks'] = [astuple(d) for d in decks]
             return dict(
-                schema=5, live=live, deck_pool=self.deck_pool, seed=self.seed,
+                schema=self._schema, live=live, deck_pool=self.deck_pool, seed=self.seed,
+                **(dict(adaptive=self.adaptive.state_dict()) if self.adaptive else {}),
+                **(dict(sampler=self.sampler.state_dict(), self_play=self.self_play) if self.sampler else {}),
                 envs_per_chip=self.envs_per_chip, history_every=self.history_every,
                 update=self.update, frames=self.frames, next_pair_id=self.next_pair_id,
                 next_oid=self.next_oid, rng=deepcopy(self.rng.bit_generator.state),
@@ -464,8 +566,14 @@ class League:
                 arch_stat=self._arch_stat.copy(), counts=dict(self._counts),
             )
 
+    @property
+    def _schema(self):
+        return 7 if self.adaptive else 6 if self.sampler else 5
+
     def load_state_dict(self, state: dict):
-        if (state.get("schema") != 5 or state["deck_pool"] != self.deck_pool or state["seed"] != self.seed
+        if (state.get("schema") != self._schema
+                or (self.sampler and state.get('self_play') != self.self_play)
+                or state["deck_pool"] != self.deck_pool or state["seed"] != self.seed
                 or state["envs_per_chip"] != self.envs_per_chip or state["history_every"] != self.history_every):
             raise ValueError("Incompatible league checkpoint")
         with self.lock:
@@ -476,9 +584,12 @@ class League:
             self.snapshots = {int(k): dict(v, actor=dict(v["actor"])) for k, v in state["snapshots"].items()}
             self._stat = {int(k): np.asarray(v, np.float64).copy() for k, v in state["stats"].items()}
             self._arch_stat = np.asarray(state["arch_stat"], np.float64).copy()
-            if (self._arch_stat.shape != (8,8,2) or set(self.pool) != self._stat.keys()
-                    or set(self.pool) != self.snapshots.keys()):
+            if self._arch_stat.shape != (8,8,2) or set(self.pool) != self._stat.keys():
                 raise ValueError("Corrupt league state")
+            if self.sampler:
+                self.sampler.load_state_dict(state['sampler'], self.pool)
+            if self.adaptive:
+                self.adaptive.load_state_dict(state['adaptive'])
             self._counts = Counter(state["counts"])
             self.rng.bit_generator.state = state["rng"]
             saved = state['balanced']
@@ -503,3 +614,5 @@ class League:
             self._in_use = [[Counter(c) for c in bank] for bank in live['pins']]
             if not self._pins() <= self.snapshots.keys():
                 raise ValueError("Missing live PFSP snapshot")
+            if self.snapshots.keys() != set(self.pool) | (self._pins() if self.sampler else set()):
+                raise ValueError("Corrupt league snapshots")

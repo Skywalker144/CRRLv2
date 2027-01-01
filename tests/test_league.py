@@ -2,10 +2,10 @@
 import numpy as np
 import pytest
 
-from crrlv2.models import registry, DualLaneCritic
-from crrlv2.training import Collector, RolloutConfig
-from crrlv2.training.league import League
-from crrlv2.training.learner import host_params
+from crrl.models import registry, DualLaneCritic
+from crrl.training import Collector, RolloutConfig
+from crrl.training.league import League
+from crrl.training.learner import host_params
 
 
 def _weights(i):
