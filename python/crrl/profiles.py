@@ -4,7 +4,7 @@ from dataclasses import fields
 from pathlib import Path
 import shlex
 
-from .config import TrainConfig
+from .config import KL_KEYS, TrainConfig
 
 SECTIONS = {
     'run': 'profile seed checkpoint_every updates max_hours',
@@ -30,7 +30,8 @@ SECTIONS = {
                 'actor_value_weight self_cycle_weight idm_weight dynamics_weight ppo_z_weight critic_main_weight critic_win_loss_weight critic_win_loss_floor '
                 'critic_win_loss_self_play_only gamma '
                 'ppg_action_kl_weight ppg_tile_kl_weight ppg_actor_value_weight ppg_z_weight '
-                'ppg_self_cycle_weight ppg_opp_deck_weight ppg_opp_cycle_weight ppg_opp_elixir_weight'),
+                'ppg_self_cycle_weight ppg_opp_deck_weight ppg_opp_cycle_weight ppg_opp_elixir_weight '
+                + KL_KEYS),
     'league': ('self_play_frac pfsp_prior_pairs pfsp_score_decay pfsp_matchup_decay pfsp_reuse_pairs '
                'pfsp_mode pfsp_uniform_weight pfsp_hard_weight pfsp_balanced_weight pfsp_half_life_updates '
                'pfsp_adaptive pfsp_min_frac pfsp_max_frac '
