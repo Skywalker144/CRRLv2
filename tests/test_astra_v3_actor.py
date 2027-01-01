@@ -2,9 +2,9 @@
 import torch
 import pytest
 
-from crrlv2.models import registry
-from crrlv2.models.astra_v3 import OrderedMemory, _basis, enemy_evidence, evidence_delta
-from crrlv2.models.primitives import FP32
+from crrl.models import registry
+from crrl.models.astra_v3 import OrderedMemory, _basis, enemy_evidence, evidence_delta
+from crrl.models.primitives import FP32
 from test_astra_v2_actor import AUX, _frames, native, deterministic_cpu
 
 
