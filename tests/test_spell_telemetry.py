@@ -4,9 +4,9 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from crrlv2.env._tables import load_schema_v2
-from crrlv2.training.health import opening
-from crrlv2.training.spells import estimate_coverage, spell_groups, _sample_times
+from crrl.env._tables import load_schema_v2
+from crrl.training.health import opening
+from crrl.training.spells import estimate_coverage, spell_groups, _sample_times
 
 
 def _ids(*names):
