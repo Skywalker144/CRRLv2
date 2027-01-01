@@ -1,4 +1,4 @@
-# CRRLv2 change: resolve the table and deck contracts inside crrlv2.env.
+# CRRLv2 change: resolve the table and deck contracts inside crrl.env.
 """Zero-copy Python ctypes wrapper for C++17 `libcrsim_v2` (`CrSimVecEnvV2`).
 
 Strictly aligned with:
@@ -52,8 +52,8 @@ _CR_ROOT = _SIM_DIR.parent
 if str(_CR_ROOT) not in sys.path:
     sys.path.insert(0, str(_CR_ROOT))
 
-from crrlv2.env._spec import DeckSpecV2  # noqa: E402
-from crrlv2.env._tables import (  # noqa: E402
+from crrl.env._spec import DeckSpecV2  # noqa: E402
+from crrl.env._tables import (  # noqa: E402
     ABI_VERSION_V2,
     A_SLOTS,
     BASE_MAP_CH,

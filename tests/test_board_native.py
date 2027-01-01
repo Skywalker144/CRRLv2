@@ -2,8 +2,8 @@
 import numpy as np
 import pytest
 
-from crrlv2.env.decks import fixed
-from crrlv2.env.engine import OpeningReaction, vector
+from crrl.env.decks import fixed
+from crrl.env.engine import OpeningReaction, vector
 from test_human_protocol_gatekeeper import launch, probe, ready  # reuse isolated DSO fixture
 
 
