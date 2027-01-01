@@ -2,11 +2,11 @@
 import numpy as np
 import pytest
 
-from crrlv2 import heuristic_bot as bot
-from crrlv2.env.decks import fixed, load_decks, MODERN, STANDARD, sample_pair
-from crrlv2.env.engine import OpeningReaction, vector
-from crrlv2.env.schema import OPENING_TICKS
-from crrlv2.env.reaction import legal_intents
+from crrl import heuristic_bot as bot
+from crrl.env.decks import fixed, load_decks, MODERN, STANDARD, sample_pair
+from crrl.env.engine import OpeningReaction, vector
+from crrl.env.schema import OPENING_TICKS
+from crrl.env.reaction import legal_intents
 
 
 
@@ -105,7 +105,7 @@ def test_explicit_reset_and_strict_marker():
         env.reset()
         normal = env.pack_v4()
         normal.packed[:,178] &= np.uint32(0xffffffff ^ (1<<20))
-        with pytest.raises(ValueError, match='Strict'):
+        with pytest.raises(ValueError, match='Heuristic requires native Player View'):
             bot.act(normal.packed)
         w = _wait(env, 80)
     lane = bot.DelayedLane(4)
@@ -220,7 +220,7 @@ def test_live_barrel_intercept_and_tower_finish():
 
 
 def test_bank_reuse_and_opposite_game_order():
-    from crrlv2.evaluation import _advance, _bank
+    from crrl.evaluation import _advance, _bank
 
     rng = np.random.default_rng(4523)
     games = [dict(actors=(0, 1), decks=sample_pair('classic6', rng), seed=4811+i)
