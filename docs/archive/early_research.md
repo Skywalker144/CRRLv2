@@ -30,7 +30,7 @@
 在 `D20 (1000ms) + 5-tick 反应延迟 (250ms) + Strict Human-S0 + 零部署外挂 + 零人工主奖励塑形` 条件下，皇室战争不是标准 MDP，而是一个**双延迟、连续空间高精度操作、强隐藏信息、超长视界（180–300s ≈ 720–1200 决策步）的实时双人零和部分可观测博弈（POSG）**。结合 Exp1 数据与源码审读，我认为单帧基线 `a3_human_s0`（1070 Elo，较 `a0_full` 暴跌 224 Elo，且 `hog-cycle` 胜率 12.5%、`xbow` 胜率 10.0%）的崩塌并非单一原因，而是**五个相互耦合的根本瓶颈**：
 
 #### 瓶颈 1：A1 反应延迟导致的「自动作盲区」（文档未显式指出的结构性缺陷）
-审读 `human_protocol.md` 与 `python/crrlv2/env/reaction.py` 后发现一个极其致命的事实：
+审读 `human_protocol.md` 与 `python/crrl/env/reaction.py` 后发现一个极其致命的事实：
 - 在决策时刻 $t$，Actor 看到的观测是上一拍 $t-5$ **提交动作之前**打包的 $o_{t-5}$；
 - 因此在时刻 $t$，无记忆 Actor **根本不知道自己 250ms 前（$t-5$）刚刚提交了什么动作 $a_{t-5}$**！在 $o_{t-5}$ 中，自己刚打出的牌依然显示合法、圣水依然未扣、己方待执行命令槽 `tokens 11–14` 中也尚未出现 $a_{t-5}$；
 - 后果：单帧策略会频繁重复提交刚打过的同一张牌（直接触发大量 `stale_rejected`），且无法在 250ms 级节奏上打出连招（如冰人+野猪、连弩+电塔、骑士+飞桶），被迫多等 500ms 才能从公包里“看见”自己的上一手。
@@ -42,7 +42,7 @@ Strict Human-S0 剥离了单帧速度、投射物目标与落点、单位仇恨�
 2. **宏观手牌循环与圣水账本（5s – 300s，离散组合+守恒律状态）**：对手 8 张牌的 FIFO 抽牌队列（打出一张后进队尾，隔 4 张必回手）和圣水守恒（随固定倍速增长、扣减公开牌费、上限 10）是**长程确定性/半确定性动力系统**。实测 `a3_human_s0@296` 的 `ppg_elixir` 交叉熵高达 **2.535**（16 桶均匀分布为 $\ln 16 = 2.773$，几乎等于瞎猜！）；Classic6 下 `ppg_hand = 0.225` 纯属 31/38 张单卡对应唯一卡组的捷径，一到 Core80 必然崩溃。这需要跨整局的长期记忆状态。
 
 #### 瓶颈 3：被 EffectOracle 掩盖的「空间分辨率黑洞」（对既有归因的批判）
-Exp1 仅按外挂拆解为 Oracle (-121) / Ghost (-66) / Ledger (-37)，但深入审读 `python/crrlv2/models/apex.py` 发现一个极其关键的架构盲点：
+Exp1 仅按外挂拆解为 Oracle (-121) / Ghost (-66) / Ledger (-37)，但深入审读 `python/crrl/models/apex.py` 发现一个极其关键的架构盲点：
 - **Apex 的主干网格只有 16×9（每格 2×2 瓦片，2000mm×2000mm）**！所有实体坐标经三角形核模糊 splat 到 16×9，最后仅靠一次线性上采样 (`up_half`) + 一层 3×3 深度卷积 (`fine_sym_dw`) 映射到 32×18（576 格）；
 - 在 `a0_full` 中，Apex 主干根本不需要 1 瓦片精度，因为 `EffectOracle` 在最终 `tile_raw` 层直接注入了 **32×18 逐格精确反事实伤害/拉扯图** 及手工 `ALPHA_PHYS_INIT`；
 - 一旦关闭 Oracle，**Apex 在 1 瓦片精度上实质是半盲的**！这精确解释了为什么 `a3_human_s0` 在需要 1 格精确落点的 `hog-cycle`（12.5%，土炮/骷髅黄金拉扯位）和 `xbow`（10.0%，桥头锁塔精确格）上彻底崩盘，而粗落点推进卡组 `golem`（60%）和 `lava-balloon`（70%）反倒称霸。
@@ -141,7 +141,7 @@ Exp1 仅按外挂拆解为 Oracle (-121) / Ghost (-66) / Ledger (-37)，但深�
 
 | 主题 | `Stage -1` 独立推导 | `RESEARCH_IDEAS.md` 参考思路 | 最终采纳 / 批判 / 升级决策 |
 |---|---|---|---|
-| **长期记忆与 Z2 等变** | 提出双尺度记忆：微观短窗运动学 + 宏观 Z2 三分支循环状态 $(h^{\text{inv}}, h^{\text{L}}, h^{\text{R}})$ + 自动作回显 $a_{t-5}$ | 提出 Z2 全局+左+右拆分 LSTM/GRU/SSM、残差零初始化、跨 `collect()` 保留整局隐状态、分段 BPTT + burn-in（参考只读 `../CRRL/.../recurrent.py`） | **高度共振，双向融合升级！** ① 吸收残差零初始化（保证 u0 干净对照）与分段 BPTT 工程规范；② **坚持保留我独立发现的两个关键点**：(a) **己方 $a_{t-5}$ 动作回显**（根治 A1 反应延迟下的自动作盲区与 `stale_rejected`）；(b) **置换不变的微观运动学通道**（因为 Strict Human-S0 每拍重排实体槽 `46..87`，单靠全局 GRU 无法提取精确弹道速度，必须用空间网格短窗时序/EMA 或跨帧实体注意力捕捉弹道与部署倒计时）。 |
+| **长期记忆与 Z2 等变** | 提出双尺度记忆：微观短窗运动学 + 宏观 Z2 三分支循环状态 $(h^{\text{inv}}, h^{\text{L}}, h^{\text{R}})$ + 自动作回显 $a_{t-5}$ | 提出 Z2 全局+左+右拆分 LSTM/GRU/SSM、残差零初始化、跨 `collect()` 保留整局隐状态、分段 BPTT + burn-in（参考只读 `CRRL-legacy-2@0d7ee11/.../recurrent.py`） | **高度共振，双向融合升级！** ① 吸收残差零初始化（保证 u0 干净对照）与分段 BPTT 工程规范；② **坚持保留我独立发现的两个关键点**：(a) **己方 $a_{t-5}$ 动作回显**（根治 A1 反应延迟下的自动作盲区与 `stale_rejected`）；(b) **置换不变的微观运动学通道**（因为 Strict Human-S0 每拍重排实体槽 `46..87`，单靠全局 GRU 无法提取精确弹道速度，必须用空间网格短窗时序/EMA 或跨帧实体注意力捕捉弹道与部署倒计时）。 |
 | **无 Oracle 空间精度** | 诊断 16×9 粗网格瓶颈，提出 32×18 实体-瓦片直接几何交叉注意力 | 同样诊断 16×9 瓶颈，建议直接双线性 splat 到 **32×18 原生全分辨率棋盘 + Z2 对称空洞残差块（dilation 1/2/4）** | **合并对比！** 32×18 原生双线性 splat + Z2 空洞残差块极度规整、利于 `torch.compile` 加速且天然承接短窗帧差分（直接计算 `grid_t - grid_{t-1}` 即可无视实体槽重排提取全场运动学/弹道流！）；在此基础上再评估是否叠加轻量实体-瓦片精细交互。 |
 | **自监督世界模型 vs 特权信念监督** | 提出动作条件局部物理结果预测（Neural Oracle）+ 无特权下一张对手牌预测 | 提出 SPR/PBL/RSSM 潜空间自预测，并重点指出双人博弈动作解耦：**`SPR-Self` vs `SPR-Both` vs `SPR-Hybrid`**；以及显式信念升级为 **8 卡识别 + 5 分类循环位置 + 圣水分布** | **强力吸收双项精华！** ① 采纳 **`SPR-Both`（训练期条件化双方动作学纯物理，部署零对手动作）** 与 **`SPR-Self` / 动作条件物理结果预测** 的对照，这是极漂亮的通用世界模型实验；② 采纳 **5 分类循环位置**（`手牌/下一张/队2/队3/刚打出`）作为 `PrivAux=Yes` 的强基准，与 `PrivAux=No`（纯公开自监督）进行严格对照。 |
 | **去人工动作先验（`Prior=No`）** | 指出 `WAIT_BIAS_INIT=2.75`、`mana_prior_7way`、`full_mana_leak_kl`（永不衰减！）的局限，提出解耦分层门控 + 通用退火熵正则 | 建议开设独立 `Tier-0` 去先验对照臂 | **完全采纳并提前落地！** 不仅在 Stage 1/2 中设立严格 `Prior=No` 对照臂，同时在 `Prior=Yes` 臂中也测试衰减/取消 `full_mana_leak_kl` 与预算校准调度。 |
@@ -441,7 +441,7 @@ Exp1 仅按外挂拆解为 Oracle (-121) / Ghost (-66) / Ledger (-37)，但深�
 ### 系统级隐患根治：PyTorch 2.12 CUDA Graph 32 流回绕 cuBLAS Workspace 悬空指针（2026-12-20 05:20）
 - **故障现象**：`exp_s1_a4_rs_full_10m` 在 5090 顺利推进至 u176（0 回滚/0 故障，u175 断点安全落盘）后，于 **u177**（续训后第 16 次 PPG 切回 PPO 重捕训练图之后）在 `self.graphs.evaluate()` → `self.inference.replay()` 触发 `CUDA error: an illegal memory access was encountered`（无硬件 Xid 错误）。
 - **深度根因（Codex `xhigh + fast`, Turn #13）**：PyTorch 2.12 销毁 `CUDAGraph` 时按 `capture_stream` 释放整条流上的 cuBLAS workspace；而 `torch.cuda.Stream()` 底层在 32 条原生流上轮询分配。第 16 轮 PPG 切换恰为第 32 次图捕获，流句柄回绕撞上了常驻 `self.inference` 推理图的捕获流，释放旧训练图时直接清掉了存活推理图引用的 cuBLAS workspace！若不根治，双机所有 300+ 轮 `cuda_graphs = true` 长训均会在第 16 个 PPG 边界必崩。
-- **彻底修复**：新增 cuda_graph.py（`python/crrlv2/cuda_graph.py`） 原生 `cudaStream_t` 独占弱引用租借池，同步接入 graphs.py（`python/crrlv2/training/graphs.py`） 与 evaluation.py（`python/crrlv2/evaluation.py`）；新增 35 次跨流重捕回归单测，**119/119 项回归全绿**，`verify` `diff_bits = 0`，隔离克隆 `u175` 在正常与 `CUDA_LAUNCH_BLOCKING=1` 模式下均稳定通过 u177–u180 且逐位同哈希，峰值显存零增加（192/256 Legacy `11.82 GiB` / Hybrid `11.84 GiB`）。
+- **彻底修复**：新增 cuda_graph.py（`python/crrl/cuda_graph.py`） 原生 `cudaStream_t` 独占弱引用租借池，同步接入 graphs.py（`python/crrl/training/graphs.py`） 与 evaluation.py（`python/crrl/evaluation.py`）；新增 35 次跨流重捕回归单测，**119/119 项回归全绿**，`verify` `diff_bits = 0`，隔离克隆 `u175` 在正常与 `CUDA_LAUNCH_BLOCKING=1` 模式下均稳定通过 u177–u180 且逐位同哈希，峰值显存零增加（192/256 Legacy `11.82 GiB` / Hybrid `11.84 GiB`）。
 - **双机无缝热更新与续训**：优雅 `SIGTERM` 落盘暂停 `sky-5080` 的 `exp_s1_w3_hybrid_10m`（零损失停于 u48），双机同步补丁核验同源指纹 **`27ab7fecc232214c912fb42f087731a8952d534935f6cfec9e3c45bed33c2bf4`**，双机现已满载续训：`sky-5090`（`rs_full` u175→300 → `spr_self` → `anci_spr_self`），`sky-5080`（`hybrid` u48→300 → `rs_mem_spr` → `belief_v2` → `echo`）。
 
 

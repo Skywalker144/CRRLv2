@@ -6,7 +6,7 @@
 - **跨帧循环记忆核（Z2 镜像等变 LSTM / GRU / SSM）**：
   - 现有 Apex 的 `mem_kv` 仅为单帧注意力，无跨帧状态。可将隐状态拆分为「全局 + 左路 + 右路（左右共享权重、镜像互换）」以保持精确 Z2 等变，同时 `canonical()` 的规范方向选择需连同 `(h, c)` 一起判定；
   - 接入方式可选残差直连（如 `LayerNorm(LSTM(z) + z)`）、记忆 Token 注入 Planner Transformer，并采用残差输出投影零初始化以获得干净的 u0 对照；
-  - 工程上需处理跨 `collect()` 与跨更新保留整局隐状态、分段 BPTT（如 chunk=32～64）与短 burn-in、以及冻结对手/PPO KL 复查/PPG 锚点的序列重放（可参考只读旧仓 `../CRRL/python/crrl/core/recurrent.py` 的分段 BPTT 与边界刷新思路）。
+  - 工程上需处理跨 `collect()` 与跨更新保留整局隐状态、分段 BPTT（如 chunk=32～64）与短 burn-in、以及冻结对手/PPO KL 复查/PPG 锚点的序列重放（可参考只读旧仓 `CRRL-legacy-2@0d7ee11/python/crrl/core/recurrent.py` 的分段 BPTT 与边界刷新思路）。
 - **显式信念辅助任务（挂在 PPG 阶段，部署剥离）**：
   - 现有 `aux_belief` 仅预测对手当前手牌（256 维二分类）与圣水（16 桶）。可升级为：
     1. 对手 8 张卡组识别（多标签，检验 Core80 未知卡组记忆）；
@@ -33,5 +33,5 @@
 - 可参考 `FirstLight-Zero` 与旧 `CRRL` 的经验，尝试直接将连续实体双线性投影至 **32×18 原生全分辨率棋盘** 并叠加 **Z2 对称空洞残差块（如 dilation 1/2/4）**，再做卡牌 FiLM 与落点打分；同时对比参数量（6M/10M vs 18M）与墙钟吞吐性价比。
 
 ## 5. 彻底去人工动作先验（Tier-0 探索）
-- 现有 [ppo.py](../../python/crrlv2/training/ppo.py) 仍包含 `mana_prior_7way`、`full_mana_leak_kl` 与 `WAIT_BIAS_INIT = 2.75`，且在前 6,000 万帧内 `beta_prior = 0.04` 保持满强度；
+- 现有 [ppo.py](../../python/crrl/training/ppo.py) 仍包含 `mana_prior_7way`、`full_mana_leak_kl` 与 `WAIT_BIAS_INIT = 2.75`，且在前 6,000 万帧内 `beta_prior = 0.04` 保持满强度；
 - 可开设独立的去先验对照臂（移除上述人工先验，改用中性策略熵正则），检验记忆/世界模型在真正零动作先验下能否避免早期塌缩并收敛到更高上限。
