@@ -152,7 +152,7 @@ def prepare_targets(batch, replay: TerminalReplay, *, seed, fast_data=True,
                 group[k] = torch.from_numpy(v).to(device, non_blocking=True)
     actor["sequences"] = batch.sequences
     metrics = dict(
-        valid_seats=int(_learners(valid, rows=rows).sum()), valid_transitions=int(valid.sum()),
+        valid_seats=int(valid.sum() + (valid & r['is_self_play']).sum()), valid_transitions=int(valid.sum()),
         terminal_transitions=int(terminal.sum()), engine_steps=int(valid.size),
         engine_faults=int(np.count_nonzero(~valid)), need_aux=bool(enabled_aux),
         faults=int(np.count_nonzero(r["fault"])),
