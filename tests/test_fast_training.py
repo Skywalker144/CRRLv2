@@ -97,6 +97,44 @@ def test_real_gradients(sample,monkeypatch):
 
 
 
+def test_target_kl_graph_replay_uses_current_beta(sample, monkeypatch):
+    cfg, actor, critic, _, x, _, q = sample
+    cfg = replace(cfg, ppg_every=0, ppo_kl_target=.0015, slow_emagnet_weight=.001)
+    x = dict(x, old_logp=x['old_logp'] - .05)
+    results = []
+    for graph in (False, True):
+        learner = Learner(deepcopy(actor), deepcopy(critic), **replace(cfg, cuda_graphs=graph).learner())
+        def capture(lr):
+            gradient = grads(learner.actor)
+            results.append(gradient)
+            return gradient.norm(), gradient.isfinite().all()
+        monkeypatch.setattr(learner.actor_ppo_opt, 'step', capture)
+        for beta in (.25, 1.5):
+            learner.kl.beta = beta
+            assert learner._grad('ppo', x, q, learner.schedule())['good']
+    assert not torch.equal(results[0], results[1])
+    for reference, replay in zip(results[:2], results[2:]):
+        torch.testing.assert_close(replay, reference)
+
+
+def test_target_kl_ignores_rejected_tail(sample, monkeypatch):
+    from crrl.training import sequences
+    cfg, actor, critic, _, x, _, q = sample
+    cfg = replace(cfg, ppg_every=0, ppo_kl_target=.0015, ppo_kl_interval=2)
+    learner = Learner(deepcopy(actor), deepcopy(critic), **cfg.learner())
+    learner.update_index = cfg.warmup_updates
+    learner.kl.observe(.005, warmup=False)
+    before = learner.kl.state_dict()
+    monkeypatch.setattr(learner, '_critic', lambda *_: None)
+    monkeypatch.setattr(sequences, 'groups', lambda *_: [q, q])
+    scores = iter([np.zeros(3), np.full(3, .005), np.full(3, .1)])
+    monkeypatch.setattr(learner, '_score', lambda *_: next(scores))
+    result = learner.update(dict(x), {})
+    assert result['actor_steps'] == 1 and result['rollback']['ppo'] == 1
+    assert not result['target_kl']['warmup'] and result['target_kl']['final_kl'] is None
+    assert learner.kl.state_dict() == before
+
+
 @pytest.mark.parametrize('slow_weight', [0., .001])
 def test_ppg_off_and_ema_epoch(sample,monkeypatch,slow_weight):
     cfg,actor,critic,_,x,_,q = sample
