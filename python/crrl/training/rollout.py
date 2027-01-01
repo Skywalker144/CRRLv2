@@ -33,6 +33,7 @@ class RolloutConfig:
     frozen_graph_rows: int = 0
     frozen_graph_budget_rows: int = 0
     self_play_frac: float = .5
+    pfsp_adaptive: bool = False
     enabled_aux: frozenset[str] = AUX_TASKS
     cuda_graphs: bool = False
 
@@ -59,12 +60,17 @@ class RolloutConfig:
 
     @property
     def learners(self):
-        return self.envs_per_chip+self.self_play
+        return 2*self.envs_per_chip if self.pfsp_adaptive else self.envs_per_chip+self.self_play
+
+
+def _learner_mask(valid, opponents, rows):
+    second = slice(None, rows - valid.size(2))
+    return torch.cat((valid, valid[..., second] & (opponents[..., second] == -1)), -1)
 
 
 @dataclass
 class RolloutBatch:
-    # Logical seat order = E first, S self-play second, E-S frozen second.
+    # Adaptive runs reserve both seats. The live opponent ID determines second-seat ownership.
     packed: torch.Tensor          # [4,T,2E,3712] signed storage of U32 words
     critic_packed: torch.Tensor   # current privileged pair, distinct from delayed public data
     stale_rejected: torch.Tensor  # [4,T,E,2] logical seats, accepted remains native
@@ -108,7 +114,7 @@ class RolloutBatch:
 
     @property
     def learner_valid(self):
-        return torch.cat((self.valid, self.valid[..., :self.old_logp.size(2)-self.valid.size(2)]), -1)
+        return _learner_mask(self.valid, self.opponent_slots, self.old_logp.size(2))
 
     @property
     def action_info(self):
@@ -170,7 +176,7 @@ class RolloutBuffer:
             clicked = clicked_hand(public, self.sequences.prev_actions)
             flags = decision_flags(public, clicked & ~self.sequences.reset_before[..., None])
         can_act = (flags & 63) != 0
-        free = can_act & torch.cat((valid, valid[..., :self.old_logp.size(2)-valid.size(2)]), -1)
+        free = can_act & _learner_mask(valid, fields['opponent_slots'], self.old_logp.size(2))
         return RolloutBatch(packed=self.packed, critic_packed=self.critic_packed,
                             both_actions=self.both_actions, old_logp=self.old_logp, **fields,
                             valid=valid, transition_mask=valid & ~fields['dones'], free=free,
