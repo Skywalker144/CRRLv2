@@ -4,9 +4,9 @@ import json
 import numpy as np
 import pytest
 
-from crrlv2 import monitoring
-from crrlv2.training.health import opening
-from crrlv2.training.trainer import _probe
+from crrl import monitoring
+from crrl.training.health import opening
+from crrl.training.trainer import _probe
 
 
 def positions():
@@ -91,9 +91,9 @@ def test_ablation_still_measures_isolated_cycle_and_value_clock():
 def test_fixed_probe_cuda_is_read_only_and_reproducible():
     from dataclasses import replace
     import torch
-    from crrlv2.env.schema import ROOT
-    from crrlv2.models import registry, DualLaneCritic
-    from crrlv2.profiles import load_profile
+    from crrl.env.schema import ROOT
+    from crrl.models import registry, DualLaneCritic
+    from crrl.profiles import load_profile
 
     cfg = replace(load_profile(ROOT/'configs/baseline_classic6'),probe_games=4)
     actor = registry.build(cfg.profile,seed=1,enabled_aux=cfg.enabled_aux).cuda()
