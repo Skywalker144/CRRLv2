@@ -7,15 +7,15 @@ import numpy as np
 import pytest
 import torch
 
-from crrlv2.env.decks import fixed
-from crrlv2.env.engine import Battle, Engine, vector
-from crrlv2.env.schema import OPENING_TICKS
-from crrlv2.models import registry
-from crrlv2.models.apex_deploy import _splitmix64, init_seat_rng
-from crrlv2.models.primitives import BF16
-from crrlv2.publication import policy, publish
-from crrlv2.training.replay import TerminalReplay, mix_replay
-from crrlv2.training.returns import compute_returns
+from crrl.env.decks import fixed
+from crrl.env.engine import Battle, Engine, vector
+from crrl.env.schema import OPENING_TICKS
+from crrl.models import registry
+from crrl.models.apex_deploy import _splitmix64, init_seat_rng
+from crrl.models.primitives import BF16
+from crrl.publication import policy, publish
+from crrl.training.replay import TerminalReplay, mix_replay
+from crrl.training.returns import compute_returns
 from web.cr.play_server import Match
 
 
