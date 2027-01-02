@@ -4,6 +4,7 @@ The stride and action mask offsets are shared with V4. Board-only ranges have
 their own marker. No observation is reconstructed from the Critic packet.
 """
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -19,7 +20,7 @@ from .apex import ActorOutput
 from .apex_deploy import load_static_table
 from .board_actor import BoardActor
 from .board_input import BoardFrames, Marks, TimedBoardFrames
-from .primitives import BF16, FP32
+from .primitives import BF16, FP32, precision
 from .recurrent_state import VARIANTS, choose, mirror_echo, variant, zero_state
 from .symmetry import even_hands, mirror_tiles
 
@@ -46,8 +47,8 @@ class GatedBoardOutput(BoardOutput):
     separate_gate = True
 
 
-@lru_cache(maxsize=2)
-def _static_features(*, tf_v2=False):
+@lru_cache(maxsize=3)
+def _static_features(*, tf_v2=False, with_ids=False):
     """Only shared game rules. Keep each kind of constituent and its count."""
     schema = load_schema_v2()
     tables = _CRTBData(TABLES)
@@ -71,12 +72,16 @@ def _static_features(*, tf_v2=False):
         entries.append(parts)
     width = 32 if tf_v2 else 15
     members = np.zeros((256, max(map(len, entries)), 1 + width), np.float32)
+    ids = np.zeros(members.shape[:2], np.int64)
     for vid, group in enumerate(entries):
         for j, (identity, count) in enumerate(sorted(group.items())):
+            ids[vid, j] = identity
             members[vid, j, 0] = np.log1p(count)/3
             members[vid, j, 1:] = schema.X_static_ent[identity, :width]
     if tf_v2:
         table = load_static_table(WEIGHTS/'static_tab_v4.npy', CONTRACT['static_tab_sha256'])
+        if with_ids:
+            return torch.from_numpy(table[:256, :32].copy()), torch.from_numpy(members), torch.from_numpy(ids)
         return torch.from_numpy(table[:256, :32].copy()), torch.from_numpy(members)
     static = schema.X_static_card[:, :32].copy()
     static[229] = schema.merge_maiden_low_static[:32]
@@ -200,6 +205,8 @@ class BoardPlayer(BoardActor):
         self.cfg, self.mode = BoardConfig(name, click_feedback, version), mode
         self.enabled_aux = frozenset(enabled_aux)
         self.observation = Observation()
+        if name == 'entity_memento':
+            return
         with torch.no_grad():
             if name == 'board_tf_v2':
                 self.readout.wait_bias.fill_(wait_bias_init)
@@ -358,9 +365,12 @@ class BoardPlayer(BoardActor):
         u = u.masked_fill(blank[:, None], 0)
         echo = prev_actions.masked_fill(reset_mask[..., None], 0)
         direction, aligned = _directions(u, echo, reset_mask, state['orientation'])
-        frames = self.decode(u, aligned.flatten(0, 1), direction.flatten())
-        with torch.autocast(obs.device.type, enabled=obs.is_cuda and self.mode != FP32,
-                            dtype=torch.bfloat16, cache_enabled=False):
+        entities = self.cfg.name == 'entity_memento'
+        decode = self.core.frames if entities else self.decode
+        frames = decode(u, aligned.flatten(0, 1), direction.flatten())
+        numeric = precision(FP32 if self.mode == FP32 else BF16) if entities and obs.is_cuda else nullcontext()
+        with numeric, torch.autocast(obs.device.type, enabled=obs.is_cuda and self.mode != FP32,
+                                     dtype=torch.bfloat16, cache_enabled=False):
             if self.core is None:
                 out, nxt = super().forward(frames, state, reset_mask, enabled_aux)
             else:
@@ -375,6 +385,6 @@ class BoardPlayer(BoardActor):
         out.tile_logits = choose(frames.direction < 0, mirror_tiles(tile, frames.even), tile).view_as(out.tile_logits)
         nxt.update(orientation=direction[:, -1].clone(), echo=echo[:, -1].clone())
         flags = frames.action_flags
-        output = GatedBoardOutput if self.cfg.name == 'board_memento' else BoardOutput
+        output = GatedBoardOutput if self.cfg.name in ('board_memento', 'entity_memento') else BoardOutput
         return output(**vars(out), symmetric=direction == 0,
                       action_flags=None if flags is None else flags.view_as(reset_mask)), nxt
