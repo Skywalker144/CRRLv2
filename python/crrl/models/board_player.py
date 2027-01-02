@@ -18,7 +18,7 @@ from ..policy import clicked_hand, decision_flags, legal_masks
 from .apex import ActorOutput
 from .apex_deploy import load_static_table
 from .board_actor import BoardActor
-from .board_input import BoardFrames, Marks
+from .board_input import BoardFrames, Marks, TimedBoardFrames
 from .primitives import BF16, FP32
 from .recurrent_state import VARIANTS, choose, mirror_echo, variant, zero_state
 from .symmetry import even_hands, mirror_tiles
@@ -39,7 +39,11 @@ class BoardOutput(ActorOutput):
     action_flags: torch.Tensor | None = None  # public policy metadata, no learned head
 
     def flatten_time(self):
-        return BoardOutput(**{k: x.flatten(0, 1) for k, x in vars(self).items() if x is not None})
+        return type(self)(**{k: x.flatten(0, 1) for k, x in vars(self).items() if x is not None})
+
+
+class GatedBoardOutput(BoardOutput):
+    separate_gate = True
 
 
 @lru_cache(maxsize=2)
@@ -328,12 +332,15 @@ class BoardPlayer(BoardActor):
         options, mask = legal_masks(u, flags)
         even = even_hands(u)
         legal = choose(flip, mirror_tiles(mask, even), mask)
-        return BoardFrames(units=unit, effects=moving, traces=traces, maps=maps, occupancy=occupancy,
+        timed = self.cfg.name == 'board_memento'
+        frame = TimedBoardFrames if timed else BoardFrames
+        clock = dict(screen_tick=u[:, 177], last_slot=echo[:, 0]) if timed else {}
+        return frame(units=unit, effects=moving, traces=traces, maps=maps, occupancy=occupancy,
                            even=even, legal=legal, skills=options[:, 4:], direction=direction,
                            spell=((u[:, 176, None] >> shifts[12:16]) & 1).bool()
                            if self.cfg.name == 'board_tf_v2' or self.core is not None else None,
                            areas=areas, cover=cover, action_flags=flags,
-                           **self._semantics(u, echo, flip, last_click))
+                           **clock, **self._semantics(u, echo, flip, last_click))
 
     def forward(self, obs, state, prev_actions, reset_mask, enabled_aux=()):
         if obs.ndim != 3 or obs.shape[-1] != 3712 or obs.dtype not in (torch.int32, torch.uint32):
@@ -368,5 +375,6 @@ class BoardPlayer(BoardActor):
         out.tile_logits = choose(frames.direction < 0, mirror_tiles(tile, frames.even), tile).view_as(out.tile_logits)
         nxt.update(orientation=direction[:, -1].clone(), echo=echo[:, -1].clone())
         flags = frames.action_flags
-        return BoardOutput(**vars(out), symmetric=direction == 0,
-                           action_flags=None if flags is None else flags.view_as(reset_mask)), nxt
+        output = GatedBoardOutput if self.cfg.name == 'board_memento' else BoardOutput
+        return output(**vars(out), symmetric=direction == 0,
+                      action_flags=None if flags is None else flags.view_as(reset_mask)), nxt
