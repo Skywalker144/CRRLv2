@@ -17,7 +17,7 @@ from .training import checkpoint as cp
 HOLDOUT_SEEDS = (97301, 98301)
 
 
-def _entries(policies):
+def _entries(policies, *, seatwise_views=False):
     entries = {}
     for arg in policies:
         source = str(arg)
@@ -43,7 +43,7 @@ def _entries(policies):
                              layout_sha256=doc['layout_sha256'])
     if len(entries) < 2:
         raise ValueError('At least two policies required')
-    autoelo.packet_protocol(e['architecture'] for e in entries.values())
+    autoelo.packet_protocol((e['architecture'] for e in entries.values()), seatwise_views=seatwise_views)
     return entries
 
 
@@ -56,17 +56,21 @@ def check_seeds(seed, count, *, allow_holdout=False):
 
 def run_suite(policies, work_dir, *, pool='core80', pairs=8, seed=7301, bootstrap=1000,
               pool_envs=256, workers=16, precision='bf16_compensated', temperature='standard',
-              deck_matrix_pairs=1, allow_holdout=False, recurrent_cuda_graphs=True):
+              deck_matrix_pairs=1, allow_holdout=False, recurrent_cuda_graphs=True, seatwise_views=False,
+              recurrent_streams=autoelo.DEFAULTS['recurrent_streams']):
     if pool not in ('classic6', 'core80') or bootstrap < 1:
         raise ValueError('Choose classic6 or core80 and positive bootstrap replicates')
     sweep = deck_matrix_pairs if pool == 'classic6' else 0
     settings = autoelo._validate(dict(autoelo.DEFAULTS, eval_pool=pool, pairs=pairs, seed=seed,
         bootstrap=bootstrap, pool_envs=pool_envs, workers=workers, precision=precision,
-        temperature=temperature, deck_matrix_pairs=sweep, recurrent_cuda_graphs=recurrent_cuda_graphs))
+        temperature=temperature, deck_matrix_pairs=sweep, recurrent_cuda_graphs=recurrent_cuda_graphs,
+        recurrent_streams=recurrent_streams))
     check_seeds(seed,max(pairs,36*sweep),allow_holdout=allow_holdout)
     if allow_holdout:
         settings['holdout_evaluation'] = True
-    entries = _entries(policies)
+    entries = _entries(policies, seatwise_views=seatwise_views)
+    if seatwise_views:
+        settings['seatwise_views'] = True
     folder = output_dir('.', work_dir)
     views = [Observation(**entry['observation']) for entry in entries.values()]
     spec = autoelo.EvalSpec.resolve(settings)
@@ -80,11 +84,14 @@ def main(argv=None, *, final_freeze=False):
         parser.add_argument('--allow-final-holdout-freeze',action='store_true',dest='allow_holdout',
                             help='Final frozen evaluation only. Marks the entire result as holdout.')
     parser.add_argument('--no-recurrent-cuda-graphs',action='store_false',dest='recurrent_cuda_graphs')
+    parser.add_argument('--seatwise-views', action='store_true',
+                        help='Play Board and V4 together using each policy’s own delayed public view.')
     parser.add_argument('policies', nargs='+', metavar='[NAME=]POLICY.npz')
     parser.add_argument('--work-dir', '--output', required=True, type=Path)
     parser.add_argument('--pool', choices=('classic6','core80'), default='core80')
     parser.add_argument('--deck-matrix-pairs', type=int, default=1)
-    for key in ('pairs', 'seed', 'bootstrap', 'pool_envs', 'workers', 'precision', 'temperature'):
+    for key in ('pairs', 'seed', 'bootstrap', 'pool_envs', 'workers', 'recurrent_streams',
+                'precision', 'temperature'):
         default = autoelo.DEFAULTS[key]
         parser.add_argument('--'+key.replace('_','-'), type=type(default), default=default)
     args = parser.parse_args(argv)
