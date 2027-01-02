@@ -75,6 +75,13 @@ def previous_actions(state):
     return state['echo']
 
 
+def fits_graph(packed, state):
+    if 'objects' not in state:
+        return True
+    from .entity_memento.frames import graph_bucket
+    return graph_bucket(packed, state) is not None
+
+
 def step(model, packed, state=None, *, enabled_aux=(), reset_before=None):
     from ..policy import distribution
     if state is None:
