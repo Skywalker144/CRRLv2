@@ -2,6 +2,8 @@
 
 [网络索引](../README.md) · [现行协议](../../PROTOCOL.md) · [训练结果](../../experiments/20261230_memento_v3.md) · [研究题与网页回答](research/README.md)
 
+另见 [Entity Memento](ENTITY.md)、[逐字段 Token 字典](ENTITY_TOKENS.md)与[训练记录](../../experiments/20270102_entity_memento.md)。下文说明较早的三版网络。
+
 **为什么要记住自己的点击？** 假设上一拍点了骑士，下一拍看到的手牌仍然可能是点之前的样子。模型知道自己点了什么，却还不知道指令有没有成功。Memento 把自己的操作存进循环记忆，等后续公开画面来确认结果。
 
 ## 三版共用的动作路径
