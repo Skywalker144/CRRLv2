@@ -128,9 +128,10 @@ def test_pipelined_rollout_and_frozen_switches(cfg):
     _same_states(prev, curr)
 
 
+@pytest.mark.parametrize('recipe', ['baseline_202612312137', 'board_memento'])
 @torch.no_grad()
-def test_classic6_parallel_and_adaptive_seats_match_serial(cfg):
-    config = replace(load_profile(ROOT/'configs/baseline_202612312137'), envs_per_chip=16,
+def test_classic6_parallel_and_adaptive_seats_match_serial(cfg, recipe):
+    config = replace(load_profile(ROOT/'configs'/recipe), envs_per_chip=16,
                      bptt_steps=4, rollout_steps_per_env=4, ppo_minibatches=2,
                      critic_minibatches=2, actor_microbatch_size=32, env_workers_per_bank=2)
     actor = registry.build(config.profile, seed=425, enabled_aux=config.enabled_aux).cuda()
