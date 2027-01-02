@@ -55,9 +55,30 @@ class ActorGraphs:
         self.flat = self.params[0].new_empty(sum(p.numel() for p in self.params))
         self.views = [v.view_as(p) for v,p in zip(self.flat.split([p.numel() for p in self.params]), self.params)]
         self.inference = self.training = self.phase = None
+        self.buckets = {}
+
+    def _entity_graph(self, key, inputs, fn):
+        from ..models.entity_memento.frames import capacity, graph_bucket
+        bucket = graph_bucket(inputs['packed'], _arguments(inputs)['state'])
+        if bucket is None:
+            return None
+        graph = self.buckets.get((key, bucket))
+        if graph is None:
+            # The first dense scene can occur halfway through a minibatch.
+            # Capture warmup must not erase or duplicate preceding gradients.
+            saved = None if key == 'inference' else self.flat.clone()
+            with capacity(bucket):
+                graph = _Graph(fn, inputs)
+            if saved is not None:
+                self.flat.copy_(saved)
+            self.buckets[key, bucket] = graph
+        return graph if graph.signature == _Graph.key(inputs) else None
 
     def evaluate(self, batch, fn):
         inputs = _inputs(batch,_OBS)
+        if 'objects' in batch['state']:
+            graph = self._entity_graph('inference', inputs, fn)
+            return fn(batch) if graph is None else graph.replay(inputs)
         if self.inference is None:
             self.inference = _Graph(fn,inputs)
         if self.inference.signature != _Graph.key(inputs):
@@ -82,6 +103,9 @@ class ActorGraphs:
             inputs['betas'] = betas
         else:
             inputs['ref_act'],inputs['ref_tile'] = anchor
+        if 'objects' in b['state']:
+            graph = self._entity_graph(phase, inputs, fn)
+            return None if graph is None else graph.replay(inputs)
         # At most one backward workspace. Evict it on phase changes, before
         # allocating the next one. Never interrupt an accumulation for capture.
         if first and (self.training is None or self.phase != phase or self.training.signature != _Graph.key(inputs)):
@@ -161,7 +185,7 @@ class FrozenGraph:
             return n in self.preferred
         return sum(self.graphs) + n <= self.budget
 
-    def step(self, model, packed, state, indices=None):
+    def step(self, model, packed, state, indices=None, *, fits=None):
         n = len(packed) if indices is None else len(indices)
         lane = n % self.workers
         slot = self.slots.get(lane)
@@ -170,7 +194,9 @@ class FrozenGraph:
         graph = self.graphs.get(n)
         if compatible and n <= self.rows:
             self.sizes[n] += 1
-        if not compatible or n > self.rows or (graph is None and not self._admit(n)):
+        if fits is None:
+            fits = registry.fits_graph(packed, state)
+        if not compatible or n > self.rows or (graph is None and not self._admit(n)) or not fits:
             self.misses += 1
             if indices is not None:
                 packed, state = packed[indices], registry.gather_rows(state,indices)
