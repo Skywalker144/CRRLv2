@@ -212,6 +212,7 @@ class Collector:
         self.league, self.clocks = league, clocks
         self.actor, self.critic, self.cfg = actor, critic, cfg
         self.board = registry.is_board(actor)
+        self.indexed_graph = not self.board or registry.profile_name(actor) == 'board_memento'
         self.visible_age = registry.uses_visible_age(actor)
         self.device = next(actor.parameters()).device
         if self.device.type != 'cuda' or next(critic.parameters()).device != self.device:
@@ -258,7 +259,7 @@ class Collector:
                                                     workers=8 if parallel else 1)
                 if graph_policy:
                     rows = 4 * self.l
-                    self.learner_graph = FrozenGraph(rows, rows if cfg.pfsp_adaptive and not self.board else 0)
+                    self.learner_graph = FrozenGraph(rows, rows if cfg.pfsp_adaptive and self.indexed_graph else 0)
         except BaseException:
             self.close()
             raise
@@ -317,13 +318,13 @@ class Collector:
         with frozen_groups(self.frozen_graph, bank.groups, infer, self.device):
             learner_u = u[:, :self.l].flatten(0, 1)
             prev = bank.learner_state
-            if adaptive and (self.board or self.learner_graph is None):
+            if adaptive and (not self.indexed_graph or self.learner_graph is None):
                 learner_u = learner_u[bank.learner_rows]
                 prev = gather_rows(prev, bank.learner_rows)
             if self.learner_graph is None:
                 alive, nxt = registry.step(policy, learner_u, prev)
             else:
-                indices = bank.learner_rows if adaptive and not self.board else None
+                indices = bank.learner_rows if adaptive and self.indexed_graph else None
                 alive, nxt = self.learner_graph.step(policy, learner_u, prev, indices)
 
         if adaptive:
