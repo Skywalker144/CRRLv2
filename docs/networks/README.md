@@ -2,6 +2,8 @@
 
 查正在比较的网络，先读 [Memento 各版数据流](memento/README.md)和[六组实测](../experiments/20261230_memento_v3.md)。查早期空间表征，读 [Board 网络](board/README.md)与[棋盘输入](board/INPUT.md)。查代码入口，见[模型注册](../../python/crrl/models/registry.py)。
 
+[Board Memento](board/MEMENTO.md)采用 2+2 个 GridBlock 和 11 个语义节点。第二层 Global 写入 GRU，后两层读取记忆。[首轮训练](../experiments/20270102_board_memento.md)使用现行对战协议，缺费预输入仍是候选规则。
+
 下面按当时的设计轮次整理。`v1/`、`v2/`、`v3/` 是多组网络的三轮设计稿。后来从 Legacy v3 演进出的 Memento 有独立的版本号，均收在 `memento/`。
 
 | 系列 | [第一轮](v1/README.md) | [第二轮](v2/README.md) | [第三轮](v3/README.md) | 后续 |
