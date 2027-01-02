@@ -62,6 +62,12 @@ class BoardFrames:
         return self.legal & present[..., None] & (~self.even[..., None] | allowed)
 
 
+@dataclass(kw_only=True)
+class TimedBoardFrames(BoardFrames):
+    screen_tick: Tensor
+    last_slot: Tensor
+
+
 def _paint(marks, values, layers=2):
     """Sum only co-located marks of the same layer, keeping gradients."""
     active = marks.kind != 0
