@@ -433,10 +433,14 @@ class _RecurrentExecutor:
                 dst[n:self.used].zero_()
             torch.index_select(x,0,rows,out=dst[:n])
         self.used = n
-        self.graph.replay()
+        if registry.fits_graph(self.u, self.prev):
+            self.graph.replay()
+            actions, nxt = self.actions, self.next_state
+        else:
+            actions, nxt = self.forward()
         for key,x in bank.items():
-            x.index_copy_(0,rows,self.next_state[key][:n])
-        return self.actions[:n]
+            x.index_copy_(0,rows,nxt[key][:n])
+        return actions[:n]
 
 
 def recurrent_signature(model, precision, temps):
