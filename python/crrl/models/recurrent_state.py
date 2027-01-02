@@ -13,7 +13,8 @@ ECHO_WIDTH = 7  # slot, tile, public id, cost, form, even, submitted (WAIT inclu
 # An arm can be developed independently. Do not register absent packages or
 # import other competitors' code while constructing a particular model.
 VARIANTS = tuple(n for n in ('astra', 'gemini', 'claude', 'sky',
-                             'astra_v2', 'claude_v2', 'gemini_v2', 'astra_v3', 'board_memento')
+                             'astra_v2', 'claude_v2', 'gemini_v2', 'astra_v3', 'board_memento',
+                             'entity_memento')
                  if (Path(__file__).parent / n / '__init__.py').is_file())
 BOARD_PROFILES = ('board_cnn', 'board_hybrid', 'board_tf', 'board_tf_v2') + VARIANTS
 MEMENTO_V2 = ('memento_v2', 'memento_v2_plan')
