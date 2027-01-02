@@ -253,10 +253,10 @@ class ComparisonHead(_Placement):
 
 class CycleHead(nn.Module):
     """Shared scorer of complete hypotheses in ABC, ACB, BAC, BCA, CAB, CBA order."""
-    def __init__(self):
+    def __init__(self, width=192):
         super().__init__()
         self.register_buffer('orders', torch.tensor(list(permutations(range(3)))))
-        self.score = nn.Sequential(nn.Linear(4*192, 64), nn.SiLU(), nn.Linear(64, 1))
+        self.score = nn.Sequential(nn.Linear(4*width, 64), nn.SiLU(), nn.Linear(64, 1))
 
     def forward(self, obs, cards, context):
         held, preview = obs.visible_cards()
