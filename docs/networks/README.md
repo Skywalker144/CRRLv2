@@ -4,6 +4,8 @@
 
 [Board Memento](board/MEMENTO.md)采用 2+2 个 GridBlock 和 11 个语义节点。第二层 Global 写入 GRU，后两层读取记忆。[首轮训练](../experiments/20270102_board_memento.md)使用现行对战协议，缺费预输入仍是候选规则。
 
+[Entity Memento](memento/ENTITY.md)以当前可见对象为主干，第一层读取上帧对象，第二层更新 GRU，后两层读取一个记忆向量，最后生成落点网格。[Token 字典](memento/ENTITY_TOKENS.md)列出公开字段和生命周期。[首轮实验](../experiments/20270102_entity_memento.md)记录回放、并行调优与长训。
+
 下面按当时的设计轮次整理。`v1/`、`v2/`、`v3/` 是多组网络的三轮设计稿。后来从 Legacy v3 演进出的 Memento 有独立的版本号，均收在 `memento/`。
 
 | 系列 | [第一轮](v1/README.md) | [第二轮](v2/README.md) | [第三轮](v3/README.md) | 后续 |
