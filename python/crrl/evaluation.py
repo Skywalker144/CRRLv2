@@ -1,4 +1,5 @@
 """Side-balanced, common-random-number evaluation of public policies."""
+from copy import deepcopy
 from itertools import combinations
 import json
 from pathlib import Path
@@ -36,10 +37,17 @@ def summarize(records, n):
                 prd=solve_projected_replicator_dynamics(rates).as_dict())
 
 
-def packet_protocol(profiles):
-    """Different public inputs get separate evaluation caches and Elo ladders."""
+SEATWISE_INPUT = 'seatwise-board-v4-public-v1'
+
+
+def packet_protocol(profiles, *, seatwise_views=False):
+    """Allow mixed layouts only for a pool routing public rows by physical seat."""
+    if type(seatwise_views) is not bool:
+        raise ValueError('seatwise_views must be a boolean')
     kinds = {registry.is_board(name) for name in profiles}
     if len(kinds) > 1:
+        if seatwise_views:
+            return {'actor_input': SEATWISE_INPUT}
         raise ValueError('Board and V4 policies need separate public observation protocols')
     return {'actor_input': 'board-public-v1'} if True in kinds else {}
 
@@ -62,6 +70,7 @@ def _step(env, batch, frame, wire, active, *, board=False, visible_age=False):
 # Keep the GEMM and cuDNN geometry independent of other games ending or
 # changing policy. Graph padding is sampled, masked and never scattered.
 RECURRENT_BLOCK = 48
+MAX_REPLAY_STREAMS = 6
 RECURRENT_EXECUTOR = 'masked-graph-v1'
 
 
@@ -449,7 +458,11 @@ class InferencePool:
         # Low-level callers can use the eager reference with Python hooks.
         # play_pooled explicitly selects the graphed path by default.
         self.graph_recurrent = settings.get('recurrent_cuda_graphs',False)
+        self.streams, self.replicas = [], {}
         if self.graph_recurrent:
+            count = settings.get('recurrent_streams', 1)
+            if count > 1:
+                self.streams = [torch.cuda.Stream() for _ in range(count)]
             self.row_ids = host(n,dtype=torch.long)
             self.can_act = host(n,dtype=torch.bool)
         self.result = host(n,2)
@@ -471,11 +484,53 @@ class InferencePool:
                 if sig not in self.executors:
                     self.executors[sig] = _RecurrentExecutor(model,flat,self.temps)
                 self.cache[name] = self.executors[sig],flat
-        if not self.graph_recurrent:
-            return self.cache[name]
-        executor, flat = self.cache[name]
-        executor.select(name,flat)
-        return executor
+        return self.cache[name]
+
+    def _blocks(self, ids, counts):
+        start = 0
+        for name, count in zip(ids, counts):
+            model = self._model(int(name))
+            end = start + int(count)
+            for first in range(start, end, RECURRENT_BLOCK):
+                self.forwards += 1
+                yield int(name), model, slice(first, min(end, first + RECURRENT_BLOCK))
+            start = end
+
+    def _replay(self, blocks, u, keys, allowed, memory, rows):
+        def run(name, runner, flat, s):
+            runner.select(name, flat)
+            self.actions[s].copy_(runner.replay(u[s], keys[s], allowed[s], memory, rows[s]))
+        if not self.streams:
+            for name, (runner, flat), s in blocks:
+                run(name, runner, flat, s)
+            return
+
+        # Each live seat occurs in exactly one block. Allocate state and capture
+        # graphs on the parent before any worker can read the shared bank.
+        lanes = [[] for _ in self.streams]
+        for i, (name, (base, flat), s) in enumerate(blocks):
+            lane = i % len(lanes)
+            runner = base
+            if lane:
+                key = base, lane
+                if key not in self.replicas:
+                    self.replicas[key] = _RecurrentExecutor(deepcopy(base.model), flat, self.temps)
+                runner = self.replicas[key]
+            memory.for_model(runner.model)
+            if runner.graph is None:
+                runner._capture(u, keys)
+            lanes[lane].append((name, runner, flat, s))
+        parent = torch.cuda.current_stream()
+        used = [(stream, tasks) for stream, tasks in zip(self.streams, lanes) if tasks]
+        try:
+            for stream, tasks in used:
+                stream.wait_stream(parent)
+                with torch.cuda.stream(stream):
+                    for task in tasks:
+                        run(*task)
+        finally:
+            for stream, _ in used:
+                parent.wait_stream(stream)
 
     def act(self, batch, owners, keys, memory=None, *, cpu_seats=None):
         live = owners >= 0
@@ -504,30 +559,19 @@ class InferencePool:
             allowed = upload(self.can_act,can_act)
             self.row_ids[:n].numpy()[:] = rows
             row_ids = self.row_ids[:n].to('cuda',non_blocking=True)
-        start = 0
-        for name,count in zip(ids,counts):
-            runner = self._model(int(name))
-            end = start+int(count)
-            if isinstance(runner,_RecurrentExecutor):
-                for first in range(start,end,RECURRENT_BLOCK):
-                    self.forwards += 1
-                    s = slice(first,min(end,first+RECURRENT_BLOCK))
-                    self.actions[s].copy_(runner.replay(u[s],key[s],allowed[s],memory,row_ids[s]))
-            else:
-                for first in range(start,end,RECURRENT_BLOCK):
-                    self.forwards += 1
-                    s = slice(first,min(end,first+RECURRENT_BLOCK))
-                    ix = torch.as_tensor(rows[s],device=u.device)
-                    out,state = memory.forward(runner,u[s],ix)
-                    intent = self.actions[s].zero_()
-                    free = np.flatnonzero(can_act[rows[s]])
-                    if len(free):
-                        selected = torch.as_tensor(free,device=u.device)
-                        choice = sample_gpu(out.act[selected],out.tile[selected],key[s][selected],self.temps,
-                                            board=registry.is_board(runner))
-                        intent.index_copy_(0,selected,choice)
-                    memory.commit(runner,u[s],ix,state,intent.clamp_min(0))
-            start = end
+            self._replay(self._blocks(ids, counts), u, key, allowed, memory, row_ids)
+        else:
+            for _, runner, s in self._blocks(ids, counts):
+                ix = torch.as_tensor(rows[s],device=u.device)
+                out,state = memory.forward(runner,u[s],ix)
+                intent = self.actions[s].zero_()
+                free = np.flatnonzero(can_act[rows[s]])
+                if len(free):
+                    selected = torch.as_tensor(free,device=u.device)
+                    choice = sample_gpu(out.act[selected],out.tile[selected],key[s][selected],self.temps,
+                                        board=registry.is_board(runner))
+                    intent.index_copy_(0,selected,choice)
+                memory.commit(runner,u[s],ix,state,intent.clamp_min(0))
         # The simulator needs this bank's actions now. One fence also protects
         # the pinned staging areas before they are reused by the other bank.
         self.result[:n].copy_(self.actions[:n],non_blocking=True)
@@ -540,7 +584,7 @@ class InferencePool:
         return wire
 
 
-def _bank(env, jobs, complete, board=False, *, visible_age=False):
+def _bank(env, jobs, complete, board=False, *, visible_age=False, board_owners=None):
     """Each row owns one current and one staged game. Terminal metadata is old,
     while the returned packet and state hash already belong to the staged game.
     """
@@ -557,6 +601,7 @@ def _bank(env, jobs, complete, board=False, *, visible_age=False):
     repeats = np.zeros_like(plays)
     stale_repeats = np.zeros_like(plays)
     delay = OpeningReaction()
+    alternate = None
     def stage(i):
         job = next(todo,None)
         if job is not None:
@@ -585,7 +630,19 @@ def _bank(env, jobs, complete, board=False, *, visible_age=False):
         raise RuntimeError('Initial observation fault')
     left = len(jobs)
     while left:
-        frame = delay.push(batch.packed)
+        public = batch.packed
+        if board_owners is not None:
+            # Both encodings describe the same pre-submit state. Route rows
+            # before the shared delay so a staged game starts with blank memory.
+            alternate = env.pack_v4(board=True, out=alternate)
+            packed = alternate.packed
+            if (alternate.fault.any() or not np.array_equal(public[:, 104:179], packed[:, 104:179])
+                    or not np.array_equal(public[:, 1:5], packed[:, 1:5])):
+                raise RuntimeError('Board and V4 disagree on public tick, hand or action mask')
+            entity = (owners >= 0) & ~board_owners[owners]
+            packed[entity] = public[entity]
+            public = packed
+        frame = delay.push(public)
         wire = (yield frame,owners,keys,memory).reshape(2,n,2)
         plays += wire[:,:,0] != 0
         keys[:,2] += 1
@@ -745,10 +802,10 @@ def _anchor_matches(cfg, path, expected, update):
     return row
 
 
-def _series(env, queue, complete, board, visible_age=False):
+def _series(env, queue, complete, board, visible_age=False, board_owners=None):
     # Only this bank drains at a cohort boundary. Its peer can keep stepping.
     for chunk in queue:
-        yield from _bank(env,chunk,complete,board,visible_age=visible_age)
+        yield from _bank(env,chunk,complete,board,visible_age=visible_age,board_owners=board_owners)
 
 
 @torch.inference_mode()
@@ -767,11 +824,13 @@ def play_pooled(entries, jobs, settings, complete, stopping=None):
             return entry['architecture']
         return json.loads(Path(entry['path']).with_suffix('.json').read_bytes())['profile']
     profiles = [architecture(e) for e in entries]
-    board = bool(packet_protocol(profiles))
+    layout = packet_protocol(profiles, seatwise_views=settings.get('seatwise_views', False))
+    mixed = layout.get('actor_input') == SEATWISE_INPUT
+    board = bool(layout) and not mixed
+    board_owners = np.array([registry.is_board(p) for p in profiles]) if mixed else None
     visible_age = any(map(registry.uses_visible_age, profiles))
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
-        pool = InferencePool(entries,{'recurrent_cuda_graphs':True, **settings})
         try:
             width = min(settings['pool_envs'],len(jobs))
             workers = settings['workers']
@@ -792,12 +851,18 @@ def play_pooled(entries, jobs, settings, complete, stopping=None):
             # bank before staging any jobs behind its first wave.
             for i,q in enumerate(queues):
                 sizes[i] += min(width-sum(sizes),max(map(len,q))-sizes[i])
+            # Bound graph replicas for ladders with many different networks.
+            layouts = {(p, e.get('layout_sha256')) for p, e in zip(profiles, entries)}
+            budget = settings.get('recurrent_streams', MAX_REPLAY_STREAMS)
+            streams = max(1, min(budget, 2*max(sizes)//RECURRENT_BLOCK,
+                                 2*MAX_REPLAY_STREAMS//len(layouts)))
+            pool = InferencePool(entries, {'recurrent_cuda_graphs':True, **settings, 'recurrent_streams':streams})
             with ExitStack() as stack:
                 pending = deque()
                 for i,(q,n) in enumerate(zip(queues,sizes)):
                     env = stack.enter_context(vector(n,workers=min(n,(workers+i)//nb),
                         seed=settings['seed'],command_delay_ticks=protocol['command_delay_ticks']))
-                    bank = _series(env,q,complete,board,visible_age)
+                    bank = _series(env,q,complete,board,visible_age,board_owners)
                     pending.append((bank,None))
                 if nb == 1:
                     state = next(bank)
@@ -818,6 +883,7 @@ def play_pooled(entries, jobs, settings, complete, stopping=None):
                         return
         finally:
             stream.synchronize()
-        return dict(model_loads=pool.loads,seat_decisions=pool.seats,active_seats=pool.active,
+        return dict(model_loads=pool.loads,recurrent_streams=len(pool.streams) or 1,
+                    seat_decisions=pool.seats,active_seats=pool.active,
                     gpu_forwards=pool.forwards,mean_active_batch=pool.active/max(1,pool.forwards),
                     peak_reserved_gib=torch.cuda.max_memory_reserved()/2**30)
