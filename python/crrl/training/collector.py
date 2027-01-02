@@ -212,7 +212,7 @@ class Collector:
         self.league, self.clocks = league, clocks
         self.actor, self.critic, self.cfg = actor, critic, cfg
         self.board = registry.is_board(actor)
-        self.indexed_graph = not self.board or registry.profile_name(actor) == 'board_memento'
+        self.indexed_graph = not self.board or registry.profile_name(actor) in ('board_memento', 'entity_memento')
         self.visible_age = registry.uses_visible_age(actor)
         self.device = next(actor.parameters()).device
         if self.device.type != 'cuda' or next(critic.parameters()).device != self.device:
@@ -303,10 +303,12 @@ class Collector:
                 _cache_expanded(frozen)
                 self.cache[oid] = frozen
 
+        fits = registry.fits_graph(frozen_u, frozen_prev) if adaptive else None
+
         def infer(oid, rows):
             model = self.cache[oid]
             if self.frozen_graph is not None:
-                out, sub = self.frozen_graph.step(model, frozen_u, frozen_prev, rows)
+                out, sub = self.frozen_graph.step(model, frozen_u, frozen_prev, rows, fits=fits)
             else:
                 out, sub = registry.step(model, frozen_u[rows], gather_rows(frozen_prev, rows))
             # Frozen rows are disjoint and exclusively owned by this bank.
@@ -325,7 +327,7 @@ class Collector:
                 alive, nxt = registry.step(policy, learner_u, prev)
             else:
                 indices = bank.learner_rows if adaptive and self.indexed_graph else None
-                alive, nxt = self.learner_graph.step(policy, learner_u, prev, indices)
+                alive, nxt = self.learner_graph.step(policy, learner_u, prev, indices, fits=fits)
 
         if adaptive:
             for key, state in frozen_next.items():
