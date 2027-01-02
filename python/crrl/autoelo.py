@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .evaluation import (BLOCK, RECURRENT_BLOCK, RECURRENT_EXECUTOR, SAMPLER,
+from .evaluation import (BLOCK, MAX_REPLAY_STREAMS, RECURRENT_BLOCK, RECURRENT_EXECUTOR, SAMPLER,
                          packet_protocol, play_pooled, summary_counts)
 from .env.decks import CLASSIC6, POOLS, fixed, sample_pair
 from .env.schema import Observation, match_protocol
@@ -25,7 +25,8 @@ from .training import checkpoint as cp
 DEFAULTS = dict(pairs=8, seed=7301, stride=1, neighbors=1, final_cross=True,
                 temperature='standard', prd_exploration_gamma=.4, prior_games=2., match_by='update',
                 skip_strides='', anchor_first=False, precision='bf16_compensated',
-                pool_envs=256, workers=16, bootstrap=1000, deck_matrix_pairs=0,
+                pool_envs=256, workers=16, recurrent_streams=MAX_REPLAY_STREAMS,
+                bootstrap=1000, deck_matrix_pairs=0,
                 stratified_decks=True, cross_milestones='',
                 eval_pool='', eval_deck='', eval_exclude7='', eval_exclude8='')
 
@@ -45,7 +46,8 @@ class EvalSpec:
         views = [Observation(**{k:c[k] for k in asdict(Observation()) if k in c}) for c in configs]
         if views:
             match_protocol(views)
-            packet_protocol(c['profile'] for c in configs if 'profile' in c)
+            packet_protocol((c['profile'] for c in configs if 'profile' in c),
+                            seatwise_views=settings.get('seatwise_views', False))
         explicit = settings.get('eval_pool')
         if explicit and len(set(views)) > 1:
             raise ValueError('Cross-pool evaluation requires identical Observation contracts')
@@ -84,8 +86,13 @@ def _milestones(cfg):
 
 
 def _validate(cfg):
+    if type(cfg.get('seatwise_views', False)) is not bool:
+        raise ValueError('seatwise_views must be a boolean')
     if type(cfg.get('recurrent_cuda_graphs',True)) is not bool:
         raise ValueError('recurrent_cuda_graphs must be a boolean')
+    streams = cfg.get('recurrent_streams', MAX_REPLAY_STREAMS)
+    if type(streams) is not int or not 1 <= streams <= MAX_REPLAY_STREAMS:
+        raise ValueError(f'recurrent_streams must be an integer in [1, {MAX_REPLAY_STREAMS}]')
     _strides(cfg)
     _milestones(cfg)
     for key in EVAL_KEYS:
@@ -109,6 +116,7 @@ def _validate(cfg):
 def load_evaluation(path):
     schema = {'evaluation': {k:type(v) for k,v in DEFAULTS.items()}}
     schema['evaluation']['recurrent_cuda_graphs'] = bool
+    schema['evaluation']['seatwise_views'] = bool
     source, sections, _ = read_sections(path, 'eval.cfg', schema)
     cfg = DEFAULTS | sections['evaluation']
     return _validate(dict(cfg, config=str(source)))
@@ -448,7 +456,8 @@ def _matches(folder,entries,edges,finals,cfg,rules,stopping,*,edge_pairs=None):
     ids = {name:i for i,name in enumerate(names)}
     views = [Observation(**e['observation']) for e in entries.values()]
     protocol = match_protocol(views)
-    protocol.update(packet_protocol(e['architecture'] for e in entries.values()))
+    protocol.update(packet_protocol((e['architecture'] for e in entries.values()),
+                                    seatwise_views=cfg.get('seatwise_views', False)))
     common = dict(diagnostics_version=2, abi=fingerprints(), engine=cp.digest(library()), **views[0].versions, **protocol, rules=rules,
                   seed=cfg['seed'], temperature=cfg['temperature'], precision=cfg['precision'],
                   sampler=SAMPLER, block=BLOCK, stratified_decks=cfg['stratified_decks'])
@@ -526,7 +535,7 @@ def run_autoelo(work_dir=None, config=None, dry_run=False, *, plan=None, stoppin
             _validate(settings)
             check_seeds(settings['seed'],max(settings['pairs'],36*settings['deck_matrix_pairs']))
             rules = asdict(EvalSpec.resolve(settings))
-            entries = _entries(paths)
+            entries = _entries(paths, seatwise_views=settings.get('seatwise_views', False))
             chosen = entries,list(combinations(entries,2)),list(entries)
             if dry_run:
                 return dict(settings=settings,rules=rules,selection=chosen)
@@ -587,7 +596,9 @@ def run_autoelo(work_dir=None, config=None, dry_run=False, *, plan=None, stoppin
 
 def rate_policies(folder, entries, edges, finals, settings, rules, protocol, *,
                   stopping=None, plot=None):
-    protocol = {**protocol, **packet_protocol(e['architecture'] for e in entries.values())}
+    layout = packet_protocol((e['architecture'] for e in entries.values()),
+                             seatwise_views=settings.get('seatwise_views', False))
+    protocol = {**protocol, **layout}
     with lease(folder):
         measured = _matches(folder,entries,edges,finals,settings,rules,stopping)
         if measured is None:
