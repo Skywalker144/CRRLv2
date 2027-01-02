@@ -69,11 +69,24 @@ def centered_soft_cap(logits, legal, cap, *, zloss_thresh=6., penalty=True, even
     return capped, loss
 
 
+def action_scores(raw, valid, *, penalty):
+    if not getattr(raw, 'separate_gate', False):
+        return centered_soft_cap(raw.action_logits, valid, ACTION_CAP, penalty=penalty)
+    wait, options = raw.action_logits.float().split((1, 6), -1)
+    can_act = valid[..., 1:].any(-1, keepdim=True)
+    gate, zg = centered_soft_cap(torch.cat((wait, torch.zeros_like(wait)), -1),
+                                torch.cat((valid[..., :1], can_act), -1), ACTION_CAP, penalty=penalty)
+    scores, zo = centered_soft_cap(options, valid[..., 1:], ACTION_CAP, penalty=penalty)
+    conditional = scores.log_softmax(-1).masked_fill(~valid[..., 1:], -1e9)
+    act = torch.cat((gate[..., :1], gate[..., 1:] + conditional), -1)
+    z = zg + gate.detach().softmax(-1)[..., 1] * zo if penalty else None
+    return act, z
+
+
 def distribution(raw, packed, *, penalty=True):
     opt, tiles = legal_masks(packed, getattr(raw, 'action_flags', None))
     valid = torch.cat((torch.ones_like(opt[..., :1]), opt), -1)
-    act, za = centered_soft_cap(raw.action_logits, valid, ACTION_CAP,
-                                zloss_thresh=6., penalty=penalty)
+    act, za = action_scores(raw, valid, penalty=penalty)
     even = ((packed[...,176,None] >> torch.arange(8,12,device=packed.device)) & 1).bool()
     tile, zt = centered_soft_cap(raw.tile_logits, tiles, TILE_CAP, even=even,
                                  zloss_thresh=6.5, penalty=penalty)
